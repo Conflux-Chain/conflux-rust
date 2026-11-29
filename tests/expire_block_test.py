@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-from rlp.sedes import Binary, BigEndianInt
+import time
 
-from conflux import utils, trie
-from conflux.utils import encode_hex, bytes_to_int, int_to_hex, str_to_bytes
-from test_framework.blocktools import create_block, create_transaction
+from eth_utils import decode_hex
+
+from test_framework.blocktools import create_block, create_chain_of_blocks
+from test_framework.mininode import BlockServingNode
 from test_framework.test_framework import ConfluxTestFramework
-from test_framework.mininode import *
-from test_framework.util import *
+from test_framework.util import assert_equal, wait_until
+
 
 class ExpireBlockTest(ConfluxTestFramework):
     def set_test_params(self):
@@ -23,13 +24,9 @@ class ExpireBlockTest(ConfluxTestFramework):
     def setup_network(self):
         self.setup_nodes()
         genesis = self.nodes[0].cfx_getBlockByEpochNumber("0x0", False)["hash"]
-        self.nodes[0].add_p2p_connection(P2PInterface(genesis))
-        self.nodes[1].add_p2p_connection(P2PInterface(genesis))
-        self.nodes[0].p2p.wait_for_status()
-        self.nodes[1].p2p.wait_for_status()
-
-    def send_msg(self, node, msg):
-        node.p2p.send_protocol_msg(msg)
+        for node in self.nodes:
+            node.add_p2p_connection(BlockServingNode(genesis))
+            node.p2p.wait_for_status()
 
     def run_test(self):
         self.test_expire_block_gc()
@@ -39,13 +36,14 @@ class ExpireBlockTest(ConfluxTestFramework):
         node = self.nodes[1]
 
         blocks = [node.best_block_hash()]
-        for i in range(400):
+        for _ in range(400):
             new_hash = node.test_generateFixedBlock(blocks[-1], [], 0, False)
             blocks.append(new_hash)
             self.log.info("generate block={}".format(new_hash))
-        wait_until(lambda: node.best_block_hash() == new_hash)
-        out_block = create_block(parent_hash=bytes.fromhex(blocks[50][2:]), height=51, referee_hashes=[bytes.fromhex(blocks[400][2:])])
-        self.send_msg(node, NewBlock(block=out_block))
+        wait_until(lambda: node.best_block_hash() == blocks[-1])
+        out_block = create_block(parent_hash=decode_hex(blocks[50]), height=51, referee_hashes=[decode_hex(blocks[-1])])
+        node.p2p.announce(out_block)
+        wait_until(lambda: node.cfx_getBlockByHash(out_block.hash_hex(), False) is not None)
         time.sleep(3)
         node.test_expireBlockGc(2)
         wait_until(lambda: node.test_getBlockCount() == 402)
@@ -53,28 +51,34 @@ class ExpireBlockTest(ConfluxTestFramework):
     def test_expire_block_gc(self):
         node = self.nodes[0]
 
-        blocks = [node.p2p.genesis]
-        parent = node.p2p.genesis
-        for i in range(10):
-            new_block = create_block(parent, i + 1)
-            blocks.append(new_block)
-            parent = new_block.hash
-        for i in range(1, 6):
-            self.send_msg(node, NewBlock(block=blocks[i]))
-            wait_until(lambda: node.best_block_hash() == blocks[i].hash_hex())
-        for i in range(7, 9):
-            self.send_msg(node, NewBlock(block=blocks[i]))
-            wait_until(lambda: node.best_block_hash() == blocks[5].hash_hex())
+        anchor, missing_parent, child, grandchild, extension = create_chain_of_blocks(
+            parent_hash=node.p2p.genesis, parent_height=0, count=5)
+        node.p2p.announce(anchor)
+        wait_until(lambda: node.best_block_hash() == anchor.hash_hex())
+        connected_count = node.test_getBlockCount()
+
+        dangling_blocks = (child, grandchild)
+
+        def receive_dangling_blocks():
+            node.p2p.announce(*dangling_blocks)
+            for block in dangling_blocks:
+                wait_until(lambda: node.cfx_getBlockByHash(block.hash_hex(), False) is not None)
+            assert_equal(node.best_block_hash(), anchor.hash_hex())
+            assert_equal(node.test_getBlockCount(), connected_count)
+
+        receive_dangling_blocks()
         time.sleep(3)
         node.test_expireBlockGc(2)
-        for i in range(7, 9):
-            self.send_msg(node, NewBlock(block=blocks[i]))
-            wait_until(lambda: node.best_block_hash() == blocks[5].hash_hex())
-        self.send_msg(node, NewBlock(block=blocks[6]))
-        wait_until(lambda: node.best_block_hash() == blocks[8].hash_hex())
-        for i in range(9, 11):
-            self.send_msg(node, NewBlock(block=blocks[i]))
-            wait_until(lambda: node.best_block_hash() == blocks[i].hash_hex())
+        for block in dangling_blocks:
+            assert_equal(node.cfx_getBlockByHash(block.hash_hex(), False), None)
+
+        receive_dangling_blocks()
+        node.p2p.announce(missing_parent)
+        wait_until(lambda: node.best_block_hash() == grandchild.hash_hex())
+
+        node.p2p.announce(extension)
+        wait_until(lambda: node.best_block_hash() == extension.hash_hex())
+
 
 if __name__ == "__main__":
     ExpireBlockTest().main()

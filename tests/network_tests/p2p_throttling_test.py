@@ -40,7 +40,6 @@ class P2PThrottlingTest(ConfluxTestFramework):
                 NewBlockHashes="{throttling_setting}"
                 Transactions="{throttling_setting}"
                 GetBlockHeaders="{throttling_setting}"
-                NewBlock="{throttling_setting}"
                 GetBlocks="{throttling_setting}"
                 GetCompactBlocks="{throttling_setting}"
                 GetBlockTxn="{throttling_setting}"
