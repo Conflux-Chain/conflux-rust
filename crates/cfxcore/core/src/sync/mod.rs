@@ -40,6 +40,14 @@ pub use self::{
     synchronization_state::{SynchronizationPeerState, SynchronizationState},
 };
 use network::service::ProtocolVersion;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 /// The current version of the synchronization protocol.
 ///

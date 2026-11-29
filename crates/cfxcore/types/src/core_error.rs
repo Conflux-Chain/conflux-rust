@@ -41,8 +41,8 @@ pub enum BlockError {
     /// Total rlp sizes of transactions in block is out of bound.
     InvalidBlockSize(OutOfBounds<u64>),
     InvalidBasePrice(Mismatch<SpaceMap<U256>>),
-    /// Timestamp header field is invalid.
-    InvalidTimestamp(OutOfBounds<SystemTime>),
+    /// Header timestamp in Unix seconds is earlier than its parent's.
+    InvalidTimestamp(OutOfBounds<u64>),
     /// Timestamp header field is too far in future.
     TemporarilyInvalid(OutOfBounds<SystemTime>),
     /// Too many referees in a block
@@ -109,8 +109,6 @@ impl fmt::Display for BlockError {
             }
             InvalidBlockSize(ref oob) => format!("Invalid block size: {}", oob),
             InvalidTimestamp(ref oob) => {
-                let oob =
-                    oob.map(|st| st.elapsed().unwrap_or_default().as_secs());
                 format!("Invalid timestamp in header: {}", oob)
             }
             TemporarilyInvalid(ref oob) => {

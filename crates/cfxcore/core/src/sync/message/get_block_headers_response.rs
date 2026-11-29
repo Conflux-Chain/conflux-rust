@@ -10,8 +10,9 @@ use crate::{
             Handleable,
         },
         synchronization_state::PeerFilter,
-        Error,
+        unix_now, Error,
     },
+    verification::TimestampStatus,
 };
 use cfx_parameters::{
     block::ACCEPTABLE_TIME_DRIFT, sync::LOCAL_BLOCK_INFO_QUERY_THRESHOLD,
@@ -21,10 +22,7 @@ use metrics::MeterTimer;
 use network::node_table::NodeId;
 use primitives::BlockHeader;
 use rlp_derive::{RlpDecodable, RlpEncodable};
-use std::{
-    collections::HashSet,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashSet, time::Duration};
 
 #[derive(Debug, PartialEq, Default, RlpDecodable, RlpEncodable)]
 pub struct GetBlockHeadersResponse {
@@ -45,17 +43,17 @@ impl Handleable for GetBlockHeadersResponse {
             );
         }
 
+        let now_timestamp = unix_now();
         if ctx.io.is_peer_self(&ctx.node_id) {
             let requested = self.headers.iter().map(|h| h.hash()).collect();
 
-            self.handle_block_headers(
+            return self.handle_block_headers(
                 ctx,
-                &self.headers,
+                now_timestamp,
                 requested,
                 None,
                 None,
-            )?;
-            return Ok(());
+            );
         }
 
         // We may receive some messages from peer during recover from db
@@ -72,31 +70,21 @@ impl Handleable for GetBlockHeadersResponse {
             &ctx.manager.request_manager,
         )?;
 
-        // keep first time drift validation error to return later
-        let now_timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        let timestamp_validation_result =
-            if ctx.manager.graph.verification_config.verify_timestamp {
-                let original_size = self.headers.len();
-                self.headers.retain(|h| {
-                    ctx.manager
-                        .graph
-                        .verification_config
-                        .validate_header_timestamp(h, now_timestamp)
-                        .is_ok()
-                });
-                if original_size != self.headers.len() {
-                    // Some headers are removed because of invalid timestamps.
-                    Err(Error::InvalidTimestamp.into())
-                } else {
-                    Ok(())
-                }
-            } else {
-                Ok(())
-            };
+        let verification = &ctx.manager.graph.verification_config;
+        let original_len = self.headers.len();
+        if verification.verify_timestamp {
+            self.headers.retain(|h| {
+                verification
+                    .validate_header_timestamp(h, now_timestamp)
+                    .is_ok()
+            });
+        }
+        let timestamp_validation_result = if self.headers.len() == original_len
+        {
+            Ok(())
+        } else {
+            Err(Error::InvalidTimestamp)
+        };
 
         let chosen_peer = if timestamp_validation_result.is_ok() {
             Some(ctx.node_id.clone())
@@ -110,7 +98,7 @@ impl Handleable for GetBlockHeadersResponse {
         let requested: HashSet<H256> = req.hashes.iter().cloned().collect();
         self.handle_block_headers(
             ctx,
-            &self.headers,
+            now_timestamp,
             requested,
             chosen_peer,
             delay,
@@ -123,9 +111,8 @@ impl Handleable for GetBlockHeadersResponse {
 impl GetBlockHeadersResponse {
     // FIXME Remove recursive call if block headers exist db
     fn handle_block_headers(
-        &self, ctx: &Context, block_headers: &Vec<BlockHeader>,
-        requested: HashSet<H256>, chosen_peer: Option<NodeId>,
-        delay: Option<Duration>,
+        &self, ctx: &Context, now_timestamp: u64, requested: HashSet<H256>,
+        chosen_peer: Option<NodeId>, delay: Option<Duration>,
     ) -> Result<(), Error> {
         // This stores the block hashes for blocks without block body.
         let mut hashes = Vec::new();
@@ -135,12 +122,9 @@ impl GetBlockHeadersResponse {
         let mut need_to_relay = Vec::new();
         let mut returned_headers = HashSet::new();
         let best_height = ctx.manager.graph.consensus.best_epoch_number();
-        let now_timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
         let mut has_invalid_header = false;
-        for header in block_headers {
+        let verification = &ctx.manager.graph.verification_config;
+        for header in &self.headers {
             let hash = header.hash();
             returned_headers.insert(hash);
             if ctx.manager.graph.contains_block_header(&hash) {
@@ -151,13 +135,14 @@ impl GetBlockHeadersResponse {
             }
 
             // Check timestamp drift
-            // See comments in verify_header_graph_ready_block()
-            if ctx.manager.graph.verification_config.verify_timestamp {
+            if verification.verify_timestamp {
                 let header_timestamp = header.timestamp();
                 if header_timestamp > now_timestamp {
                     debug!("Block {} timestamp {} is ahead of the current time {}. Potential time drift!", hash, header_timestamp, now_timestamp);
                 }
-                if header_timestamp > now_timestamp + ACCEPTABLE_TIME_DRIFT {
+                if verification.timestamp_status(header, now_timestamp)
+                    != TimestampStatus::Accept
+                {
                     warn!("The drift is more than the acceptable range ({}s). The processing of block {} will be delayed.", ACCEPTABLE_TIME_DRIFT, hash);
                     ctx.manager
                         .graph
