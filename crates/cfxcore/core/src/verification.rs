@@ -316,6 +316,9 @@ impl VerificationConfig {
                 return Err(From::from(BlockError::InvalidNonce));
             }
         }
+        if !pow.accepts_nonce_width(&header.nonce(), header.height()) {
+            return Err(BlockError::NonceExceeds64Bits.into());
+        }
         let pow_hash = Self::get_or_fill_header_pow_hash(pow, header);
         let boundary = pow::difficulty_to_boundary(header.difficulty());
         if !ProofOfWorkProblem::validate_hash_against_boundary(

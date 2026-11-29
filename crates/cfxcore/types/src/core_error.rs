@@ -34,6 +34,8 @@ pub enum BlockError {
     InvalidProofOfWork(OutOfBounds<H256>),
     /// After hn_fix, nonces with non-zero high 128-bit are no longer allowed.
     InvalidNonce,
+    /// The block nonce exceeds 64 bits at or after its transition height.
+    NonceExceeds64Bits,
     /// Gas limit header field is invalid.
     InvalidGasLimit(OutOfBounds<U256>),
     /// Total gas limits of transactions in block is out of bound.
@@ -100,6 +102,7 @@ impl fmt::Display for BlockError {
             InvalidNonce => {
                 format!("The high 128 bits of the block nonce are non-zero.")
             }
+            NonceExceeds64Bits => "The block nonce exceeds 64 bits.".into(),
             InvalidGasLimit(ref oob) => format!("Invalid gas limit: {}", oob),
             InvalidBasePrice(ref mis) => {
                 format!("Invalid base price: {:?}", mis)

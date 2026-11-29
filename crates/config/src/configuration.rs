@@ -213,6 +213,8 @@ build_config! {
         (cip175_transition_height, (Option<u64>), None)
         (cip176_transition_height, (Option<u64>), None)
         (hn_fix_transition_height, (Option<u64>), None)
+        // First block height that requires PoW nonces to fit in 64 bits.
+        (nonce64_transition_height, (Option<u64>), None)
         (max_difficulty_guard, (Option<U256>), None)
         (max_finalize_confirmation_guard, (Option<u64>), None)
 
