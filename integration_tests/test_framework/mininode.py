@@ -329,8 +329,6 @@ class P2PInterface(P2PConnection):
                     self._log_message("receive", "BLOCK_HEADERS of {} headers".format(len(msg.headers)))
                 elif packet_type == GET_BLOCK_BODIES_RESPONSE:
                     self._log_message("receive", "BLOCK_BODIES of {} blocks".format(len(msg)))
-                elif packet_type == NEW_BLOCK:
-                    self._log_message("receive", "NEW_BLOCK, hash:{}".format(msg.block.block_header.hash))
                 elif packet_type == GET_BLOCK_HASHES:
                     self._log_message("receive", "GET_BLOCK_HASHES, hash:{}, max_blocks:{}"
                                       .format(msg.hash, msg.max_blocks))
