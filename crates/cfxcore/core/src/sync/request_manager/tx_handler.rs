@@ -530,9 +530,7 @@ impl TransactionCacheContainer {
         for (_, transaction) in transactions {
             // A replacement body must not inherit an inflated pre-fork size
             // from a previous copy of the same transaction.
-            if transaction.rlp_size.is_some()
-                && transaction.pre_fork_rlp_size() > transaction.rlp_size()
-            {
+            if transaction.removable_rlp_framing() > 0 {
                 continue;
             }
             let tx_hash = transaction.hash();

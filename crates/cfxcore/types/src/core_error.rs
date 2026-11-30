@@ -40,7 +40,8 @@ pub enum BlockError {
     InvalidPackedGasLimit(OutOfBounds<U256>),
     /// Total rlp sizes of transactions in block is out of bound.
     InvalidBlockSize(OutOfBounds<u64>),
-    /// Pre-fork size exceeds the limit only when including framing.
+    /// Removing optional framing would bring the pre-fork size within the
+    /// limit.
     AmbiguousTransactionSize,
     InvalidBasePrice(Mismatch<SpaceMap<U256>>),
     /// Timestamp header field is invalid.

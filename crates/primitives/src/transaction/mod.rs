@@ -869,8 +869,9 @@ impl DerefMut for TransactionWithSignatureSerializePart {
 
 #[derive(Debug, Clone, Copy)]
 pub struct TransactionRlpSize {
-    payload: usize,
+    block_item: usize,
     before_fork: usize,
+    removable_framing: usize,
 }
 
 /// Signed transaction information without verified signature.
@@ -1003,12 +1004,8 @@ impl TransactionWithSignature {
     }
 
     pub fn rlp_size(&self) -> usize {
-        let payload = self.rlp_payload_size();
-        if self.is_legacy() {
-            payload
-        } else {
-            payload + alloy_rlp::length_of_length(payload)
-        }
+        self.rlp_size
+            .map_or_else(|| self.rlp_bytes().len(), |size| size.block_item)
     }
 
     pub fn pre_fork_rlp_size(&self) -> usize {
@@ -1016,11 +1013,8 @@ impl TransactionWithSignature {
             .map_or_else(|| self.rlp_size(), |size| size.before_fork)
     }
 
-    pub fn rlp_payload_size(&self) -> usize {
-        self.rlp_size.map_or_else(
-            || self.transaction.rlp_bytes().len(),
-            |size| size.payload,
-        )
+    pub fn removable_rlp_framing(&self) -> usize {
+        self.rlp_size.map_or(0, |size| size.removable_framing)
     }
 
     pub fn from_raw(raw: &[u8]) -> Result<Self, DecoderError> {
@@ -1030,12 +1024,32 @@ impl TransactionWithSignature {
     fn decode_payload(
         raw: &[u8], before_fork: usize,
     ) -> Result<Self, DecoderError> {
+        let rlp = Rlp::new(raw);
+        let transaction: TransactionWithSignatureSerializePart =
+            rlp.as_val()?;
+        let block_item = if transaction.is_legacy() {
+            raw.len()
+        } else {
+            alloy_rlp::Encodable::length(raw)
+        };
+        let mut removable_framing = before_fork.saturating_sub(block_item);
+        // Unwrap a historical legacy payload only if all its hashed bytes
+        // form one list item in the replacement block.
+        if removable_framing > 0
+            && transaction.is_legacy()
+            && !rlp
+                .payload_info()
+                .is_ok_and(|info| info.total() == raw.len())
+        {
+            removable_framing = 0;
+        }
         Ok(TransactionWithSignature {
-            transaction: Rlp::new(raw).as_val()?,
+            transaction,
             hash: keccak(raw),
             rlp_size: Some(TransactionRlpSize {
-                payload: raw.len(),
+                block_item,
                 before_fork,
+                removable_framing,
             }),
         })
     }

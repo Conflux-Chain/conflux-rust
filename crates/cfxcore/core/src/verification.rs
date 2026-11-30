@@ -535,8 +535,11 @@ impl VerificationConfig {
         if size <= limit {
             return Ok(());
         }
-        // Before activation a cache hit could exclude framing from the sum.
-        if !active && total(TransactionWithSignature::rlp_payload_size) <= limit
+        // A replacement body can drop excess framing, but cannot recreate a
+        // shorter RPC cache entry for an already standard typed transaction.
+        if !active
+            && total(TransactionWithSignature::removable_rlp_framing)
+                >= size - limit
         {
             return Err(BlockError::AmbiguousTransactionSize);
         }
@@ -1202,30 +1205,48 @@ mod tests {
         let rpc = TransactionWithSignature::from_raw(&raw).unwrap();
         let wire: TransactionWithSignature =
             rlp::decode(&rlp::encode(&tx)).unwrap();
-        let check = |height, limit, tx| {
+        let check = |height, limit, txs: &[&TransactionWithSignature]| {
             let block = Block::new(
                 BlockHeaderBuilder::new().with_height(height).build(),
-                vec![Arc::new(SignedTransaction::new_unsigned(tx))],
+                txs.iter()
+                    .map(|&tx| {
+                        Arc::new(SignedTransaction::new_unsigned(tx.clone()))
+                    })
+                    .collect(),
             );
             VerificationConfig::verify_block_size(&block, Some(2), limit)
         };
         let limit = raw.len();
-        assert!(check(1, limit, rpc.clone()).is_ok());
-        assert_eq!(
-            check(1, limit, wire.clone()),
-            Err(BlockError::AmbiguousTransactionSize)
-        );
+        assert!(check(1, limit, &[&rpc]).is_ok());
         assert!(matches!(
-            check(1, limit - 1, rpc.clone()),
+            check(1, limit, &[&wire]),
             Err(BlockError::InvalidBlockSize(_))
         ));
-        for tx in [rpc, wire] {
+        for tx in [&rpc, &wire] {
             assert!(matches!(
-                check(2, limit, tx.clone()),
+                check(2, limit, &[tx]),
                 Err(BlockError::InvalidBlockSize(_))
             ));
-            assert!(check(2, tx.rlp_size(), tx).is_ok());
+            assert!(check(2, tx.rlp_size(), &[tx]).is_ok());
         }
+
+        let legacy =
+            TransactionWithSignature::new_unsigned(Transaction::default());
+        let bare = rlp::encode(&legacy);
+        let wrapped: TransactionWithSignature =
+            rlp::decode(&rlp::encode(&bare)).unwrap();
+        let mixed_limit = limit + bare.len();
+        // Keep the typed transaction's actual pre-fork measurement in both
+        // cases. Only the legacy wrapper can disappear on a second download.
+        assert_eq!(
+            check(1, mixed_limit, &[&rpc, &wrapped]),
+            Err(BlockError::AmbiguousTransactionSize)
+        );
+        assert!(check(1, mixed_limit, &[&rpc, &legacy]).is_ok());
+        assert!(matches!(
+            check(1, mixed_limit, &[&wire, &wrapped]),
+            Err(BlockError::InvalidBlockSize(_))
+        ));
     }
 
     // A miner can pack transactions whose gas_limit values sum past U256; the
