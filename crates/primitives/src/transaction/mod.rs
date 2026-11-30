@@ -871,7 +871,6 @@ impl DerefMut for TransactionWithSignatureSerializePart {
 pub struct TransactionRlpSize {
     block_item: usize,
     before_fork: usize,
-    removable_framing: usize,
 }
 
 /// Signed transaction information without verified signature.
@@ -1014,7 +1013,8 @@ impl TransactionWithSignature {
     }
 
     pub fn removable_rlp_framing(&self) -> usize {
-        self.rlp_size.map_or(0, |size| size.removable_framing)
+        self.rlp_size
+            .map_or(0, |size| size.before_fork.saturating_sub(size.block_item))
     }
 
     pub fn from_raw(raw: &[u8]) -> Result<Self, DecoderError> {
@@ -1027,29 +1027,23 @@ impl TransactionWithSignature {
         let rlp = Rlp::new(raw);
         let transaction: TransactionWithSignatureSerializePart =
             rlp.as_val()?;
-        let block_item = if transaction.is_legacy() {
+        // Only a complete legacy list can stand alone as one block item
+        // while preserving every byte of the hash preimage.
+        let bare_list = transaction.is_legacy()
+            && rlp
+                .payload_info()
+                .is_ok_and(|info| info.total() == raw.len());
+        let block_item = if bare_list {
             raw.len()
         } else {
             alloy_rlp::Encodable::length(raw)
         };
-        let mut removable_framing = before_fork.saturating_sub(block_item);
-        // Unwrap a historical legacy payload only if all its hashed bytes
-        // form one list item in the replacement block.
-        if removable_framing > 0
-            && transaction.is_legacy()
-            && !rlp
-                .payload_info()
-                .is_ok_and(|info| info.total() == raw.len())
-        {
-            removable_framing = 0;
-        }
         Ok(TransactionWithSignature {
             transaction,
             hash: keccak(raw),
             rlp_size: Some(TransactionRlpSize {
                 block_item,
                 before_fork,
-                removable_framing,
             }),
         })
     }
@@ -1286,6 +1280,26 @@ mod canonical_rlp_tests {
         assert_eq!(canon.pre_fork_rlp_size(), item.len());
         assert_eq!(from_rpc.rlp_size(), item.len());
         assert_eq!(canon.rlp_size(), item.len());
+    }
+
+    #[test]
+    fn legacy_payload_with_trailing_bytes_needs_a_string_wrapper() {
+        let unsigned =
+            TransactionWithSignature::new_unsigned(Transaction::default());
+        let mut raw = rlp::encode(&unsigned).to_vec();
+        raw.push(0xb8);
+        let wrapped = rlp::encode(&raw);
+        let from_raw = TransactionWithSignature::from_raw(&raw).unwrap();
+        let from_block: TransactionWithSignature =
+            rlp::decode(&wrapped).unwrap();
+        assert_eq!(from_raw.pre_fork_rlp_size(), raw.len());
+        assert_eq!(from_block.pre_fork_rlp_size(), wrapped.len());
+        for tx in [from_raw, from_block] {
+            assert_eq!(tx.hash(), keccak(&raw));
+            assert!(!tx.is_canonical_rlp());
+            assert_eq!(tx.rlp_size(), wrapped.len());
+            assert_eq!(tx.removable_rlp_framing(), 0);
+        }
     }
 
     // One case per encoded form: list vs typed-string, Ethereum vs native.
