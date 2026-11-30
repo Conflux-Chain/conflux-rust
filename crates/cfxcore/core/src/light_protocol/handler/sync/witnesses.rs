@@ -126,20 +126,27 @@ impl Witnesses {
             bail!(Error::WitnessUnavailable { epoch });
         }
 
+        // Check in-flight before the cache: `height_of_latest_verified_header`
+        // is advanced before the blamed-header response arrives, so a height
+        // still being (re)verified must report unavailable rather than be
+        // answered from a cache row that a chain reorg may have made stale.
+        if self.in_flight.read().contains(&height) {
+            bail!(Error::WitnessUnavailable { epoch });
+        }
+
         match self.data_man.verified_blamed_roots_by_height(height) {
             Some(roots) => Ok(roots.into()),
             None => {
-                // we set `height_of_latest_verified_header` before receiving
-                // the response for blamed headers. thus, in some cases, `None`
-                // might mean *haven't received yet* instead of *not blamed*.
-                if self.in_flight.read().contains(&height) {
-                    bail!(Error::WitnessUnavailable { epoch });
-                }
-
                 let header = self
                     .ledger
                     .pivot_header_of(height)
                     .expect("pivot header should exist");
+
+                // A blaming header commits to vectors of roots. Without a
+                // verified witness, its individual roots are unavailable.
+                if header.blame() != 0 {
+                    bail!(Error::WitnessUnavailable { epoch });
+                }
 
                 Ok(VerifiedRoots {
                     state_root_hash: *header.deferred_state_root(),
@@ -332,6 +339,103 @@ impl Witnesses {
             WITNESS_REQUEST_BATCH_SIZE,
             |peer, witnesses| self.send_request(io, peer, witnesses),
         );
+    }
+}
+
+#[cfg(test)]
+mod root_serving_tests {
+    use super::{
+        BlamedHeaderVerifiedRoots, Error, Peers, UniqueId, Witnesses,
+        DEFERRED_STATE_EPOCH_COUNT, H256,
+    };
+    use crate::{
+        block_data_manager::DbType, pow::pow_quality_to_hash,
+        sync::utils::initialize_synchronization_graph,
+    };
+    use cfx_parameters::consensus::GENESIS_GAS_LIMIT;
+    use primitives::BlockHeaderBuilder;
+    use std::sync::Arc;
+
+    #[test]
+    fn serves_only_available_roots() {
+        let db = tempfile::tempdir().unwrap();
+        let (_sync, consensus, data_man, genesis) =
+            initialize_synchronization_graph(
+                db.path().to_str().unwrap(),
+                1,
+                1,
+                1,
+                1,
+                50_000,
+                DbType::Rocksdb,
+            );
+        let ordinary_height = DEFERRED_STATE_EPOCH_COUNT;
+        let witness_height = ordinary_height + 1;
+        let own_roots = [1, 2, 3].map(H256::repeat_byte);
+        let difficulty = *genesis.block_header.difficulty();
+        let mut parent = genesis.hash();
+        for height in 1..=witness_height {
+            let mut header = BlockHeaderBuilder::new()
+                .with_parent_hash(parent)
+                .with_height(height)
+                .with_nonce(height.into())
+                .with_difficulty(difficulty)
+                .with_gas_limit(GENESIS_GAS_LIMIT.into())
+                .with_deferred_state_root(own_roots[0])
+                .with_deferred_receipts_root(own_roots[1])
+                .with_deferred_logs_bloom_hash(own_roots[2])
+                .with_blame(u32::from(height == witness_height))
+                .build();
+            header.pow_hash =
+                Some(pow_quality_to_hash(&difficulty, &header.nonce()));
+            parent = header.compute_hash();
+            data_man.insert_block_header(parent, Arc::new(header), false);
+            consensus.on_new_block(&parent);
+        }
+
+        let witnesses = Witnesses::new(
+            consensus,
+            Arc::new(Peers::new()),
+            Arc::new(UniqueId::new()),
+        );
+        *witnesses.height_of_latest_verified_header.write() = witness_height;
+
+        let root_hashes = |epoch| {
+            witnesses.root_hashes_of(epoch).map(|roots| {
+                [
+                    roots.state_root_hash,
+                    roots.receipts_root_hash,
+                    roots.logs_bloom_hash,
+                ]
+            })
+        };
+
+        assert_eq!(root_hashes(0).unwrap(), own_roots);
+        assert!(matches!(
+            root_hashes(1),
+            Err(Error::WitnessUnavailable { epoch: 1 })
+        ));
+        assert!(matches!(
+            root_hashes(2),
+            Err(Error::WitnessUnavailable { epoch: 2 })
+        ));
+
+        let verified_roots = [4, 5, 6].map(H256::repeat_byte);
+        data_man.insert_blamed_header_verified_roots(
+            witness_height,
+            BlamedHeaderVerifiedRoots {
+                deferred_state_root: verified_roots[0],
+                deferred_receipts_root: verified_roots[1],
+                deferred_logs_bloom_hash: verified_roots[2],
+            },
+        );
+        assert_eq!(root_hashes(1).unwrap(), verified_roots);
+
+        witnesses.in_flight.write().insert(witness_height);
+        assert!(matches!(
+            root_hashes(1),
+            Err(Error::WitnessUnavailable { epoch: 1 })
+        ));
     }
 }
 
