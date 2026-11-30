@@ -301,6 +301,46 @@ mod tests {
     use std::{sync::Arc, time::Duration};
     use threadpool::ThreadPool;
 
+    #[test]
+    fn tx_rlp_size_retry_recovers_the_replacement_body() {
+        let tx = Transaction::from(NativeTransaction::default())
+            .sign(Random.generate().unwrap().secret());
+        let bare = rlp::encode(&tx.transaction);
+        let wrapped = rlp::encode(&bare);
+        let header = BlockHeaderBuilder::new().build();
+        for with_public in [false, true] {
+            let cache = TransactionDataManager::new(
+                Duration::from_secs(600),
+                Arc::new(Mutex::new(ThreadPool::new(1))),
+            );
+            let decode = |item: &[u8]| -> Block {
+                let mut s = rlp::RlpStream::new_list(2);
+                s.append(&header).begin_list(1);
+                if with_public {
+                    s.begin_list(3)
+                        .append_raw(item, 1)
+                        .append(&tx.sender)
+                        .append(&tx.public);
+                    Block::decode_with_tx_public(&rlp::Rlp::new(&s.out()))
+                        .unwrap()
+                } else {
+                    s.append_raw(item, 1);
+                    rlp::decode(&s.out()).unwrap()
+                }
+            };
+            let original = decode(&wrapped);
+            let replacement = decode(&bare);
+            assert_eq!(original, replacement);
+            for (mut block, received) in
+                [(original, wrapped.len()), (replacement, bare.len())]
+            {
+                cache.recover_block(&mut block).unwrap();
+                assert_eq!(block.transactions[0].pre_fork_rlp_size(), received);
+                assert_eq!(block.transactions[0].rlp_size(), bare.len());
+            }
+        }
+    }
+
     /// `recover_block` must re-derive each sender from the signature, not
     /// trust the `sender`/`public` a `GetBlocksWithPublicResponse` peer
     /// supplies.

@@ -1838,15 +1838,15 @@ impl SynchronizationGraph {
                 self.consensus.best_chain_id(),
             );
             match r {
-                Err(Error::Block(BlockError::InvalidTransactionsRoot(e))) => {
-                    warn!("BlockTransactionRoot not match! inserted_block={:?} err={:?}", block, e);
-                    // If the transaction root does not match, it might be
-                    // caused by receiving wrong
-                    // transactions because of conflicting ShortId in
-                    // CompactBlock, or caused by
-                    // adversaries. In either case, we should request the block
-                    // again, and the received block body is
-                    // discarded.
+                Err(
+                    e @ Error::Block(
+                        BlockError::InvalidTransactionsRoot(_)
+                        | BlockError::AmbiguousTransactionSize,
+                    ),
+                ) => {
+                    warn!("Discarding block body for {:?}: {:?}", hash, e);
+                    // A different body or reconstruction can validate against
+                    // this header. Leave it eligible for another request.
                     inner.arena[me].block_ready = false;
                     return BlockInsertionResult::RequestAgain;
                 }

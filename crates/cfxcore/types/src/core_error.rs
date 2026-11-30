@@ -40,6 +40,9 @@ pub enum BlockError {
     InvalidPackedGasLimit(OutOfBounds<U256>),
     /// Total rlp sizes of transactions in block is out of bound.
     InvalidBlockSize(OutOfBounds<u64>),
+    /// Removing optional framing would bring the pre-fork size within the
+    /// limit.
+    AmbiguousTransactionSize,
     InvalidBasePrice(Mismatch<SpaceMap<U256>>),
     /// Timestamp header field is invalid.
     InvalidTimestamp(OutOfBounds<SystemTime>),
@@ -108,6 +111,10 @@ impl fmt::Display for BlockError {
                 format!("Invalid packed gas limit: {}", oob)
             }
             InvalidBlockSize(ref oob) => format!("Invalid block size: {}", oob),
+            AmbiguousTransactionSize => {
+                "Pre-fork transaction size depends on the received encoding"
+                    .into()
+            }
             InvalidTimestamp(ref oob) => {
                 let oob =
                     oob.map(|st| st.elapsed().unwrap_or_default().as_secs());

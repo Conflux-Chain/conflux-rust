@@ -5,6 +5,7 @@ edition = "2021"
 license-file.workspace = true
 
 [dependencies]
+alloy-rlp = { workspace = true }
 byteorder = { workspace = true }
 cfx-types = { workspace = true }
 cfx-bytes = { workspace = true }
