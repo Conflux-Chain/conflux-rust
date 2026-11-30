@@ -135,6 +135,8 @@ mod tests {
         simple_mpt_merkle_root, simple_mpt_proof, MerkleHash,
     };
 
+    use super::super::trie_proof::TrieProofKey::SimpleMptIndex;
+
     #[test]
     fn test_min_repr_bytes() {
         assert_eq!(min_repr_bytes(0x00_00_00_00), 0); // 0
@@ -192,32 +194,36 @@ mod tests {
 
             assert!(proof_size.contains(&proof.number_nodes()));
 
-            // proof should be able to verify correct k-v
+            let index_key = |index| SimpleMptIndex {
+                index,
+                num_keys: num_items,
+            };
             assert!(proof.is_valid_kv(
-                &into_simple_mpt_key(k, num_items),
-                Some(&value_from_key(k)[..]),
+                index_key(k),
+                Some(&value_from_key(k)),
                 &root
             ));
-
-            // proof with incorrect value should fail
+            assert_eq!(
+                proof.get_value(index_key(k), &root),
+                (true, Some(&value_from_key(k)[..]))
+            );
             assert!(!proof.is_valid_kv(
-                &into_simple_mpt_key(k, num_items),
-                Some(&value_from_key(k + 1)[..]),
+                index_key(k),
+                Some(&value_from_key(k + 1)),
                 &root
             ));
-
-            // proof should not be able to verify other values in the trie
-            for other in 0..num_items {
-                if k == other {
-                    continue;
-                }
-
+            for other in (0..num_items).filter(|other| *other != k) {
                 assert!(!proof.is_valid_kv(
-                    &into_simple_mpt_key(other, num_items),
-                    Some(&value_from_key(other)[..]),
+                    index_key(other),
+                    Some(&value_from_key(other)),
                     &root
                 ));
             }
+            assert_eq!(
+                proof.get_value(index_key(num_items), &root),
+                (false, None)
+            );
+            assert!(!proof.is_valid_kv(index_key(num_items), None, &root));
         }
     }
 

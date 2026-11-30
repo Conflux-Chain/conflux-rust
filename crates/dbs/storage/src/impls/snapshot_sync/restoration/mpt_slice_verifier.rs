@@ -235,8 +235,19 @@ impl MptSliceVerifier {
         proof: &TrieProof, key: &[u8],
     ) {
         let keys_and_nodes = proof.compute_snapshot_mpt_path_for_proof(key);
-        for (snapshot_mpt_key, _child_index, trie_node) in keys_and_nodes {
-            boundary_nodes.insert(snapshot_mpt_key, trie_node.clone());
+        for (snapshot_mpt_key, child_index, trie_node) in keys_and_nodes {
+            let parent_nibble = CompressedPathRaw::no_second_nibble(
+                snapshot_mpt_key.path_mask(),
+            )
+            .then_some(child_index);
+            let path = trie_node
+                .proof_path(parent_nibble)
+                .expect("validated snapshot proof path");
+            let mut trie_node = trie_node.clone();
+            if let std::borrow::Cow::Owned(adjusted) = path {
+                trie_node.set_compressed_path(adjusted);
+            }
+            boundary_nodes.insert(snapshot_mpt_key, trie_node);
         }
     }
 }

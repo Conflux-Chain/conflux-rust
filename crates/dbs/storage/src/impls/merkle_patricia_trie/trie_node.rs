@@ -214,6 +214,41 @@ impl<NodeRefT: NodeRefTrait> VanillaTrieNode<NodeRefT> {
 }
 
 impl VanillaTrieNode<MerkleHash> {
+    /// Path for this occurrence of a proof node. `parent_nibble` is the
+    /// high nibble already consumed by the parent, or None at a byte boundary.
+    /// Returns None if a nonempty path's committed alignment disagrees with
+    /// the parent. A shared path can omit the value of the parent nibble.
+    pub(crate) fn proof_path(
+        &self, parent_nibble: Option<u8>,
+    ) -> Option<Cow<'_, CompressedPathRaw>> {
+        let path = &self.compressed_path;
+        if path.path_steps() == 0 {
+            // Both encodings of an empty path have the same Merkle hash.
+            return Some(Cow::Owned(match parent_nibble {
+                None => CompressedPathRaw::default(),
+                Some(nibble) => CompressedPathRaw::new(
+                    &[CompressedPathRaw::from_first_nibble(nibble)],
+                    CompressedPathRaw::first_nibble_mask()
+                        | CompressedPathRaw::second_nibble_mask(),
+                ),
+            }));
+        }
+
+        let skips_first =
+            CompressedPathRaw::second_nibble(path.path_mask()) != 0;
+        if skips_first != parent_nibble.is_some() {
+            return None;
+        }
+        if let Some(nibble) = parent_nibble {
+            if nibble != CompressedPathRaw::first_nibble(path.path_slice()[0]) {
+                let mut adjusted = path.clone();
+                adjusted.set_first_nibble(nibble);
+                return Some(Cow::Owned(adjusted));
+            }
+        }
+        Some(Cow::Borrowed(path))
+    }
+
     pub fn get_children_merkles(&self) -> MaybeMerkleTableRef<'_> {
         if self.get_children_count() > 0 {
             Some(&self.children_table.get_children_table())
@@ -456,4 +491,4 @@ use serde::{
     ser::SerializeStruct,
     Deserialize, Deserializer, Serialize, Serializer,
 };
-use std::{fmt, marker::PhantomData, vec::Vec};
+use std::{borrow::Cow, fmt, marker::PhantomData, vec::Vec};

@@ -11,6 +11,37 @@ pub struct TrieProof {
     number_leaf_nodes: u32,
 }
 
+/// Byte keys start at the trie root. An integer index carries the layout
+/// needed to locate the root of a legacy SimpleMpt proof.
+#[derive(Clone, Copy, Debug)]
+pub enum TrieProofKey<'a> {
+    Bytes(&'a [u8]),
+    SimpleMptIndex { index: usize, num_keys: usize },
+}
+
+impl<'a> TrieProofKey<'a> {
+    fn path(self) -> Option<(Cow<'a, [u8]>, Option<u8>)> {
+        match self {
+            Self::Bytes(key) => Some((Cow::Borrowed(key), None)),
+            Self::SimpleMptIndex { index, num_keys } => {
+                if index >= num_keys {
+                    return None;
+                }
+                let key =
+                    super::simple_mpt::into_simple_mpt_key(index, num_keys);
+                // SimpleMpt omits child edge 0 when every index starts with it.
+                let last_index = (num_keys - 1).to_be_bytes();
+                let first_byte = last_index[last_index.len() - key.len()];
+                Some((Cow::Owned(key), (first_byte < 0x10).then_some(0)))
+            }
+        }
+    }
+}
+
+impl<'a, T: AsRef<[u8]> + ?Sized> From<&'a T> for TrieProofKey<'a> {
+    fn from(key: &'a T) -> Self { Self::Bytes(key.as_ref()) }
+}
+
 /// The node is the child_index child of the node at parent_node_index.
 #[derive(Clone, Debug, PartialEq)]
 struct ParentInfo {
@@ -44,6 +75,26 @@ impl TrieProofNode {
             compressed_path,
         ))
     }
+
+    fn has_valid_merkle(&self) -> bool {
+        let path = self.compressed_path_ref();
+        let mask = path.path_mask();
+        if !matches!(mask, 0 | 0x0f | 0xf0 | 0xff)
+            || (path.path_slice().is_empty() && mask != 0)
+            || path.path_slice().len() > CompressedPathRaw::MAX_PATH_BYTES
+            || self.get_merkle() == &MERKLE_NULL_NODE
+        {
+            return false;
+        }
+
+        let children = self.get_children_table_ref();
+        children.iter().count() == children.get_children_count() as usize
+            && self.get_merkle()
+                == &self.compute_merkle(
+                    Some(children.get_children_table()),
+                    CompressedPathRaw::second_nibble(mask) != 0,
+                )
+    }
 }
 
 impl TrieProof {
@@ -52,6 +103,9 @@ impl TrieProof {
     /// Makes sure that the proof nodes are valid and connected at the time of
     /// creation.
     pub fn new(nodes: Vec<TrieProofNode>) -> Result<Self> {
+        if nodes.iter().any(|node| !node.has_valid_merkle()) {
+            bail!(Error::InvalidTrieProof);
+        }
         let merkle_to_node_index = nodes
             .iter()
             .enumerate()
@@ -121,8 +175,9 @@ impl TrieProof {
     /// Use `None` for exclusion proofs (i.e. there is no value under `key`).
     // NOTE: This API cannot be used to prove that there is a value under `key`
     // but it does not equal a given value. We add this later on if it's needed.
-    pub fn is_valid_kv(
-        &self, key: &[u8], value: Option<&[u8]>, root: &MerkleHash,
+    pub fn is_valid_kv<'k>(
+        &self, key: impl Into<TrieProofKey<'k>>, value: Option<&[u8]>,
+        root: &MerkleHash,
     ) -> bool {
         self.is_valid(key, root, |node| match node {
             None => value == None,
@@ -143,8 +198,8 @@ impl TrieProof {
     }
 
     /// Get the value under `key` starting from `root`.
-    pub fn get_value(
-        &self, key: &[u8], root: &MerkleHash,
+    pub fn get_value<'k>(
+        &self, key: impl Into<TrieProofKey<'k>>, root: &MerkleHash,
     ) -> (bool, Option<&[u8]>) {
         let mut proof_node = None;
         let proof_node_mut = &mut proof_node;
@@ -196,10 +251,13 @@ impl TrieProof {
         })
     }
 
-    fn is_valid<'this: 'pred_param, 'pred_param>(
-        &'this self, path: &[u8], root: &MerkleHash,
+    fn is_valid<'this: 'pred_param, 'pred_param, 'k>(
+        &'this self, path: impl Into<TrieProofKey<'k>>, root: &MerkleHash,
         pred: impl FnOnce(Option<&'pred_param TrieProofNode>) -> bool,
     ) -> bool {
+        let Some((path, mut parent_nibble)) = path.into().path() else {
+            return false;
+        };
         // empty trie
         if root == &MERKLE_NULL_NODE {
             return pred(None);
@@ -209,7 +267,10 @@ impl TrieProof {
         // exclusion proof for an empty trie, covered above
 
         // traverse the trie along `path`
-        let mut key = path;
+        if root != self.get_merkle_root() {
+            return false;
+        }
+        let mut key = path.as_ref();
         let mut hash = root;
 
         loop {
@@ -225,7 +286,10 @@ impl TrieProof {
                 }
             };
 
-            match node.walk::<access_mode::Read>(key) {
+            let Some(path) = node.proof_path(parent_nibble) else {
+                return false;
+            };
+            match walk::<access_mode::Read, _>(key, path.as_ref(), &**node) {
                 WalkStop::Arrived => {
                     return pred(Some(node));
                 }
@@ -238,8 +302,11 @@ impl TrieProof {
                 WalkStop::Descent {
                     key_remaining,
                     child_node,
-                    ..
+                    child_index,
                 } => {
+                    parent_nibble =
+                        CompressedPathRaw::has_second_nibble(path.path_mask())
+                            .then_some(child_index);
                     hash = child_node;
                     key = key_remaining;
                 }
@@ -264,6 +331,9 @@ impl TrieProof {
     pub fn compute_snapshot_mpt_path_for_proof(
         &self, key: &[u8],
     ) -> Vec<(CompressedPathRaw, u8, &VanillaTrieNode<MerkleHash>)> {
+        if key.len() > CompressedPathRaw::MAX_PATH_BYTES {
+            return vec![];
+        }
         let mut full_paths = Vec::with_capacity(self.nodes.len());
         let mut keys_child_indices_and_nodes =
             Vec::with_capacity(self.nodes.len());
@@ -274,7 +344,10 @@ impl TrieProof {
         // root node isn't a child, so we use CHILDREN_COUNT to distinguish
         let mut child_index = CHILDREN_COUNT as u8;
         if let Some(node) = self.nodes.get(0) {
-            full_paths.push(node.compressed_path_ref().into());
+            let Some(root_path) = node.proof_path(None) else {
+                return vec![];
+            };
+            full_paths.push(root_path.into_owned());
             keys_child_indices_and_nodes.push((
                 CompressedPathRaw::default(),
                 child_index,
@@ -301,12 +374,27 @@ impl TrieProof {
                 }
             };
 
-            if child_index < CHILDREN_COUNT as u8 {
-                let parent_node_full_path = full_paths.last().unwrap();
+            let parent_node_full_path = full_paths.last().unwrap();
+            let is_child = child_index < CHILDREN_COUNT as u8;
+            let parent_nibble = (is_child
+                && CompressedPathRaw::has_second_nibble(
+                    parent_node_full_path.path_mask(),
+                ))
+            .then_some(child_index);
+            let Some(path) = node.proof_path(parent_nibble) else {
+                return vec![];
+            };
+            if is_child {
+                if parent_node_full_path.path_slice().len()
+                    + path.path_slice().len()
+                    > CompressedPathRaw::MAX_PATH_BYTES
+                {
+                    return vec![];
+                }
                 let full_path = CompressedPathRaw::join_connected_paths(
                     parent_node_full_path,
                     child_index,
-                    &node.compressed_path_ref(),
+                    path.as_ref(),
                 );
                 keys_child_indices_and_nodes.push((
                     CompressedPathRaw::extend_path(
@@ -319,7 +407,11 @@ impl TrieProof {
                 full_paths.push(full_path);
             }
 
-            match node.walk::<access_mode::Read>(key_remaining) {
+            match walk::<access_mode::Read, _>(
+                key_remaining,
+                path.as_ref(),
+                &**node,
+            ) {
                 WalkStop::Arrived => {
                     return keys_child_indices_and_nodes;
                 }
@@ -414,7 +506,7 @@ use crate::{
         errors::*,
         merkle_patricia_trie::{
             merkle::compute_merkle,
-            walk::{TrieNodeWalkTrait, WalkStop},
+            walk::{walk, WalkStop},
             CompressedPathRaw, CompressedPathTrait, TrieNodeTrait,
             VanillaChildrenTable, VanillaTrieNode, CHILDREN_COUNT,
         },
@@ -428,6 +520,7 @@ use serde::{
     de, ser::SerializeSeq, Deserialize, Deserializer, Serialize, Serializer,
 };
 use std::{
+    borrow::Cow,
     collections::{hash_map::RandomState, HashMap},
     ops::{Deref, DerefMut},
 };

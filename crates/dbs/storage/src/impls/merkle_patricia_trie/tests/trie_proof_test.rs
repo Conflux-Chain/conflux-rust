@@ -132,8 +132,9 @@ fn test_proofs() {
     // wrong hash
     let mut leaf2_wrong = leaf2.clone();
     let mut wrong_merkle = leaf2_wrong.get_merkle().clone();
-    wrong_merkle.as_bytes_mut()[0] = 0x00;
+    wrong_merkle.as_bytes_mut()[0] ^= 1;
     leaf2_wrong.set_merkle(&wrong_merkle);
+    assert!(TrieProof::new(vec![leaf2_wrong.clone()]).is_err());
 
     let proof = TrieProof::new(vec![
         branch.clone(),
@@ -229,4 +230,32 @@ fn test_proofs() {
 
     assert!(!proof.is_valid_path_to(&[], branch_hash, null));
     assert!(!proof.is_valid_path_to(&[0x00], branch_hash, null));
+}
+
+#[test]
+fn test_shared_subtree_uses_each_parent_edge() {
+    let leaf = TrieProofNode::new(
+        Default::default(),
+        Some(Box::new([0xab])),
+        CompressedPathRaw::new(&[0x13], CompressedPathRaw::first_nibble_mask()),
+        true,
+    );
+    let mut children = [MERKLE_NULL_NODE; 16];
+    children[1] = *leaf.get_merkle();
+    children[2] = *leaf.get_merkle();
+    let root =
+        TrieProofNode::new(children.into(), None, Default::default(), false);
+    let proof = TrieProof::new(vec![root, leaf]).unwrap();
+    let proof: TrieProof = rlp::decode(&rlp::encode(&proof)).unwrap();
+    for key in [0x13, 0x23] {
+        assert_eq!(
+            proof.get_value(&[key], proof.get_merkle_root()),
+            (true, Some(&[0xab][..]))
+        );
+        let path = proof.compute_snapshot_mpt_path_for_proof(&[key]);
+        let (db_key, child_index, _) = &path[1];
+        assert_eq!(db_key.path_slice(), &[key & 0xf0]);
+        assert_eq!(*child_index, key >> 4);
+    }
+    assert!(proof.is_valid_kv(&[0x24], None, proof.get_merkle_root()));
 }
