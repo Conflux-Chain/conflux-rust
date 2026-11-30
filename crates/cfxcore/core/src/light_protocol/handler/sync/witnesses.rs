@@ -137,6 +137,11 @@ impl Witnesses {
         match self.data_man.verified_blamed_roots_by_height(height) {
             Some(roots) => Ok(roots.into()),
             None => {
+                // The worker may have marked this height during the cache read.
+                if self.in_flight.read().contains(&height) {
+                    bail!(Error::WitnessUnavailable { epoch });
+                }
+
                 let header = self
                     .ledger
                     .pivot_header_of(height)
