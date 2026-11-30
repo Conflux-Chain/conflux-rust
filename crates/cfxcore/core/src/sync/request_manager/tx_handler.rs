@@ -528,6 +528,13 @@ impl TransactionCacheContainer {
     ) {
         let mut values = Vec::new();
         for (_, transaction) in transactions {
+            // A replacement body must not inherit an inflated pre-fork size
+            // from a previous copy of the same transaction.
+            if transaction.rlp_size.is_some()
+                && transaction.pre_fork_rlp_size() > transaction.rlp_size()
+            {
+                continue;
+            }
             let tx_hash = transaction.hash();
             let short_id = CompactBlock::to_u32(
                 tx_hash[28],

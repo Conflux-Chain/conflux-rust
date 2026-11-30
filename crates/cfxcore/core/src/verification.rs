@@ -494,7 +494,6 @@ impl VerificationConfig {
 
         let block_height = block.block_header.height();
 
-        let mut block_size = 0;
         let transitions = &self.machine.params().transition_heights;
         let consensus_spec =
             &self.machine.params().consensus_spec(block_height);
@@ -507,19 +506,45 @@ impl VerificationConfig {
                 transitions,
                 VerifyTxMode::Remote(consensus_spec),
             )?;
-            block_size += t.rlp_size();
         }
-
-        if block_size > self.max_block_size_in_bytes {
-            return Err(From::from(BlockError::InvalidBlockSize(
-                OutOfBounds {
-                    min: None,
-                    max: Some(self.max_block_size_in_bytes as u64),
-                    found: block_size as u64,
-                },
-            )));
-        }
+        Self::verify_block_size(
+            block,
+            transitions.tx_rlp_size,
+            self.max_block_size_in_bytes,
+        )?;
         Ok(())
+    }
+
+    fn verify_block_size(
+        block: &Block, activation: Option<BlockHeight>, limit: usize,
+    ) -> Result<(), BlockError> {
+        let active =
+            activation.is_some_and(|h| block.block_header.height() >= h);
+        let total = |measure: fn(&TransactionWithSignature) -> usize| {
+            block
+                .transactions
+                .iter()
+                .map(|tx| measure(tx))
+                .sum::<usize>()
+        };
+        let size = if active {
+            total(TransactionWithSignature::rlp_size)
+        } else {
+            total(TransactionWithSignature::pre_fork_rlp_size)
+        };
+        if size <= limit {
+            return Ok(());
+        }
+        // Before activation a cache hit could exclude framing from the sum.
+        if !active && total(TransactionWithSignature::rlp_payload_size) <= limit
+        {
+            return Err(BlockError::AmbiguousTransactionSize);
+        }
+        Err(BlockError::InvalidBlockSize(OutOfBounds {
+            min: None,
+            max: Some(limit as u64),
+            found: size as u64,
+        }))
     }
 
     pub fn verify_sync_graph_ready_block(
@@ -1159,6 +1184,48 @@ mod tests {
         let deserialized: EpochReceiptProof =
             serde_json::from_str(&serialized).unwrap();
         assert_eq!(epoch_proof, deserialized);
+    }
+
+    #[test]
+    fn tx_rlp_size_transition_uses_the_block_height() {
+        use super::{BlockError, VerificationConfig};
+        use primitives::{
+            transaction::TypedNativeTransaction, Block, BlockHeaderBuilder,
+            SignedTransaction, Transaction, TransactionWithSignature,
+        };
+        use std::sync::Arc;
+
+        let tx = TransactionWithSignature::new_unsigned(Transaction::Native(
+            TypedNativeTransaction::Cip2930(Default::default()),
+        ));
+        let raw = rlp::encode(&tx.transaction);
+        let rpc = TransactionWithSignature::from_raw(&raw).unwrap();
+        let wire: TransactionWithSignature =
+            rlp::decode(&rlp::encode(&tx)).unwrap();
+        let check = |height, limit, tx| {
+            let block = Block::new(
+                BlockHeaderBuilder::new().with_height(height).build(),
+                vec![Arc::new(SignedTransaction::new_unsigned(tx))],
+            );
+            VerificationConfig::verify_block_size(&block, Some(2), limit)
+        };
+        let limit = raw.len();
+        assert!(check(1, limit, rpc.clone()).is_ok());
+        assert_eq!(
+            check(1, limit, wire.clone()),
+            Err(BlockError::AmbiguousTransactionSize)
+        );
+        assert!(matches!(
+            check(1, limit - 1, rpc.clone()),
+            Err(BlockError::InvalidBlockSize(_))
+        ));
+        for tx in [rpc, wire] {
+            assert!(matches!(
+                check(2, limit, tx.clone()),
+                Err(BlockError::InvalidBlockSize(_))
+            ));
+            assert!(check(2, tx.rlp_size(), tx).is_ok());
+        }
     }
 
     // A miner can pack transactions whose gas_limit values sum past U256; the
