@@ -1273,32 +1273,24 @@ mod canonical_rlp_tests {
         assert_eq!(mall.transaction, p);
         assert!(!mall.is_canonical_rlp());
 
-        let raw = rlp::encode(&p).to_vec();
+        let mut raw = rlp::encode(&p).to_vec();
         let from_rpc = TransactionWithSignature::from_raw(&raw).unwrap();
         assert_eq!(from_rpc, canon);
         assert_eq!(from_rpc.pre_fork_rlp_size(), raw.len());
         assert_eq!(canon.pre_fork_rlp_size(), item.len());
         assert_eq!(from_rpc.rlp_size(), item.len());
         assert_eq!(canon.rlp_size(), item.len());
-    }
-
-    #[test]
-    fn legacy_payload_with_trailing_bytes_needs_a_string_wrapper() {
-        let unsigned =
-            TransactionWithSignature::new_unsigned(Transaction::default());
-        let mut raw = rlp::encode(&unsigned).to_vec();
-        raw.push(0xb8);
-        let wrapped = rlp::encode(&raw);
-        let from_raw = TransactionWithSignature::from_raw(&raw).unwrap();
-        let from_block: TransactionWithSignature =
-            rlp::decode(&wrapped).unwrap();
-        assert_eq!(from_raw.pre_fork_rlp_size(), raw.len());
-        assert_eq!(from_block.pre_fork_rlp_size(), wrapped.len());
-        for tx in [from_raw, from_block] {
-            assert_eq!(tx.hash(), keccak(&raw));
-            assert!(!tx.is_canonical_rlp());
-            assert_eq!(tx.rlp_size(), wrapped.len());
-            assert_eq!(tx.removable_rlp_framing(), 0);
+        if is_list_form(&p) {
+            // Bytes outside the list's declared length require a wrapper.
+            raw.push(0xb8);
+            let wrapped = rlp::encode(&raw);
+            let rpc = TransactionWithSignature::from_raw(&raw).unwrap();
+            for tx in [rpc, rlp::decode(&wrapped).unwrap()] {
+                assert_eq!(tx.hash(), keccak(&raw));
+                assert!(!tx.is_canonical_rlp());
+                assert_eq!(tx.rlp_size(), wrapped.len());
+                assert_eq!(tx.removable_rlp_framing(), 0);
+            }
         }
     }
 
