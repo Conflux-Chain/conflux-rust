@@ -31,39 +31,36 @@ pub struct BoundarySubtreeIndex {
 }
 
 impl MptSliceVerifier {
-    /// Validity of the inputs should be already checked.
+    /// The caller verifies the proofs against the snapshot root. Each supplied
+    /// boundary must also yield a path that can be used to rebuild the slice.
     pub fn new(
         maybe_left_proof: Option<&TrieProof>, left_key_bound: &[u8],
         maybe_right_proof: Option<&TrieProof>,
         maybe_right_key_bound_excl: Option<&[u8]>, merkle_root: MerkleHash,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut boundary_nodes = HashMap::default();
-
-        if let Some(left_proof) = maybe_left_proof {
-            Self::add_boundary_nodes(
+        let left_path = match maybe_left_proof {
+            Some(proof) => Self::add_boundary_nodes(
                 &mut boundary_nodes,
-                left_proof,
+                proof,
                 left_key_bound,
-            );
-        }
-        if let Some(right_proof) = maybe_right_proof {
-            Self::add_boundary_nodes(
-                &mut boundary_nodes,
-                right_proof,
-                // The right key bound must exists when the proof exists.
-                maybe_right_key_bound_excl.unwrap(),
-            );
-        }
-
+            )?,
+            None => vec![],
+        };
+        let right_path = match (maybe_right_proof, maybe_right_key_bound_excl) {
+            (Some(proof), Some(key)) => {
+                Self::add_boundary_nodes(&mut boundary_nodes, proof, key)?
+            }
+            (None, None) => vec![],
+            _ => bail!(Error::InvalidSnapshotSyncProof),
+        };
         let boundary_nodes_to_load = Self::calculate_boundary_nodes_to_load(
-            maybe_left_proof,
-            left_key_bound,
-            maybe_right_proof,
-            maybe_right_key_bound_excl,
+            &left_path,
+            &right_path,
             &boundary_nodes,
         );
 
-        Self {
+        Ok(Self {
             key_value_inserter: MptCursorRw::new(SliceMptRebuilder {
                 merkle_root,
                 boundary_nodes,
@@ -75,7 +72,7 @@ impl MptSliceVerifier {
             left_key_bound: left_key_bound.into(),
             maybe_right_key_bound_excl: maybe_right_key_bound_excl
                 .map(|r| r.into()),
-        }
+        })
     }
 
     pub fn restore<Key: Borrow<[u8]>>(
@@ -123,9 +120,8 @@ impl MptSliceVerifier {
     }
 
     fn calculate_boundary_nodes_to_load(
-        maybe_left_proof: Option<&TrieProof>, left_key_bound: &[u8],
-        maybe_right_proof: Option<&TrieProof>,
-        maybe_right_key_bound_excl: Option<&[u8]>,
+        left_path: &[(CompressedPathRaw, u8)],
+        right_path: &[(CompressedPathRaw, u8)],
         boundary_nodes: &HashMap<
             CompressedPathRaw,
             VanillaTrieNode<MerkleHash>,
@@ -138,23 +134,18 @@ impl MptSliceVerifier {
         let mut remove_value =
             HashMap::<CompressedPathRaw, bool, RandomState>::default();
 
-        if let Some(left_proof) = maybe_left_proof {
-            let snapshot_mpt_path =
-                left_proof.compute_snapshot_mpt_path_for_proof(left_key_bound);
-
-            let left_bound_snapshot_mpt_key =
-                snapshot_mpt_path.last().unwrap().0.clone();
+        if let Some((left_bound_snapshot_mpt_key, _)) = left_path.last() {
             index_open_left_bounds
                 .insert(left_bound_snapshot_mpt_key.clone(), 0);
             index_open_right_bounds_excl.insert(
                 left_bound_snapshot_mpt_key.clone(),
                 CHILDREN_COUNT as u8,
             );
-            remove_value.insert(left_bound_snapshot_mpt_key, true);
+            remove_value.insert(left_bound_snapshot_mpt_key.clone(), true);
 
-            for i in 0..snapshot_mpt_path.len() - 1 {
-                let mpt_key = snapshot_mpt_path[i].0.clone();
-                let child_index = snapshot_mpt_path[i + 1].1;
+            for edge in left_path.windows(2) {
+                let mpt_key = edge[0].0.clone();
+                let child_index = edge[1].1;
                 index_open_left_bounds.insert(mpt_key.clone(), child_index + 1);
                 index_open_right_bounds_excl
                     .insert(mpt_key.clone(), CHILDREN_COUNT as u8);
@@ -162,26 +153,19 @@ impl MptSliceVerifier {
             }
         }
 
-        if let Some(right_proof) = maybe_right_proof {
-            let snapshot_mpt_path = right_proof
-                .compute_snapshot_mpt_path_for_proof(
-                    // The key_bound must exists when proof exists.
-                    maybe_right_key_bound_excl.unwrap(),
-                );
-
-            for i in 0..snapshot_mpt_path.len() - 1 {
-                let mpt_key = snapshot_mpt_path[i].0.clone();
-                let child_index = snapshot_mpt_path[i + 1].1;
+        if let Some((last_mpt_key, _)) = right_path.last() {
+            for edge in right_path.windows(2) {
+                let mpt_key = edge[0].0.clone();
+                let child_index = edge[1].1;
                 index_open_left_bounds.entry(mpt_key.clone()).or_insert(0);
                 index_open_right_bounds_excl
                     .insert(mpt_key.clone(), child_index);
                 remove_value.entry(mpt_key).or_insert(true);
             }
 
-            let last_mpt_key = snapshot_mpt_path.last().unwrap().0.clone();
             index_open_right_bounds_excl.insert(last_mpt_key.clone(), 0);
             index_open_left_bounds.insert(last_mpt_key.clone(), 0);
-            remove_value.insert(last_mpt_key, false);
+            remove_value.insert(last_mpt_key.clone(), false);
         }
 
         let mut boundary_nodes_to_load = HashMap::default();
@@ -233,8 +217,12 @@ impl MptSliceVerifier {
             VanillaTrieNode<MerkleHash>,
         >,
         proof: &TrieProof, key: &[u8],
-    ) {
+    ) -> Result<Vec<(CompressedPathRaw, u8)>> {
         let keys_and_nodes = proof.compute_snapshot_mpt_path_for_proof(key);
+        if keys_and_nodes.is_empty() {
+            bail!(Error::InvalidSnapshotSyncProof);
+        }
+        let mut boundary_path = Vec::with_capacity(keys_and_nodes.len());
         for (snapshot_mpt_key, child_index, trie_node) in keys_and_nodes {
             let parent_nibble = CompressedPathRaw::no_second_nibble(
                 snapshot_mpt_key.path_mask(),
@@ -242,13 +230,15 @@ impl MptSliceVerifier {
             .then_some(child_index);
             let path = trie_node
                 .proof_path(parent_nibble)
-                .expect("validated snapshot proof path");
+                .ok_or(Error::InvalidSnapshotSyncProof)?;
             let mut trie_node = trie_node.clone();
             if let std::borrow::Cow::Owned(adjusted) = path {
                 trie_node.set_compressed_path(adjusted);
             }
-            boundary_nodes.insert(snapshot_mpt_key, trie_node);
+            boundary_nodes.insert(snapshot_mpt_key.clone(), trie_node);
+            boundary_path.push((snapshot_mpt_key, child_index));
         }
+        Ok(boundary_path)
     }
 }
 
