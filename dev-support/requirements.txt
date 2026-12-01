@@ -268,7 +268,7 @@ rlp==4.1.0
     #   trie
 safe-pysha3==1.0.4
     # via conflux-rust-tests (pyproject.toml)
-semver==3.0.4
+semver==3.1.3
     # via ethereum-execution-spec-tests
 setuptools==83.0.0
     # via conflux-rust-tests (pyproject.toml)
