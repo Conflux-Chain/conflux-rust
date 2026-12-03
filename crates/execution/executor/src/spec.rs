@@ -177,6 +177,8 @@ pub struct TransitionsEpochHeight {
     /// CIP-176: Merge Storage Keys of Repeated Addresses in an Access List
     pub cip176: BlockHeight,
     pub cip_hn_fix: BlockHeight,
+    /// Correct CIP-107 storage collateral refunds at an explicit epoch.
+    pub cip107_refund_fix: Option<BlockHeight>,
 }
 
 impl Default for CommonParams {
@@ -226,6 +228,11 @@ impl CommonParams {
         spec.cip_sigma_fix = number >= self.transition_numbers.cip_sigma_fix;
         spec.params_dao_vote_period = self.params_dao_vote_period;
         spec.cip107 = number >= self.transition_numbers.cip107;
+        spec.cip107_refund_fix = spec.cip107
+            && self
+                .transition_heights
+                .cip107_refund_fix
+                .is_some_and(|transition| height >= transition);
         spec.cip118 = number >= self.transition_numbers.cip118;
         spec.cip119 = number >= self.transition_numbers.cip119;
         spec.cip131 = number >= self.transition_numbers.cip131;

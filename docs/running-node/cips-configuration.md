@@ -27,16 +27,22 @@ If the hardfork configuration parameters are not specified, the system uses the 
 
 If default_transition_time is not specified, the activation time is determined based on the node's mode:
 
-For nodes in test or dev mode, the activation time is set to 1, meaning all CIPs are activated immediately after the blockchain starts.
+For nodes in test or dev mode, the activation time is set to 1, for CIPs that use the default transition time.
 For nodes in other modes, the activation time is set to infinity, meaning all CIPs are deactivated by default.
 Recommendation
-Configuring default_transition_time=1 is sufficient for launching a node with all the latest features, meeting most use cases. Fine-grained CIP activation configurations are primarily intended for developer debugging and are not recommended for mature products.
+Setting `default_transition_time=1` activates upgrades that use this default. Explicit opt-in upgrades require their own activation settings. Fine-grained CIP activation configurations are primarily intended for developer debugging and are not recommended for mature products.
 
 ### Caution
 
 While it is possible to modify the activation time and order of different CIPs using configuration parameters, deviating from the mainnet activation sequence (e.g., activating a CIP from V2.4 before a CIP from V2.1) may lead to unexpected outcomes.
 
 ## Hardfork & CIPs Configuration
+
+The CIP-107 collateral refund correction requires an explicit
+`cip107_refund_fix_transition_height`. With this setting absent, execution
+uses the historical refund rules in all node modes. With a height configured,
+the corrected rules apply starting at that pivot epoch once CIP-107 is active.
+All nodes on the same network must agree on this height.
 
 The following are the hardfork and CIP activation configuration options introduced in each version of Conflux-Rust:
 
