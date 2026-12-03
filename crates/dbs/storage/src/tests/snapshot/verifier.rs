@@ -25,6 +25,7 @@ fn test_slice_verifier_zero_or_one_chunk() {
     assert_eq!(0, slicer_chunk_bounds.len());
     assert!(
         MptSliceVerifier::new(None, &[], None, None, MERKLE_NULL_NODE)
+            .unwrap()
             .restore(&Vec::<Vec<u8>>::new(), &vec![],)
             .map(|result| result.is_valid)
             .unwrap_or(false)
@@ -70,6 +71,7 @@ fn test_slice_verifier_zero_or_one_chunk() {
     }
     assert_eq!(0, slicer_chunk_bounds.len());
     assert!(MptSliceVerifier::new(None, &[], None, None, merkle_root)
+        .unwrap()
         .restore(
             &mpt_kv_iter.kv.iter().map(|kv| &*kv.0).collect(),
             &mpt_kv_iter.kv.iter().map(|kv| kv.1.to_vec()).collect(),
@@ -166,6 +168,7 @@ fn test_slice_verifier() {
             chunk_key_bounds[i + 1].as_ref().map(|v| &**v),
             merkle_root
         )
+        .unwrap()
         .restore(
             &mpt_kv_iter.kv[chunk_start_offset..chunk_bound]
                 .iter()
@@ -210,6 +213,7 @@ fn test_slice_verifier() {
                 chunk_key_bounds[i + 1].as_ref().map(|v| &**v),
                 merkle_root,
             )
+            .unwrap()
             .restore(&keys, &values)
             .map(|result| result.is_valid)
             .unwrap_or(false));
