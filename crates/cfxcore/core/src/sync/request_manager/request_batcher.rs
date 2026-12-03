@@ -1,6 +1,8 @@
 use crate::{
     sync::{
-        message::{GetBlockHashesByEpoch, GetBlockHeaders, GetBlocks},
+        message::{
+            GetBlockHashesByEpoch, GetBlockHeaders, GetBlocks, KeyContainer,
+        },
         request_manager::Request,
     },
     NodeType,
@@ -12,6 +14,31 @@ const DEFAULT_REQUEST_BATCHER_BUCKET_NUMBER: usize = 30;
 const DEFAULT_REQUEST_HEADER_BATCH_SIZE: usize = 100;
 const DEFAULT_REQUEST_BLOCK_BATCH_SIZE: usize = 50;
 const DEFAULT_REQUEST_EPOCH_BATCH_SIZE: usize = 10;
+
+/// Claim missing hashes once across all batches before scheduling any of them.
+pub(super) fn batch_missing_headers(
+    hashes: Vec<H256>, inflight: &KeyContainer,
+    mut submit: impl FnMut(GetBlockHeaders),
+) {
+    let mut request = GetBlockHeaders {
+        request_id: 0,
+        hashes,
+    };
+    request.with_inflight(inflight);
+    if request.is_empty() {
+        return;
+    }
+    if request.hashes.len() <= DEFAULT_REQUEST_HEADER_BATCH_SIZE {
+        submit(request);
+        return;
+    }
+    for hashes in request.hashes.chunks(DEFAULT_REQUEST_HEADER_BATCH_SIZE) {
+        submit(GetBlockHeaders {
+            request_id: 0,
+            hashes: hashes.to_vec(),
+        });
+    }
+}
 
 /// Batch requests that are going to be resent.
 /// Resent requests include: `GetBlockHeaders`, `GetBlockTxn`,
@@ -174,6 +201,24 @@ impl<T: Clone> DelayBucket<T> {
         }
         batches.into_iter()
     }
+}
+
+#[test]
+fn missing_headers_are_batched_after_deduplication() {
+    let limit = DEFAULT_REQUEST_HEADER_BATCH_SIZE;
+    let hashes: Vec<_> =
+        (0..=limit as u64).map(H256::from_low_u64_be).collect();
+    let mut announced = hashes.clone();
+    announced.push(hashes[0]);
+
+    let mut batches = Vec::new();
+    batch_missing_headers(announced, &KeyContainer::default(), |req| {
+        batches.push(req.hashes)
+    });
+    assert_eq!(
+        batches,
+        [hashes[..limit].to_vec(), hashes[limit..].to_vec()]
+    );
 }
 
 #[test]
