@@ -36,11 +36,13 @@ pub trait InternalTransferTracer {
         }
     }
 
-    fn trace_refund_collateral(&mut self, addr: Address, by: U256) {
+    fn trace_refund_collateral(
+        &mut self, addr: Address, by: U256, sponsored: bool,
+    ) {
         if !by.is_zero() {
             self.trace_internal_transfer(
                 StorageCollateral(addr),
-                if addr.is_contract_address() {
+                if sponsored {
                     SponsorBalanceForStorage(addr)
                 } else {
                     Balance(addr.with_native_space())

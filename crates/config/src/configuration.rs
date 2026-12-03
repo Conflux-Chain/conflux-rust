@@ -216,6 +216,9 @@ build_config! {
         (max_difficulty_guard, (Option<U256>), None)
         (max_finalize_confirmation_guard, (Option<u64>), None)
 
+        // This fix requires its own activation epoch.
+        (cip107_refund_fix_transition_height, (Option<u64>), None)
+
         // Mining section.
         (mining_author, (Option<String>), None)
         (mining_type, (Option<String>), None)
@@ -1566,6 +1569,8 @@ impl Configuration {
             params.transition_heights.cip_hn_fix = x;
         }
 
+        params.transition_heights.cip107_refund_fix =
+            self.raw_conf.cip107_refund_fix_transition_height;
         params.max_difficulty_guard = self.raw_conf.max_difficulty_guard;
         params.max_finalize_confirmation_guard =
             self.raw_conf.max_finalize_confirmation_guard;
