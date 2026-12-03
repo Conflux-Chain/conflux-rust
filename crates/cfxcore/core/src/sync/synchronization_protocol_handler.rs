@@ -18,12 +18,14 @@ use crate::{
         },
         request_manager::{try_get_block_hashes, Request},
         state::SnapshotChunkSync,
+        synchronization_graph::BlockHeaderInsertionResult,
         synchronization_phases::{SyncPhaseType, SynchronizationPhaseManager},
         synchronization_state::PeerFilter,
         StateSyncConfiguration,
         SYNCHRONIZATION_PROTOCOL_OLD_VERSIONS_TO_SUPPORT,
         SYNCHRONIZATION_PROTOCOL_VERSION, SYNC_PROTO_V1, SYNC_PROTO_V2,
     },
+    verification::latest_acceptable_timestamp,
     ConsensusGraph, NodeType,
 };
 use cfx_internal_common::ChainIdParamsDeprecated;
@@ -243,7 +245,6 @@ impl TaskSize for LocalMessageTask {}
 
 struct FutureBlockContainerInner {
     capacity: usize,
-    size: usize,
     container: BTreeMap<u64, HashSet<H256>>,
 
     // The value is a tuple of the header corresponding to a hash and the peer
@@ -257,7 +258,6 @@ impl FutureBlockContainerInner {
     pub fn new(capacity: usize) -> Self {
         FutureBlockContainerInner {
             capacity,
-            size: 0,
             container: BTreeMap::new(),
             hash_to_header_and_peer: Default::default(),
         }
@@ -290,11 +290,9 @@ impl FutureBlockContainer {
             inner
                 .hash_to_header_and_peer
                 .insert(header_hash, (header, peer));
-            inner.size += 1;
         }
 
-        if inner.size > inner.capacity {
-            let mut removed = false;
+        if inner.hash_to_header_and_peer.len() > inner.capacity {
             let mut empty_slots = Vec::new();
             for entry in inner.container.iter_mut().rev() {
                 if entry.1.is_empty() {
@@ -305,16 +303,10 @@ impl FutureBlockContainer {
                 let hash = *entry.1.iter().next().unwrap();
                 entry.1.remove(&hash);
                 inner.hash_to_header_and_peer.remove(&hash);
-                removed = true;
-
                 if entry.1.is_empty() {
                     empty_slots.push(*entry.0);
                 }
                 break;
-            }
-
-            if removed {
-                inner.size -= 1;
             }
 
             for slot in empty_slots {
@@ -1044,6 +1036,10 @@ impl SynchronizationProtocolHandler {
     fn on_blocks_inner(
         &self, io: &dyn NetworkContext, task: RecoverPublicTask,
     ) -> Result<(), Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let mut need_to_relay = Vec::new();
         let mut received_blocks = HashSet::new();
         let mut dependent_hashes = HashSet::new();
@@ -1060,12 +1056,22 @@ impl SynchronizationProtocolHandler {
                 warn!("Response has not requested block {:?}", hash);
                 continue;
             }
+            let known_header = self.graph.admitted_block_header(&hash);
+            if known_header.is_none()
+                && self.graph.verification_config.verify_timestamp
+                && block.block_header.timestamp()
+                    > latest_acceptable_timestamp(now)
+            {
+                // Leave this hash missing so blocks_received retries it with
+                // backoff.
+                continue;
+            }
             if let Err(e) = self.graph.data_man.recover_block(&mut block) {
                 warn!("Recover block {:?} with error {:?}", hash, e);
                 continue;
             }
 
-            match self.graph.block_header_by_hash(&hash) {
+            match known_header {
                 Some(header) => block.block_header = header,
                 None => {
                     // Blocks may be synced directly without inserting headers
@@ -1079,6 +1085,12 @@ impl SynchronizationProtocolHandler {
                         false, // insert_into_consensus
                         true,  // persistent
                     );
+                    if matches!(
+                        insert_result,
+                        BlockHeaderInsertionResult::TemporarySkipped
+                    ) {
+                        continue;
+                    }
                     if !insert_result.should_process_body() {
                         // If the header is invalid or the block has been
                         // processed in consensus, we do not need to request the
@@ -1495,14 +1507,27 @@ impl SynchronizationProtocolHandler {
     }
 
     pub fn check_future_blocks(&self, io: &dyn NetworkContext) {
+        let Some(phase_lock) = self.phase_manager_lock.try_lock() else {
+            return;
+        };
+        let syncing_headers =
+            self.phase_manager.get_current_phase().phase_type()
+                == SyncPhaseType::CatchUpSyncBlockHeader;
+        if !syncing_headers && !self.need_requesting_blocks() {
+            return; // Keep the headers queued while insertion is paused.
+        }
         let now_timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         let mut missed_body_block_hashes = HashMap::new();
+        let mut missing_headers = HashSet::new();
         let mut need_to_relay = HashSet::new();
-        let headers = self.graph.future_blocks.get_before(now_timestamp);
+        let headers = self
+            .graph
+            .future_blocks
+            .get_before(latest_acceptable_timestamp(now_timestamp));
 
         if headers.is_empty() {
             return;
@@ -1514,24 +1539,40 @@ impl SynchronizationProtocolHandler {
                 &mut header,
                 true,
                 false,
-                self.insert_header_to_consensus(),
+                syncing_headers,
                 true,
             );
-            if insert_result.is_new_valid() {
-                need_to_relay.extend(to_relay);
-
-                // check block body
-                if !self.graph.contains_block(&hash) {
-                    // There are no duplicate headers in `future_blocks`, so
-                    // using Vec for each peer is enough.
-                    missed_body_block_hashes
-                        .entry(peer)
-                        .or_insert(Vec::new())
-                        .push(hash);
-                }
+            if !insert_result.is_new_valid() {
+                continue;
+            }
+            missing_headers.extend(
+                std::iter::once(header.parent_hash())
+                    .chain(header.referee_hashes())
+                    .filter(|h| !self.graph.contains_block_header(h))
+                    .copied(),
+            );
+            if syncing_headers {
+                continue;
+            }
+            need_to_relay.extend(to_relay);
+            if !self.graph.contains_block(&hash) {
+                missed_body_block_hashes
+                    .entry(peer)
+                    .or_insert_with(Vec::new)
+                    .push(hash);
             }
         }
 
+        drop(phase_lock);
+
+        if !missing_headers.is_empty() {
+            self.request_block_headers(
+                io,
+                None,
+                missing_headers.into_iter().collect(),
+                false,
+            );
+        }
         for (peer, missing_hashes) in missed_body_block_hashes {
             // request missing blocks from the peer where we receive their
             // headers.
@@ -1972,6 +2013,28 @@ impl NetworkProtocolHandler for SynchronizationProtocolHandler {
 #[cfg(test)]
 mod tests {
     use super::peer_epoch_request_until;
+
+    #[test]
+    fn future_timestamp_queue_releases_at_boundary_and_reuses_capacity() {
+        use super::{latest_acceptable_timestamp, FutureBlockContainer};
+        use primitives::BlockHeaderBuilder;
+
+        let queue = FutureBlockContainer::new(1);
+        for timestamp in [420, u64::MAX] {
+            let header =
+                BlockHeaderBuilder::new().with_timestamp(timestamp).build();
+            let peer = Default::default();
+            queue.insert(header.clone(), peer);
+            assert!(queue
+                .get_before(latest_acceptable_timestamp(timestamp - 301))
+                .is_empty());
+            assert_eq!(
+                queue.get_before(latest_acceptable_timestamp(timestamp - 300)),
+                vec![(header, peer)]
+            );
+        }
+        assert_eq!(latest_acceptable_timestamp(u64::MAX), u64::MAX);
+    }
 
     #[test]
     fn peer_epoch_request_bounds_are_exact_and_overflow_safe() {

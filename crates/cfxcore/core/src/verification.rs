@@ -41,6 +41,10 @@ use serde_derive::{Deserialize, Serialize};
 use std::{collections::HashSet, convert::TryInto, sync::Arc};
 use unexpected::{Mismatch, OutOfBounds};
 
+pub(crate) fn latest_acceptable_timestamp(now: u64) -> u64 {
+    now.saturating_add(ACCEPTABLE_TIME_DRIFT)
+}
+
 #[derive(Clone)]
 pub struct VerificationConfig {
     pub verify_timestamp: bool,
@@ -351,7 +355,7 @@ impl VerificationConfig {
     pub fn validate_header_timestamp(
         &self, header: &BlockHeader, now: u64,
     ) -> Result<(), SyncError> {
-        let invalid_threshold = now + VALID_TIME_DRIFT;
+        let invalid_threshold = now.saturating_add(VALID_TIME_DRIFT);
         if header.timestamp() > invalid_threshold {
             warn!("block {} has incorrect timestamp", header.hash());
             return Err(SyncError::InvalidTimestamp.into());
