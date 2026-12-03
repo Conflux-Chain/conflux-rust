@@ -29,8 +29,8 @@ pub(super) fn g1_add(input: &[u8]) -> Result<Vec<u8>, String> {
     // NB: There is no subgroup check for the G1 addition precompile.
     //
     // So we set the subgroup checks here to `false`
-    let a_aff = &extract_g1_input(&input[..G1_INPUT_ITEM_LENGTH], false)?;
-    let b_aff = &extract_g1_input(&input[G1_INPUT_ITEM_LENGTH..], false)?;
+    let a_aff = &extract_g1_input(&input[..G1_INPUT_ITEM_LENGTH], false, true)?;
+    let b_aff = &extract_g1_input(&input[G1_INPUT_ITEM_LENGTH..], false, true)?;
 
     let mut b = blst_p1::default();
     // SAFETY: `b` and `b_aff` are blst values.

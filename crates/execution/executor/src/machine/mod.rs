@@ -53,6 +53,7 @@ pub struct Machine {
     vm_factory: VmFactory,
     builtins: Arc<BTreeMap<Address, Builtin>>,
     builtins_evm: Arc<BTreeMap<Address, Builtin>>,
+    bls_repaired: Arc<BTreeMap<Address, Builtin>>,
     internal_contracts: Arc<InternalContractMap>,
     #[cfg(test)]
     max_depth: Option<usize>,
@@ -65,6 +66,7 @@ impl Machine {
             vm_factory,
             builtins: Arc::new(BTreeMap::new()),
             builtins_evm: Arc::new(BTreeMap::new()),
+            bls_repaired: Arc::new(BTreeMap::new()),
             internal_contracts: Arc::new(InternalContractMap::default()),
             #[cfg(test)]
             max_depth: None,
@@ -76,6 +78,7 @@ impl Machine {
     ) -> Machine {
         let builtin = new_builtin_map(&params, Space::Native);
         let builtin_evm = new_builtin_map(&params, Space::Ethereum);
+        let bls_repaired = new_bls_map(&params, true);
 
         let internal_contracts = InternalContractMap::new(&params);
         Machine {
@@ -83,6 +86,7 @@ impl Machine {
             vm_factory,
             builtins: Arc::new(builtin),
             builtins_evm: Arc::new(builtin_evm),
+            bls_repaired: Arc::new(bls_repaired),
             internal_contracts: Arc::new(internal_contracts),
             #[cfg(test)]
             max_depth: None,
@@ -97,6 +101,13 @@ impl Machine {
             Space::Native => &self.builtins,
             Space::Ethereum => &self.builtins_evm,
         };
+        let repaired =
+            epoch_height >= self.params.transition_heights.bls12_curve_check;
+        if repaired {
+            if let Some(b) = self.bls_repaired.get(&address.address) {
+                return b.is_active(block_number, epoch_height).then_some(b);
+            }
+        }
         builtins.get(&address.address).and_then(|b| {
             if b.is_active(block_number, epoch_height) {
                 Some(b)
@@ -143,6 +154,24 @@ impl Machine {
     pub fn vm_factory(&self) -> VmFactory { self.vm_factory.clone() }
 
     pub fn vm_factory_ref(&self) -> &VmFactory { &self.vm_factory }
+}
+
+fn new_bls_map(
+    params: &CommonParams, curve_check: bool,
+) -> BTreeMap<Address, Builtin> {
+    build_bls12_builtin_map(curve_check)
+        .into_iter()
+        .map(|(address, price, implementation)| {
+            (
+                Address::from(H256::from_low_u64_be(address)),
+                Builtin::new(
+                    price,
+                    implementation,
+                    params.transition_heights.activate_at(|t| t.eip2537),
+                ),
+            )
+        })
+        .collect()
 }
 
 fn new_builtin_map(
@@ -261,7 +290,7 @@ fn new_builtin_map(
             params.transition_numbers.activate_at(|t| t.cip144),
         ),
     );
-    for (address, price_plan, bls12_impl) in build_bls12_builtin_map() {
+    for (address, price_plan, bls12_impl) in build_bls12_builtin_map(false) {
         btree.insert(
             Address::from(H256::from_low_u64_be(address)),
             Builtin::new(
@@ -284,4 +313,120 @@ fn new_builtin_map(
     );
 
     btree
+}
+
+#[cfg(test)]
+mod bls_gate_tests {
+    use super::*;
+    use cfx_bytes::BytesRef;
+
+    fn params(gate: u64, eip2537: u64) -> CommonParams {
+        let mut p = CommonParams::default();
+        p.transition_heights.bls12_curve_check = gate;
+        p.transition_heights.eip2537 = eip2537;
+        p
+    }
+
+    fn address(space: Space, value: u64) -> AddressWithSpace {
+        AddressWithSpace {
+            address: Address::from(H256::from_low_u64_be(value)),
+            space,
+        }
+    }
+
+    #[test]
+    fn routes_bls_by_epoch_height_for_both_spaces() {
+        let h = 100;
+        let machine =
+            Machine::new_with_builtin(params(h, 0), VmFactory::new(0));
+        for space in [Space::Native, Space::Ethereum] {
+            let legacy_map = match space {
+                Space::Native => &machine.builtins,
+                Space::Ethereum => &machine.builtins_evm,
+            };
+            for address_value in [0x0c, 0x0e, 0x0f] {
+                let addr = address(space, address_value);
+                let legacy = machine.builtin(&addr, 1_000_000, h - 1).unwrap();
+                let repaired = machine.builtin(&addr, 1, h).unwrap();
+                assert!(std::ptr::eq(
+                    legacy,
+                    legacy_map.get(&addr.address).unwrap()
+                ));
+                assert!(std::ptr::eq(
+                    repaired,
+                    machine.bls_repaired.get(&addr.address).unwrap()
+                ));
+                assert!(std::ptr::eq(
+                    machine.builtin(&addr, 1, h + 1).unwrap(),
+                    repaired
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn original_eip2537_gate_precedes_repair_gate() {
+        let machine =
+            Machine::new_with_builtin(params(100, 200), VmFactory::new(0));
+        for space in [Space::Native, Space::Ethereum] {
+            for address_value in [0x0c, 0x0e, 0x0f] {
+                assert!(machine
+                    .builtin(&address(space, address_value), 1, 199)
+                    .is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn default_gate_and_valid_infinity_behavior() {
+        let machine = Machine::new_with_builtin(
+            CommonParams::default(),
+            VmFactory::new(0),
+        );
+        assert_eq!(
+            machine.params.transition_heights.bls12_curve_check,
+            u64::MAX
+        );
+        let cases = [(0x0c, 160usize), (0x0e, 288), (0x0f, 384)];
+        for space in [Space::Native, Space::Ethereum] {
+            for (address_value, input_len) in cases {
+                let addr = address(space, address_value);
+                let legacy = machine.builtin(&addr, 1, 0).unwrap();
+                let repaired = machine.builtin(&addr, 1, u64::MAX).unwrap();
+                let input = vec![0u8; input_len];
+                let spec = machine.spec(1, 0);
+                let mut old_out = Vec::new();
+                let mut new_out = Vec::new();
+                legacy
+                    .execute(&input, &mut BytesRef::Flexible(&mut old_out))
+                    .unwrap();
+                repaired
+                    .execute(&input, &mut BytesRef::Flexible(&mut new_out))
+                    .unwrap();
+                assert_eq!(old_out, new_out);
+                assert_eq!(
+                    legacy.cost(&input, &spec),
+                    repaired.cost(&input, &spec)
+                );
+                if address_value == 0x0f {
+                    assert_eq!(new_out, [vec![0u8; 31], vec![1]].concat());
+                }
+            }
+        }
+        for (address_value, input_len, output_len) in
+            [(0x0b, 256usize, 128usize), (0x0d, 512, 256)]
+        {
+            let builtin = machine
+                .builtin(&address(Space::Native, address_value), 1, 0)
+                .unwrap();
+            let mut out = Vec::new();
+            builtin
+                .execute(
+                    &vec![0u8; input_len],
+                    &mut BytesRef::Flexible(&mut out),
+                )
+                .unwrap();
+            assert_eq!(out.len(), output_len);
+        }
+    }
 }
