@@ -126,40 +126,34 @@ impl Witnesses {
             bail!(Error::WitnessUnavailable { epoch });
         }
 
-        // Check in-flight before the cache: `height_of_latest_verified_header`
-        // is advanced before the blamed-header response arrives, so a height
-        // still being (re)verified must report unavailable rather than be
-        // answered from a cache row that a chain reorg may have made stale.
-        if self.in_flight.read().contains(&height) {
+        {
+            // Keep the worker from marking this height during the cache read.
+            let in_flight = self.in_flight.read();
+            if in_flight.contains(&height) {
+                bail!(Error::WitnessUnavailable { epoch });
+            }
+            if let Some(roots) =
+                self.data_man.verified_blamed_roots_by_height(height)
+            {
+                return Ok(roots.into());
+            }
+        }
+
+        let header = self
+            .ledger
+            .pivot_header_of(height)
+            .expect("pivot header should exist");
+        // A blaming header commits to vectors of roots. Without a verified
+        // witness, its individual roots are unavailable.
+        if header.blame() != 0 {
             bail!(Error::WitnessUnavailable { epoch });
         }
 
-        match self.data_man.verified_blamed_roots_by_height(height) {
-            Some(roots) => Ok(roots.into()),
-            None => {
-                // The worker may have marked this height during the cache read.
-                if self.in_flight.read().contains(&height) {
-                    bail!(Error::WitnessUnavailable { epoch });
-                }
-
-                let header = self
-                    .ledger
-                    .pivot_header_of(height)
-                    .expect("pivot header should exist");
-
-                // A blaming header commits to vectors of roots. Without a
-                // verified witness, its individual roots are unavailable.
-                if header.blame() != 0 {
-                    bail!(Error::WitnessUnavailable { epoch });
-                }
-
-                Ok(VerifiedRoots {
-                    state_root_hash: *header.deferred_state_root(),
-                    receipts_root_hash: *header.deferred_receipts_root(),
-                    logs_bloom_hash: *header.deferred_logs_bloom_hash(),
-                })
-            }
-        }
+        Ok(VerifiedRoots {
+            state_root_hash: *header.deferred_state_root(),
+            receipts_root_hash: *header.deferred_receipts_root(),
+            logs_bloom_hash: *header.deferred_logs_bloom_hash(),
+        })
     }
 
     /// Lowest pivot height the header at `witness` vouches for (`witness -
@@ -416,6 +410,11 @@ mod root_serving_tests {
         };
 
         assert_eq!(root_hashes(0).unwrap(), own_roots);
+        witnesses.in_flight.write().insert(ordinary_height);
+        assert!(matches!(
+            root_hashes(0),
+            Err(Error::WitnessUnavailable { epoch: 0 })
+        ));
         assert!(matches!(
             root_hashes(1),
             Err(Error::WitnessUnavailable { epoch: 1 })
