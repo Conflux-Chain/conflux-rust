@@ -177,6 +177,7 @@ pub struct TransitionsEpochHeight {
     /// CIP-176: Merge Storage Keys of Repeated Addresses in an Access List
     pub cip176: BlockHeight,
     pub cip_hn_fix: BlockHeight,
+    pub warm_skipped_call_delegation: Option<BlockHeight>,
 }
 
 impl Default for CommonParams {
@@ -254,6 +255,12 @@ impl CommonParams {
         spec.cip174 = height >= self.transition_heights.cip174;
         spec.cip175 = height >= self.transition_heights.cip175;
         spec.cip176 = height >= self.transition_heights.cip176;
+        spec.warm_skipped_call_delegation = spec.cip7702
+            && spec.cip645.eip_cold_warm_access
+            && self
+                .transition_heights
+                .warm_skipped_call_delegation
+                .is_some_and(|activation| height >= activation);
 
         spec.overwrite_gas_plan_by_cip();
 
