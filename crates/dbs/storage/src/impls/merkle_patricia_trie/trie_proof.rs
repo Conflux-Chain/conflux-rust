@@ -334,7 +334,7 @@ impl TrieProof {
         if key.len() > CompressedPathRaw::MAX_PATH_BYTES {
             return vec![];
         }
-        let mut full_paths = Vec::with_capacity(self.nodes.len());
+        let mut full_path;
         let mut keys_child_indices_and_nodes =
             Vec::with_capacity(self.nodes.len());
         // At the time of coding, The root node is guaranteed to have empty
@@ -347,7 +347,7 @@ impl TrieProof {
             let Some(root_path) = node.proof_path(None) else {
                 return vec![];
             };
-            full_paths.push(root_path.into_owned());
+            full_path = root_path.into_owned();
             keys_child_indices_and_nodes.push((
                 CompressedPathRaw::default(),
                 child_index,
@@ -374,37 +374,29 @@ impl TrieProof {
                 }
             };
 
-            let parent_node_full_path = full_paths.last().unwrap();
             let is_child = child_index < CHILDREN_COUNT as u8;
             let parent_nibble = (is_child
-                && CompressedPathRaw::has_second_nibble(
-                    parent_node_full_path.path_mask(),
-                ))
+                && CompressedPathRaw::has_second_nibble(full_path.path_mask()))
             .then_some(child_index);
             let Some(path) = node.proof_path(parent_nibble) else {
                 return vec![];
             };
             if is_child {
-                if parent_node_full_path.path_slice().len()
-                    + path.path_slice().len()
+                if full_path.path_slice().len() + path.path_slice().len()
                     > CompressedPathRaw::MAX_PATH_BYTES
                 {
                     return vec![];
                 }
-                let full_path = CompressedPathRaw::join_connected_paths(
-                    parent_node_full_path,
-                    child_index,
-                    path.as_ref(),
-                );
                 keys_child_indices_and_nodes.push((
-                    CompressedPathRaw::extend_path(
-                        parent_node_full_path,
-                        child_index,
-                    ),
+                    CompressedPathRaw::extend_path(&full_path, child_index),
                     child_index,
                     &**node,
                 ));
-                full_paths.push(full_path);
+                full_path = CompressedPathRaw::join_connected_paths(
+                    &full_path,
+                    child_index,
+                    path.as_ref(),
+                );
             }
 
             match walk::<access_mode::Read, _>(
