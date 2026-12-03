@@ -747,12 +747,25 @@ impl SynchronizationGraphInner {
             })));
         }
 
-        // Pivot-chain difficulty adjustment assumes that timestamps are
-        // nondecreasing. Full-node peer ingress checks wall-clock drift.
-        verify_parent_timestamp(
-            parent_timestamp,
-            self.arena[index].block_header.timestamp(),
-        )?;
+        // Wall-clock drift is checked at receipt.
+        // Conflux requires that the timestamp of each
+        // block must be later than or equal to its parent's timestamp.
+        // This is achieved through adjusting the timestamp of a newly
+        // generated block to the one later than its parent's timestamp.
+        // This is also enough for difficulty adjustment computation where
+        // the timespan in the adjustment period is only computed based on
+        // timestamps of pivot chain blocks.
+        let my_timestamp = self.arena[index].block_header.timestamp();
+        if let Err(error) =
+            verify_parent_timestamp(parent_timestamp, my_timestamp)
+        {
+            warn!("Invalid timestamp: parent {:?} timestamp {}, me {:?} timestamp {}",
+                  self.arena[index].block_header.parent_hash(),
+                  parent_timestamp,
+                  self.arena[index].block_header.hash(),
+                  my_timestamp);
+            return Err(error.into());
+        }
 
         let parent_gas_limit = parent_gas_limit
             * if epoch == self.machine.params().transition_heights.cip1559 {
@@ -1024,8 +1037,7 @@ pub struct SynchronizationGraph {
     /// Each element is <block_hash, ignore_body>
     new_block_hashes: Arc<Channel<H256>>,
 
-    /// The blocks whose timestamps are near future.
-    /// They will be inserted into sync graph inner at their timestamp.
+    /// Headers waiting to enter the acceptable time drift window.
     pub future_blocks: FutureBlockContainer,
 
     machine: Arc<Machine>,
@@ -1359,6 +1371,15 @@ impl SynchronizationGraph {
         );
 
         info!("Finish reconstructing the pivot chain of length {}, start to sync from peers", self.consensus.best_epoch_number());
+    }
+
+    /// Only headers already in the arena can receive a block body.
+    pub(super) fn admitted_block_header(
+        &self, hash: &H256,
+    ) -> Option<BlockHeader> {
+        let inner = self.inner.read();
+        let index = *inner.hash_to_arena_indices.get(hash)?;
+        Some(inner.arena[index].block_header.as_ref().clone())
     }
 
     /// Return None if `hash` is not in sync graph

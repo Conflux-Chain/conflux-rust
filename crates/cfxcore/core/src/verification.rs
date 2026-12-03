@@ -41,25 +41,8 @@ use serde_derive::{Deserialize, Serialize};
 use std::{collections::HashSet, convert::TryInto, sync::Arc};
 use unexpected::{Mismatch, OutOfBounds};
 
-/// Local admission policy for peer timestamps.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TimestampStatus {
-    Accept,
-    Defer,
-    TooFarAhead,
-}
-
-impl TimestampStatus {
-    fn classify(timestamp: u64, now: u64, verify: bool) -> Self {
-        let drift = timestamp.saturating_sub(now);
-        if !verify || drift <= ACCEPTABLE_TIME_DRIFT {
-            Self::Accept
-        } else if drift <= VALID_TIME_DRIFT {
-            Self::Defer
-        } else {
-            Self::TooFarAhead
-        }
-    }
+pub(crate) fn latest_acceptable_timestamp(now: u64) -> u64 {
+    now.saturating_add(ACCEPTABLE_TIME_DRIFT)
 }
 
 #[derive(Clone)]
@@ -372,23 +355,12 @@ impl VerificationConfig {
     pub fn validate_header_timestamp(
         &self, header: &BlockHeader, now: u64,
     ) -> Result<(), SyncError> {
-        if TimestampStatus::classify(header.timestamp(), now, true)
-            == TimestampStatus::TooFarAhead
-        {
+        let invalid_threshold = now.saturating_add(VALID_TIME_DRIFT);
+        if header.timestamp() > invalid_threshold {
             warn!("block {} has incorrect timestamp", header.hash());
             return Err(SyncError::InvalidTimestamp.into());
         }
         Ok(())
-    }
-
-    pub(crate) fn timestamp_status(
-        &self, header: &BlockHeader, now: u64,
-    ) -> TimestampStatus {
-        TimestampStatus::classify(
-            header.timestamp(),
-            now,
-            self.verify_timestamp,
-        )
     }
 
     fn is_pos_enabled_at_height(&self, height: u64) -> bool {
@@ -1134,28 +1106,6 @@ mod tests {
     use cfx_storage::{
         CompressedPathRaw, TrieProof, TrieProofNode, VanillaChildrenTable,
     };
-
-    #[test]
-    fn peer_header_timestamp_drift_boundaries() {
-        use super::TimestampStatus::{self, Accept, Defer, TooFarAhead};
-
-        // Re-evaluate the same header as the local clock catches up.
-        let timestamp = u64::MAX;
-        for (ahead, expected) in [
-            (601, TooFarAhead),
-            (600, Defer),
-            (301, Defer),
-            (300, Accept),
-            (0, Accept),
-        ] {
-            assert_eq!(
-                TimestampStatus::classify(timestamp, timestamp - ahead, true),
-                expected
-            );
-        }
-        assert_eq!(TimestampStatus::classify(0, timestamp, true), Accept);
-        assert_eq!(TimestampStatus::classify(timestamp, 0, false), Accept);
-    }
 
     #[test]
     fn test_rlp_epoch_receipt_proof() {
