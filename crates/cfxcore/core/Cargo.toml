@@ -35,6 +35,7 @@ lazy_static = { workspace = true }
 link-cut-tree = { workspace = true }
 log = { workspace = true }
 log4rs = { workspace = true, features = ["background_rotation", "gzip"] }
+linked-hash-map = { workspace = true }
 lru_time_cache = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
