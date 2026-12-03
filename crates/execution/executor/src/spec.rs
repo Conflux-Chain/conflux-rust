@@ -158,6 +158,8 @@ pub struct TransitionsEpochHeight {
     pub eip2935: BlockHeight,
     /// EIP-2537: Precompile for BLS12-381 curve operations
     pub eip2537: BlockHeight,
+    /// Local BLS12-381 independent curve-validation repair gate.
+    pub bls12_curve_check: BlockHeight,
     /// EIP-7623: Increase calldata cost
     pub eip7623: BlockHeight,
     pub cip_c2_fix: BlockHeight,
@@ -183,6 +185,8 @@ impl Default for CommonParams {
     fn default() -> Self {
         let mut base_block_rewards = BTreeMap::new();
         base_block_rewards.insert(0, INITIAL_BASE_MINING_REWARD_IN_UCFX.into());
+        let mut transition_heights = TransitionsEpochHeight::default();
+        transition_heights.bls12_curve_check = u64::MAX;
         CommonParams {
             maximum_extra_data_size: 0x20,
             network_id: 0x1,
@@ -198,7 +202,7 @@ impl Default for CommonParams {
             params_dao_vote_period: DAO_PARAMETER_VOTE_PERIOD,
             early_set_internal_contracts_states: false,
             transition_numbers: Default::default(),
-            transition_heights: Default::default(),
+            transition_heights,
             min_base_price: SpaceMap::default(),
             max_difficulty_guard: None,
             max_finalize_confirmation_guard: None,

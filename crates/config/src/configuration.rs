@@ -198,6 +198,7 @@ build_config! {
         (c2_fix_transition_height, (Option<u64>), None)
         // V3.0
         (eoa_code_transition_height, (Option<u64>), None)
+        (bls12_curve_check_transition_height, (Option<u64>), None)
         (cip151_transition_height, (Option<u64>), None)
         (cip645_transition_height, (Option<u64>), None)
         (cip145_fix_transition_height, (Option<u64>), None)
@@ -1527,6 +1528,10 @@ impl Configuration {
             self.raw_conf.eoa_code_transition_height.unwrap_or(default_transition_time);
             params.transition_heights => { cip150, cip151, cip152, cip154, cip7702, cip645, eip2537, eip2935, eip7623, cip145_fix }
         );
+        params.transition_heights.bls12_curve_check = self
+            .raw_conf
+            .bls12_curve_check_transition_height
+            .unwrap_or(u64::MAX);
         if let Some(x) = self.raw_conf.cip151_transition_height {
             params.transition_heights.cip151 = x;
         }
