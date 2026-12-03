@@ -216,6 +216,9 @@ build_config! {
         (max_difficulty_guard, (Option<U256>), None)
         (max_finalize_confirmation_guard, (Option<u64>), None)
 
+        // Unscheduled consensus upgrade.
+        (warm_skipped_call_delegation_transition_height, (Option<u64>), None)
+
         // Mining section.
         (mining_author, (Option<String>), None)
         (mining_type, (Option<String>), None)
@@ -1569,6 +1572,9 @@ impl Configuration {
         params.max_difficulty_guard = self.raw_conf.max_difficulty_guard;
         params.max_finalize_confirmation_guard =
             self.raw_conf.max_finalize_confirmation_guard;
+
+        params.transition_heights.warm_skipped_call_delegation =
+            self.raw_conf.warm_skipped_call_delegation_transition_height;
     }
 }
 

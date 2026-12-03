@@ -211,6 +211,8 @@ pub struct Spec {
     pub cip175: bool,
     /// CIP-176: Merge Storage Keys of Repeated Addresses in an Access List
     pub cip176: bool,
+    /// Warm the charged EIP-7702 delegate when a CALL skips its child frame.
+    pub warm_skipped_call_delegation: bool,
 }
 
 /// Represents the feature flags for CIP-645 implementation.
@@ -426,6 +428,7 @@ impl Spec {
             cip174: false,
             cip175: false,
             cip176: false,
+            warm_skipped_call_delegation: false,
         }
     }
 
