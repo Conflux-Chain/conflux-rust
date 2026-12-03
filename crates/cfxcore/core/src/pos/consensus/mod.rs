@@ -16,6 +16,7 @@
 #![cfg_attr(feature = "fuzzing", allow(dead_code))]
 
 mod block_storage;
+mod consensus_inbox;
 mod consensusdb;
 mod epoch_manager;
 mod error;
