@@ -170,34 +170,36 @@ build_config! {
         // V2.0
         (hydra_transition_number, (Option<u64>), Some(0))
         (hydra_transition_height, (Option<u64>), Some(0))
-        (cip43_init_end_number, (Option<u64>), Some(1 << 31))
+        (cip43_init_end_number, (Option<u64>), Some(1))
         (cip78_patch_transition_number,(Option<u64>), None)
         (cip90_transition_height,(Option<u64>),None)
         (cip90_transition_number,(Option<u64>),None)
         // V2.1
-        (dao_vote_transition_number, (Option<u64>), Some(2))
-        (dao_vote_transition_height, (Option<u64>), Some(2))
+        (dao_vote_transition_number, (Option<u64>), Some(1))
+        (dao_vote_transition_height, (Option<u64>), Some(1))
         (cip105_transition_number, (Option<u64>), None)
         (params_dao_vote_period, (u64), 3600)
         // V2.2
         (sigma_fix_transition_number, (Option<u64>), Some(0))
         // V2.3
-        (cip107_transition_number, (Option<u64>), Some(3))
+        // CIP-107 writes to SystemStorage, which is created at the end of block 1.
+        (cip107_transition_number, (Option<u64>), Some(2))
         (cip112_transition_height, (Option<u64>), Some(0))
-        (cip118_transition_number, (Option<u64>), Some(3))
+        (cip118_transition_number, (Option<u64>), Some(1))
         (cip119_transition_number, (Option<u64>), Some(0))
         // V2.4
-        (base_fee_burn_transition_number, (Option<u64>), Some(14400))
-        (base_fee_burn_transition_height, (Option<u64>), Some(7200))
-        (cip1559_transition_height, (Option<u64>), None)
-        (cip130_transition_height, (Option<u64>), None)
-        (cancun_opcodes_transition_number, (Option<u64>), None)
+        // CIP-133 writes block and epoch hashes to SystemStorage starting at 2.
+        (base_fee_burn_transition_number, (Option<u64>), Some(2))
+        (base_fee_burn_transition_height, (Option<u64>), Some(2))
+        (cip1559_transition_height, (Option<u64>), Some(1))
+        (cip130_transition_height, (Option<u64>), Some(1))
+        (cancun_opcodes_transition_number, (Option<u64>), Some(1))
         (min_native_base_price, (Option<u64>), None)
         (min_eth_base_price, (Option<u64>), None)
         // V2.5
-        (c2_fix_transition_height, (Option<u64>), None)
+        (c2_fix_transition_height, (Option<u64>), Some(1))
         // V3.0
-        (eoa_code_transition_height, (Option<u64>), Some(48580000))
+        (eoa_code_transition_height, (Option<u64>), Some(1))
         (cip151_transition_height, (Option<u64>), None)
         (cip645_transition_height, (Option<u64>), None)
         (cip145_fix_transition_height, (Option<u64>), None)
@@ -205,7 +207,7 @@ build_config! {
         (align_evm_transition_height, (u64), u64::MAX)
 
         // V3.1
-        (osaka_opcode_transition_height, (Option<u64>), Some(25960000))
+        (osaka_opcode_transition_height, (Option<u64>), Some(1))
         (cip166_transition_height, (Option<u64>), None)
         (cip167_transition_height, (Option<u64>), None)
         (cip172_transition_height, (Option<u64>), None)
@@ -219,7 +221,7 @@ build_config! {
         (max_finalize_confirmation_guard, (Option<u64>), Some(3000))
 
         // Post-quantum signatures
-        (post_quantum_signatures_transition_height, (Option<u64>), None)
+        (post_quantum_signatures_transition_height, (Option<u64>), Some(0))
 
         // Mining section.
         (mining_author, (Option<String>), None)
@@ -393,7 +395,7 @@ build_config! {
         // Deferred epoch count before a confirmed epoch.
         (pos_pivot_decision_defer_epoch_count, (u64), 50)
         (cip113_pivot_decision_defer_epoch_count, (u64), 20)
-        (cip113_transition_height, (u64), u64::MAX)
+        (cip113_transition_height, (u64), 0)
         (pos_reference_enable_height, (u64), 0)
         (pos_initial_nodes_path, (String), "./pos_config/initial_nodes.json".to_string())
         (pos_private_key_path, (String), "./pos_config/pos_key".to_string())
@@ -406,14 +408,14 @@ build_config! {
         (pos_cip99_in_queue_locked_views, (u64), IN_QUEUE_LOCKED_VIEWS)
         (pos_cip99_out_queue_locked_views, (u64), OUT_QUEUE_LOCKED_VIEWS)
         (nonce_limit_transition_view, (u64), 0)
-        (pos_cip136_transition_view, (u64), 240)
+        (pos_cip136_transition_view, (u64), 0)
         (pos_cip136_in_queue_locked_views, (u64), IN_QUEUE_LOCKED_VIEWS * 2)
         (pos_cip136_out_queue_locked_views, (u64), OUT_QUEUE_LOCKED_VIEWS * 2)
         (pos_cip136_round_per_term, (u64), ROUND_PER_TERM * 2)
-        (pos_cip156_transition_view, (u64), u64::MAX)
+        (pos_cip156_transition_view, (u64), 0)
         // 6 months with 30s rounds
         (pos_cip156_dispute_locked_views, (u64), 6 * 30 * 24 * 60 * 2)
-        (pos_cip173_transition_view, (u64), 653580)
+        (pos_cip173_transition_view, (u64), 0)
         (dev_pos_private_key_encryption_password, (Option<String>), None)
         (pos_started_as_voter, (bool), true)
 
