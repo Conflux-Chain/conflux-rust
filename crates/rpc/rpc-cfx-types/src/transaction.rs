@@ -16,8 +16,10 @@ use primitives::{
         eth_transaction::Eip155Transaction,
         native_transaction::NativeTransaction, Action,
     },
-    SignedTransaction, Transaction as PrimitiveTransaction, TransactionIndex,
+    PqSignature as PrimitivePqSignature, SignedTransaction,
+    Transaction as PrimitiveTransaction, TransactionIndex,
     TransactionWithSignature, TransactionWithSignatureSerializePart,
+    TxSignature,
 };
 use serde::{Deserialize, Serialize};
 
@@ -52,14 +54,38 @@ pub struct Transaction {
     /// Max fee per gas
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_fee_per_gas: Option<U256>,
-    /// The standardised V field of the signature.
+    /// The standardised V field of the signature. Zero for a
+    /// post-quantum signature.
     pub v: U256,
-    /// The R field of the signature.
+    /// The R field of the signature. Zero for a post-quantum signature.
     pub r: U256,
-    /// The S field of the signature.
+    /// The S field of the signature. Zero for a post-quantum signature.
     pub s: U256,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y_parity: Option<U64>,
+    /// The post-quantum signature, if the transaction carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<PqSignature>,
+}
+
+/// A post-quantum transaction signature.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PqSignature {
+    /// Scheme id: 1 ML-DSA-44, 2 FN-DSA-512, 3 SLH-DSA-SHA2-128s, 4 LMS.
+    pub scheme: U64,
+    pub public_key: Bytes,
+    pub signature: Bytes,
+}
+
+impl From<&PrimitivePqSignature> for PqSignature {
+    fn from(sig: &PrimitivePqSignature) -> Self {
+        PqSignature {
+            scheme: sig.scheme().id().into(),
+            public_key: sig.public_key().to_vec().into(),
+            signature: sig.signature().to_vec().into(),
+        }
+    }
 }
 
 pub enum PackedOrExecuted {
@@ -93,6 +119,7 @@ impl Transaction {
             max_priority_fee_per_gas: Default::default(),
             max_fee_per_gas: Default::default(),
             y_parity: Default::default(),
+            pq_signature: Default::default(),
             transaction_type: Default::default(),
         })
     }
@@ -132,6 +159,12 @@ impl Transaction {
             Space::Native => None,
             Space::Ethereum => Some(Space::Ethereum),
         };
+        let (v, r, s) = match t.transaction.signature {
+            TxSignature::Ecdsa { v, r, s } => (v, r, s),
+            TxSignature::PostQuantum(_) => (0, U256::zero(), U256::zero()),
+        };
+        let y_parity =
+            (t.is_2718() && t.pq_signature().is_none()).then_some(v.into());
         Ok(Transaction {
             space,
             hash: t.transaction.hash().into(),
@@ -162,15 +195,23 @@ impl Transaction {
             max_priority_fee_per_gas: t
                 .after_1559()
                 .then_some(*t.max_priority_gas_price()),
-            y_parity: t.is_2718().then_some(t.transaction.v.into()),
+            y_parity,
             transaction_type: Some(U64::from(t.type_id())),
-            v: t.transaction.v.into(),
-            r: t.transaction.r.into(),
-            s: t.transaction.s.into(),
+            v: v.into(),
+            r,
+            s,
+            pq_signature: t.pq_signature().map(PqSignature::from),
         })
     }
 
+    /// Rebuilds an ECDSA-signed legacy transaction from its RPC fields.
     pub fn into_signed(self) -> Result<SignedTransaction, Error> {
+        if self.pq_signature.is_some() {
+            return Err(Error::Custom(
+                "Post-quantum transactions cannot be rebuilt from RPC fields"
+                    .into(),
+            ));
+        }
         let tx_with_sig = TransactionWithSignature {
             transaction: TransactionWithSignatureSerializePart {
                 unsigned: if self.space == Some(Space::Ethereum) {
@@ -209,9 +250,11 @@ impl Transaction {
                     }
                     .into()
                 },
-                v: self.v.as_usize() as u8,
-                r: self.r.into(),
-                s: self.s.into(),
+                signature: TxSignature::Ecdsa {
+                    v: self.v.as_usize() as u8,
+                    r: self.r.into(),
+                    s: self.s.into(),
+                },
             },
             hash: self.hash.into(),
             rlp_size: None,

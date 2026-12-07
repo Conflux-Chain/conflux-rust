@@ -4,6 +4,8 @@
 pub mod executed;
 pub mod execution_outcome;
 mod fresh_executive;
+#[cfg(test)]
+mod pq_tests;
 mod pre_checked_executive;
 #[cfg(test)]
 mod tests;
@@ -13,7 +15,7 @@ use cfx_rpc_eth_types::BlockOverrides;
 use cfx_statedb::Result as DbResult;
 use cfx_types::{SpaceMap, U256};
 use cfx_vm_types::{ConsensusGasSpec, Env, Spec};
-use primitives::{AccessList, SignedTransaction};
+use primitives::{AccessList, PqSignature, SignedTransaction};
 
 use fresh_executive::FreshExecutive;
 use pre_checked_executive::PreCheckedExecutive;
@@ -101,10 +103,14 @@ impl<'a> ExecutiveContext<'a> {
     }
 }
 
+/// Intrinsic gas of a transaction. `pq_signature` is the post-quantum
+/// signature the transaction carries, if any: its public key and signature
+/// bytes are priced as calldata, and its verification is charged on top.
 #[inline]
 pub fn gas_required_for(
     is_create: bool, data: &[u8], access_list: Option<&AccessList>,
-    authorization_len: usize, spec: &ConsensusGasSpec,
+    authorization_len: usize, pq_signature: Option<&PqSignature>,
+    spec: &ConsensusGasSpec,
 ) -> u64 {
     let init_gas = (if is_create {
         spec.tx_create_gas
@@ -146,10 +152,24 @@ pub fn gas_required_for(
         * spec.evm_gas_ratio as u64
         * authorization_len as u64;
 
-    init_gas + data_gas + access_gas + authorization_gas + initcode_gas
+    let pq_signature_gas = pq_signature.map_or(0, |sig| {
+        pq_signature_bytes(sig).map(byte_gas).sum::<u64>()
+            + spec.pq_verify_gas.verify_gas(sig.verification_work())
+    });
+
+    init_gas
+        + data_gas
+        + access_gas
+        + authorization_gas
+        + initcode_gas
+        + pq_signature_gas
 }
 
-pub fn eip7623_required_gas(data: &[u8], spec: &ConsensusGasSpec) -> u64 {
+/// The EIP-7623 calldata floor. Post-quantum public key and signature bytes
+/// count as calldata; their verification is not part of the floor.
+pub fn eip7623_required_gas(
+    data: &[u8], pq_signature: Option<&PqSignature>, spec: &ConsensusGasSpec,
+) -> u64 {
     if !spec.eip7623 {
         return 0;
     }
@@ -161,7 +181,16 @@ pub fn eip7623_required_gas(data: &[u8], spec: &ConsensusGasSpec) -> u64 {
         }) as u64
     };
 
-    spec.tx_gas as u64 + data.iter().map(byte_floor_gas).sum::<u64>()
+    spec.tx_gas as u64
+        + data.iter().map(byte_floor_gas).sum::<u64>()
+        + pq_signature.map_or(0, |sig| {
+            pq_signature_bytes(sig).map(byte_floor_gas).sum::<u64>()
+        })
+}
+
+/// The bytes of a post-quantum signature that are priced as calldata.
+pub fn pq_signature_bytes(sig: &PqSignature) -> impl Iterator<Item = &u8> {
+    sig.public_key().iter().chain(sig.signature())
 }
 
 #[cfg(test)]

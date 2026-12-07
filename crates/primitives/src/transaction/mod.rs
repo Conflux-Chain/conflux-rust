@@ -30,10 +30,11 @@ use crate::{
         Signature,
     },
 };
+pub use cfx_pq_signature::{PqScheme, PqSignature};
 use cfx_types::{
-    cal_contract_address_with_space, Address, AddressSpaceUtil,
-    AddressWithSpace, BigEndianHash, CreateContractAddressType, Space, H160,
-    H256, U256,
+    address_util::AddressUtil, cal_contract_address_with_space, Address,
+    AddressSpaceUtil, AddressWithSpace, BigEndianHash,
+    CreateContractAddressType, Space, H160, H256, U256,
 };
 use eth_transaction::eip155_signature;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
@@ -152,6 +153,11 @@ pub enum TransactionError {
     EmptyAuthorizationList,
     /// Max priority fee greater than max fee (EIP-1559)
     PriortyGreaterThanMaxFee,
+    /// Post-quantum signatures have not been activated
+    FutureSignatureScheme {
+        enable_height: u64,
+        current_height: u64,
+    },
 }
 
 impl From<keylib::Error> for TransactionError {
@@ -219,6 +225,7 @@ impl fmt::Display for TransactionError {
             CreateInitCodeSizeLimit => "Transaction initcode is too large.".into(),
             EmptyAuthorizationList => "Empty authorization list".into(),
             PriortyGreaterThanMaxFee => "Max priority fee greater than max fee".into(),
+            FutureSignatureScheme {current_height, enable_height} => format!("Post-quantum signatures are not enabled, current height {current_height}, enable height {enable_height}"),
         };
 
         f.write_fmt(format_args!("Transaction error ({})", msg))
@@ -505,14 +512,41 @@ impl Transaction {
         TransactionWithSignature {
             transaction: TransactionWithSignatureSerializePart {
                 unsigned: self,
-                r: U256::from_big_endian(sig.r()),
-                s: U256::from_big_endian(sig.s()),
-                v: sig.v(),
+                signature: TxSignature::Ecdsa {
+                    r: U256::from_big_endian(sig.r()),
+                    s: U256::from_big_endian(sig.s()),
+                    v: sig.v(),
+                },
             },
             hash: H256::zero(),
             rlp_size: None,
         }
         .compute_hash()
+    }
+
+    /// Whether this transaction type can carry a post-quantum signature.
+    pub fn supports_pq_signature(&self) -> bool { self.after_1559() }
+
+    /// Attaches a post-quantum signature, which must sign
+    /// `hash_for_compute_signature()`. Only 1559 and 7702 transactions can
+    /// carry one; other types return `None`.
+    pub fn with_pq_signature(
+        self, sig: PqSignature,
+    ) -> Option<TransactionWithSignature> {
+        if !self.supports_pq_signature() {
+            return None;
+        }
+        Some(
+            TransactionWithSignature {
+                transaction: TransactionWithSignatureSerializePart {
+                    unsigned: self,
+                    signature: TxSignature::PostQuantum(sig),
+                },
+                hash: H256::zero(),
+                rlp_size: None,
+            }
+            .compute_hash(),
+        )
     }
 }
 
@@ -522,29 +556,84 @@ impl MallocSizeOf for Transaction {
     }
 }
 
+/// The signature of a transaction.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TxSignature {
+    /// secp256k1 ECDSA signature.
+    Ecdsa {
+        /// The V field of the signature; helps describe which half of the
+        /// curve our point falls in.
+        v: u8,
+        /// The R field of the signature; helps describe the point on the
+        /// curve.
+        r: U256,
+        /// The S field of the signature; helps describe the point on the
+        /// curve.
+        s: U256,
+    },
+    /// Post-quantum signature with the signer's public key. Only 1559 and
+    /// 7702 transactions carry one. In the RLP encoding it occupies a single
+    /// list item in place of the `v, r, s` items.
+    PostQuantum(PqSignature),
+}
+
+impl TxSignature {
+    fn rlp_item_count(&self) -> usize {
+        match self {
+            TxSignature::Ecdsa { .. } => 3,
+            TxSignature::PostQuantum(_) => 1,
+        }
+    }
+
+    fn rlp_append_items(&self, stream: &mut RlpStream) {
+        match self {
+            TxSignature::Ecdsa { v, r, s } => {
+                stream.append(v);
+                stream.append(r);
+                stream.append(s);
+            }
+            TxSignature::PostQuantum(sig) => {
+                stream.append(sig);
+            }
+        }
+    }
+
+    /// Decodes the signature items starting at `index`. `ecdsa_count` is the
+    /// item count of the whole list when it carries an ECDSA signature.
+    fn rlp_decode_items(
+        rlp: &Rlp, index: usize, ecdsa_count: usize,
+    ) -> Result<Self, DecoderError> {
+        let count = rlp.item_count()?;
+        if count == ecdsa_count {
+            Ok(TxSignature::Ecdsa {
+                v: rlp.val_at(index)?,
+                r: rlp.val_at(index + 1)?,
+                s: rlp.val_at(index + 2)?,
+            })
+        } else if count == ecdsa_count - 2 {
+            Ok(TxSignature::PostQuantum(rlp.val_at(index)?))
+        } else {
+            Err(DecoderError::RlpIncorrectListLen)
+        }
+    }
+}
+
 /// Signed transaction information without verified signature.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TransactionWithSignatureSerializePart {
     /// Plain Transaction.
     pub unsigned: Transaction,
-    /// The V field of the signature; helps describe which half of the curve
-    /// our point falls in.
-    pub v: u8,
-    /// The R field of the signature; helps describe the point on the curve.
-    pub r: U256,
-    /// The S field of the signature; helps describe the point on the curve.
-    pub s: U256,
+    pub signature: TxSignature,
 }
 
 impl Encodable for TransactionWithSignatureSerializePart {
     fn rlp_append(&self, s: &mut RlpStream) {
+        let signature = &self.signature;
         match self.unsigned {
             Transaction::Native(TypedNativeTransaction::Cip155(ref tx)) => {
-                s.begin_list(4);
+                s.begin_list(1 + signature.rlp_item_count());
                 s.append(tx);
-                s.append(&self.v);
-                s.append(&self.r);
-                s.append(&self.s);
+                signature.rlp_append_items(s);
             }
             Transaction::Ethereum(EthereumTransaction::Eip155(ref tx)) => {
                 let Eip155Transaction {
@@ -556,24 +645,32 @@ impl Encodable for TransactionWithSignatureSerializePart {
                     data,
                     chain_id,
                 } = tx;
-                let legacy_v = eip155_signature::add_chain_replay_protection(
-                    self.v,
-                    chain_id.map(|x| x as u64),
-                );
-                s.begin_list(9);
+                s.begin_list(6 + signature.rlp_item_count());
                 s.append(nonce);
                 s.append(gas_price);
                 s.append(gas);
                 s.append(action);
                 s.append(value);
                 s.append(data);
-                s.append(&legacy_v);
-                s.append(&self.r);
-                s.append(&self.s);
+                match signature {
+                    TxSignature::Ecdsa { v, r, s: sig_s } => {
+                        let legacy_v =
+                            eip155_signature::add_chain_replay_protection(
+                                *v,
+                                chain_id.map(|x| x as u64),
+                            );
+                        s.append(&legacy_v);
+                        s.append(r);
+                        s.append(sig_s);
+                    }
+                    TxSignature::PostQuantum(sig) => {
+                        s.append(sig);
+                    }
+                }
             }
             Transaction::Ethereum(EthereumTransaction::Eip2930(ref tx)) => {
                 s.append_raw(&[EIP2930_TYPE], 0);
-                s.begin_list(11);
+                s.begin_list(8 + signature.rlp_item_count());
                 s.append(&tx.chain_id);
                 s.append(&tx.nonce);
                 s.append(&tx.gas_price);
@@ -582,13 +679,11 @@ impl Encodable for TransactionWithSignatureSerializePart {
                 s.append(&tx.value);
                 s.append(&tx.data);
                 s.append_list(&tx.access_list);
-                s.append(&self.v);
-                s.append(&self.r);
-                s.append(&self.s);
+                signature.rlp_append_items(s);
             }
             Transaction::Ethereum(EthereumTransaction::Eip1559(ref tx)) => {
                 s.append_raw(&[EIP1559_TYPE], 0);
-                s.begin_list(12);
+                s.begin_list(9 + signature.rlp_item_count());
                 s.append(&tx.chain_id);
                 s.append(&tx.nonce);
                 s.append(&tx.max_priority_fee_per_gas);
@@ -598,13 +693,11 @@ impl Encodable for TransactionWithSignatureSerializePart {
                 s.append(&tx.value);
                 s.append(&tx.data);
                 s.append_list(&tx.access_list);
-                s.append(&self.v);
-                s.append(&self.r);
-                s.append(&self.s);
+                signature.rlp_append_items(s);
             }
             Transaction::Ethereum(EthereumTransaction::Eip7702(ref tx)) => {
                 s.append_raw(&[EIP7702_TYPE], 0);
-                s.begin_list(13);
+                s.begin_list(10 + signature.rlp_item_count());
                 s.append(&tx.chain_id);
                 s.append(&tx.nonce);
                 s.append(&tx.max_priority_fee_per_gas);
@@ -615,27 +708,21 @@ impl Encodable for TransactionWithSignatureSerializePart {
                 s.append(&tx.data);
                 s.append_list(&tx.access_list);
                 s.append_list(&tx.authorization_list);
-                s.append(&self.v);
-                s.append(&self.r);
-                s.append(&self.s);
+                signature.rlp_append_items(s);
             }
             Transaction::Native(TypedNativeTransaction::Cip2930(ref tx)) => {
                 s.append_raw(TYPED_NATIVE_TX_PREFIX, 0);
                 s.append_raw(&[CIP2930_TYPE], 0);
-                s.begin_list(4);
+                s.begin_list(1 + signature.rlp_item_count());
                 s.append(tx);
-                s.append(&self.v);
-                s.append(&self.r);
-                s.append(&self.s);
+                signature.rlp_append_items(s);
             }
             Transaction::Native(TypedNativeTransaction::Cip1559(ref tx)) => {
                 s.append_raw(TYPED_NATIVE_TX_PREFIX, 0);
                 s.append_raw(&[CIP1559_TYPE], 0);
-                s.begin_list(4);
+                s.begin_list(1 + signature.rlp_item_count());
                 s.append(tx);
-                s.append(&self.v);
-                s.append(&self.r);
-                s.append(&self.s);
+                signature.rlp_append_items(s);
             } /* Transaction::Native(TypedNativeTransaction::Cip7702(ref tx))
                * => {     s.append_raw(TYPED_NATIVE_TX_PREFIX,
                * 0);     s.append_raw(&[CIP7702_TYPE], 0);
@@ -666,9 +753,7 @@ impl Decodable for TransactionWithSignatureSerializePart {
                         unsigned: Transaction::Native(
                             TypedNativeTransaction::Cip155(unsigned),
                         ),
-                        v,
-                        r,
-                        s,
+                        signature: TxSignature::Ecdsa { v, r, s },
                     })
                 }
                 9 => {
@@ -707,9 +792,7 @@ impl Decodable for TransactionWithSignatureSerializePart {
                                 data,
                             }),
                         ),
-                        v,
-                        r,
-                        s,
+                        signature: TxSignature::Ecdsa { v, r, s },
                     })
                 }
                 _ => Err(DecoderError::RlpInvalidLength),
@@ -737,28 +820,20 @@ impl Decodable for TransactionWithSignatureSerializePart {
                                 unsigned: Transaction::Native(
                                     TypedNativeTransaction::Cip2930(tx),
                                 ),
-                                v,
-                                r,
-                                s,
+                                signature: TxSignature::Ecdsa { v, r, s },
                             })
                         }
                         CIP1559_TYPE => {
                             let rlp = Rlp::new(&rlp.as_raw()[4..]);
-                            if rlp.item_count()? != 4 {
-                                return Err(DecoderError::RlpIncorrectListLen);
-                            }
+                            let signature =
+                                TxSignature::rlp_decode_items(&rlp, 1, 4)?;
 
                             let tx = rlp.val_at(0)?;
-                            let v = rlp.val_at(1)?;
-                            let r = rlp.val_at(2)?;
-                            let s = rlp.val_at(3)?;
                             Ok(TransactionWithSignatureSerializePart {
                                 unsigned: Transaction::Native(
                                     TypedNativeTransaction::Cip1559(tx),
                                 ),
-                                v,
-                                r,
-                                s,
+                                signature,
                             })
                         }
                         _ => Err(DecoderError::RlpInvalidLength),
@@ -787,16 +862,12 @@ impl Decodable for TransactionWithSignatureSerializePart {
                         unsigned: Transaction::Ethereum(
                             EthereumTransaction::Eip2930(tx),
                         ),
-                        v,
-                        r,
-                        s,
+                        signature: TxSignature::Ecdsa { v, r, s },
                     })
                 }
                 EIP1559_TYPE => {
                     let rlp = Rlp::new(&rlp.as_raw()[1..]);
-                    if rlp.item_count()? != 12 {
-                        return Err(DecoderError::RlpIncorrectListLen);
-                    }
+                    let signature = TxSignature::rlp_decode_items(&rlp, 9, 12)?;
 
                     let tx = Eip1559Transaction {
                         chain_id: rlp.val_at(0)?,
@@ -809,23 +880,17 @@ impl Decodable for TransactionWithSignatureSerializePart {
                         data: rlp.val_at(7)?,
                         access_list: rlp.list_at(8)?,
                     };
-                    let v = rlp.val_at(9)?;
-                    let r = rlp.val_at(10)?;
-                    let s = rlp.val_at(11)?;
                     Ok(TransactionWithSignatureSerializePart {
                         unsigned: Transaction::Ethereum(
                             EthereumTransaction::Eip1559(tx),
                         ),
-                        v,
-                        r,
-                        s,
+                        signature,
                     })
                 }
                 EIP7702_TYPE => {
                     let rlp = Rlp::new(&rlp.as_raw()[1..]);
-                    if rlp.item_count()? != 13 {
-                        return Err(DecoderError::RlpIncorrectListLen);
-                    }
+                    let signature =
+                        TxSignature::rlp_decode_items(&rlp, 10, 13)?;
 
                     let tx = Eip7702Transaction {
                         chain_id: rlp.val_at(0)?,
@@ -839,16 +904,11 @@ impl Decodable for TransactionWithSignatureSerializePart {
                         access_list: rlp.list_at(8)?,
                         authorization_list: rlp.list_at(9)?,
                     };
-                    let v = rlp.val_at(10)?;
-                    let r = rlp.val_at(11)?;
-                    let s = rlp.val_at(12)?;
                     Ok(TransactionWithSignatureSerializePart {
                         unsigned: Transaction::Ethereum(
                             EthereumTransaction::Eip7702(tx),
                         ),
-                        v,
-                        r,
-                        s,
+                        signature,
                     })
                 }
                 _ => Err(DecoderError::RlpInvalidLength),
@@ -935,9 +995,11 @@ impl TransactionWithSignature {
         TransactionWithSignature {
             transaction: TransactionWithSignatureSerializePart {
                 unsigned: tx,
-                s: 0.into(),
-                r: 0.into(),
-                v: 0,
+                signature: TxSignature::Ecdsa {
+                    s: 0.into(),
+                    r: 0.into(),
+                    v: 0,
+                },
             },
             hash: Default::default(),
             rlp_size: None,
@@ -956,31 +1018,51 @@ impl TransactionWithSignature {
     }
 
     /// Checks whether signature is empty.
-    pub fn is_unsigned(&self) -> bool { self.r.is_zero() && self.s.is_zero() }
-
-    /// Construct a signature object from the sig.
-    pub fn signature(&self) -> Signature {
-        let r: H256 = BigEndianHash::from_uint(&self.r);
-        let s: H256 = BigEndianHash::from_uint(&self.s);
-        Signature::from_rsv(&r, &s, self.v)
+    pub fn is_unsigned(&self) -> bool {
+        match &self.signature {
+            TxSignature::Ecdsa { r, s, .. } => r.is_zero() && s.is_zero(),
+            TxSignature::PostQuantum(_) => false,
+        }
     }
 
-    /// Checks whether the signature has a low 's' value.
+    /// The secp256k1 signature, if the transaction is ECDSA-signed.
+    pub fn ecdsa_signature(&self) -> Option<Signature> {
+        match &self.signature {
+            TxSignature::Ecdsa { v, r, s } => {
+                let r: H256 = BigEndianHash::from_uint(r);
+                let s: H256 = BigEndianHash::from_uint(s);
+                Some(Signature::from_rsv(&r, &s, *v))
+            }
+            TxSignature::PostQuantum(_) => None,
+        }
+    }
+
+    /// The post-quantum signature, if the transaction carries one.
+    pub fn pq_signature(&self) -> Option<&PqSignature> {
+        match &self.signature {
+            TxSignature::Ecdsa { .. } => None,
+            TxSignature::PostQuantum(sig) => Some(sig),
+        }
+    }
+
+    /// Checks whether an ECDSA signature has a low 's' value.
     pub fn check_low_s(&self) -> Result<(), keylib::Error> {
-        if !self.signature().is_low_s() {
-            Err(keylib::Error::InvalidSignature)
-        } else {
-            Ok(())
+        match self.ecdsa_signature() {
+            Some(sig) if !sig.is_low_s() => {
+                Err(keylib::Error::InvalidSignature)
+            }
+            _ => Ok(()),
         }
     }
 
     pub fn check_y_parity(&self) -> Result<(), keylib::Error> {
-        if self.is_2718() && self.v > 1 {
-            // In Typed transactions (EIP-2718), v means y_parity, which must be
-            // 0 or 1
-            Err(keylib::Error::InvalidYParity)
-        } else {
-            Ok(())
+        match self.signature {
+            TxSignature::Ecdsa { v, .. } if self.is_2718() && v > 1 => {
+                // In Typed transactions (EIP-2718), v means y_parity, which
+                // must be 0 or 1
+                Err(keylib::Error::InvalidYParity)
+            }
+            _ => Ok(()),
         }
     }
 
@@ -992,12 +1074,45 @@ impl TransactionWithSignature {
         self.hash == self.canonical_hash()
     }
 
-    /// Recovers the public key of the sender.
+    /// Recovers the public key of an ECDSA-signed sender. Post-quantum
+    /// signatures have no recoverable key; see [`Self::authenticate`].
     pub fn recover_public(&self) -> Result<Public, keylib::Error> {
-        recover(
-            &self.signature(),
-            &self.unsigned.hash_for_compute_signature(),
-        )
+        let signature = self
+            .ecdsa_signature()
+            .ok_or(keylib::Error::InvalidSignature)?;
+        recover(&signature, &self.unsigned.hash_for_compute_signature())
+    }
+
+    /// Checks the signature without building a [`SignedTransaction`].
+    pub fn check_signature(&self) -> Result<(), keylib::Error> {
+        match self.pq_signature() {
+            None => self.recover_public().map(|_| ()),
+            Some(sig) => sig
+                .verify(&self.unsigned.hash_for_compute_signature())
+                .map_err(|_| keylib::Error::InvalidSignature),
+        }
+    }
+
+    /// Verifies the signature and derives the sender: recovers the public key
+    /// of an ECDSA signature, or verifies a post-quantum signature against
+    /// the public key it carries.
+    pub fn authenticate(self) -> Result<SignedTransaction, keylib::Error> {
+        match self.pq_signature() {
+            None => {
+                let public = self.recover_public()?;
+                Ok(SignedTransaction::new(public, self))
+            }
+            Some(sig) => {
+                sig.verify(&self.unsigned.hash_for_compute_signature())
+                    .map_err(|_| keylib::Error::InvalidSignature)?;
+                let sender = pq_signer_address(sig, self.space());
+                Ok(SignedTransaction {
+                    transaction: self,
+                    sender,
+                    public: None,
+                })
+            }
+        }
     }
 
     pub fn rlp_size(&self) -> usize {
@@ -1015,8 +1130,20 @@ impl TransactionWithSignature {
 
 impl MallocSizeOf for TransactionWithSignature {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        self.unsigned.size_of(ops)
+        let signature_heap = self
+            .pq_signature()
+            .map_or(0, |sig| sig.public_key().len() + sig.signature().len());
+        self.unsigned.size_of(ops) + signature_heap
     }
+}
+
+/// The sender address of a post-quantum signer in `space`.
+fn pq_signer_address(sig: &PqSignature, space: Space) -> Address {
+    let mut address = sig.signer_address();
+    if space == Space::Native {
+        address.set_user_account_type_bits();
+    }
+    address
 }
 
 /// A signed transaction with successfully recovered `sender`.
@@ -1123,16 +1250,34 @@ impl SignedTransaction {
 
     pub fn public(&self) -> &Option<Public> { &self.public }
 
+    /// Checks that the stored sender matches the signature. For ECDSA this
+    /// checks the stored public key; a post-quantum signature carries its
+    /// public key, so it is verified directly.
     pub fn verify_public(&self, skip: bool) -> Result<bool, keylib::Error> {
+        if let Some(sig) = self.transaction.pq_signature() {
+            if skip {
+                return Ok(true);
+            }
+            let valid = sig
+                .verify(&self.unsigned.hash_for_compute_signature())
+                .is_ok();
+            return Ok(
+                valid && self.sender == pq_signer_address(sig, self.space())
+            );
+        }
+
         if self.public.is_none() {
             return Ok(false);
         }
 
         if !skip {
             let public = self.public.unwrap();
+            let signature = self
+                .ecdsa_signature()
+                .ok_or(keylib::Error::InvalidSignature)?;
             Ok(verify_public(
                 &public,
-                &self.signature(),
+                &signature,
                 &self.unsigned.hash_for_compute_signature(),
             )?)
         } else {
@@ -1182,9 +1327,11 @@ mod canonical_rlp_tests {
     fn part(unsigned: Transaction) -> TransactionWithSignatureSerializePart {
         TransactionWithSignatureSerializePart {
             unsigned,
-            v: 1,
-            r: U256::from(0x1234u64),
-            s: U256::from(0x5678u64),
+            signature: TxSignature::Ecdsa {
+                v: 1,
+                r: U256::from(0x1234u64),
+                s: U256::from(0x5678u64),
+            },
         }
     }
 
@@ -1285,3 +1432,6 @@ mod canonical_rlp_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod signature_tests;

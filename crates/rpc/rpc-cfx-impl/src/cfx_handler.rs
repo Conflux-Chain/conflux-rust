@@ -1042,7 +1042,7 @@ impl CfxRpcServer for CfxHandler {
             TransactionWithSignature::from_raw(&raw_tx.into_vec()),
         )?;
 
-        if tx.recover_public().is_err() {
+        if tx.check_signature().is_err() {
             return Err(invalid_params_detail(
                 "tx",
                 "Can not recover pubkey for Ethereum like tx",

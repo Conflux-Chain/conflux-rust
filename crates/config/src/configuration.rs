@@ -213,6 +213,9 @@ build_config! {
         (cip175_transition_height, (Option<u64>), None)
         (cip176_transition_height, (Option<u64>), None)
         (hn_fix_transition_height, (Option<u64>), None)
+
+        // Post-quantum signatures
+        (post_quantum_signatures_transition_height, (Option<u64>), None)
         (max_difficulty_guard, (Option<U256>), None)
         (max_finalize_confirmation_guard, (Option<u64>), None)
 
@@ -1565,6 +1568,12 @@ impl Configuration {
         if let Some(x) = self.raw_conf.hn_fix_transition_height {
             params.transition_heights.cip_hn_fix = x;
         }
+
+        // Post-quantum signatures
+        params.transition_heights.post_quantum_signatures = self
+            .raw_conf
+            .post_quantum_signatures_transition_height
+            .unwrap_or(default_transition_time);
 
         params.max_difficulty_guard = self.raw_conf.max_difficulty_guard;
         params.max_finalize_confirmation_guard =

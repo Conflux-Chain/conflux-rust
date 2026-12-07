@@ -1,0 +1,32 @@
+[package]
+description = "Post-quantum signature schemes for Conflux transactions and precompiles"
+name = "cfx-pq-signature"
+version = "0.1.0"
+authors = ["Conflux Foundation"]
+edition = "2021"
+license-file.workspace = true
+
+[dependencies]
+cfx-types = { workspace = true }
+keccak-hash = { workspace = true }
+rlp = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+ml-dsa = { workspace = true }
+slh-dsa = { workspace = true }
+fn-dsa-comm = { workspace = true }
+fn-dsa-vrfy = { workspace = true }
+sha2 = { workspace = true }
+# Signing support is for tests and tooling only; nodes only verify.
+fn-dsa = { workspace = true, optional = true }
+
+[features]
+signer = ["dep:fn-dsa"]
+
+[dev-dependencies]
+cfx-pq-signature = { path = ".", features = ["signer"] }
+serde_json = { workspace = true }
+# Independent LMS implementation (h = 5 and 10 only) for cross-checking.
+lms-signature = { workspace = true }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+cfxkey = { workspace = true }

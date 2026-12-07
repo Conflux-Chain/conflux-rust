@@ -17,6 +17,7 @@ cfx-internal-common = { workspace = true }
 cfx-parameters = { workspace = true }
 cfx-statedb = { workspace = true }
 cfx-types = { workspace = true }
+cfx-pq-signature = { workspace = true }
 cfx-vm-types = { workspace = true }
 cfx-vm-interpreter = { workspace = true }
 cfx-util-macros = { workspace = true }
@@ -47,6 +48,7 @@ blst = { workspace = true }
 revm-precompile = { workspace = true }
 
 [dev-dependencies]
+cfx-pq-signature = { workspace = true, features = ["signer"] }
 cfx-statedb = { workspace = true, features = ["testonly_code"]}
 cfx-storage = { workspace = true, features = ["testonly_code"]}
 cfx-vm-types = { workspace = true, features = ["testonly_code"]}

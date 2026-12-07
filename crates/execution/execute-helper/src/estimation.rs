@@ -1,7 +1,7 @@
 use cfx_executor::{
     executive::{
-        ChargeCollateral, Executed, ExecutionError, ExecutionOutcome,
-        ExecutiveContext, TransactOptions, TransactSettings,
+        pq_signature_bytes, ChargeCollateral, Executed, ExecutionError,
+        ExecutionOutcome, ExecutiveContext, TransactOptions, TransactSettings,
     },
     machine::Machine,
     state::State,
@@ -245,7 +245,7 @@ impl<'a> EstimationContext<'a> {
     fn check_cip130(
         &self, tx: &SignedTransaction, request: &EstimateRequest,
     ) -> Option<(ExecutionOutcome, EstimateExt)> {
-        let min_gas_limit = U256::from(tx.data().len() * 100);
+        let min_gas_limit = U256::from(calldata_len(tx) * 100);
         if !request.has_gas_limit || *tx.gas_limit() >= min_gas_limit {
             return None;
         }
@@ -485,13 +485,15 @@ impl<'a> EstimationContext<'a> {
 
 fn estimated_gas_limit(executed: &Executed, tx: &SignedTransaction) -> U256 {
     #[cfg(not(feature = "align_evm"))]
-    let cip130_min_gas_limit = U256::from(tx.data().len() * 100);
+    let cip130_min_gas_limit = U256::from(calldata_len(tx) * 100);
     #[cfg(feature = "align_evm")]
     let cip130_min_gas_limit = U256::zero();
 
+    let pq_bytes = tx.pq_signature().into_iter().flat_map(pq_signature_bytes);
     let eip7623_gas_limit = 21000
         + tx.data()
             .iter()
+            .chain(pq_bytes)
             .map(|&x| if x == 0 { 10 } else { 40 })
             .sum::<u64>();
     let estimated = {
@@ -591,4 +593,10 @@ impl EstimateRequest {
             settings: self.transact_settings(ChargeCollateral::EstimateSponsor),
         }
     }
+}
+
+/// Calldata length for CIP-130, including post-quantum public key and
+/// signature bytes.
+fn calldata_len(tx: &SignedTransaction) -> usize {
+    tx.data().len() + tx.pq_signature().map_or(0, |sig| sig.auth_len())
 }

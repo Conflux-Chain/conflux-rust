@@ -11,6 +11,7 @@ members = [
     "crates/cfx_types",
     "crates/cfx_addr",
     "crates/cfx_crypto",
+    "crates/cfx_pq_signature",
     "crates/stratum",
     "crates/accounts",
     "crates/blockgen",
@@ -122,6 +123,28 @@ overflow-checks = true
 # Temporarily run with debug assertion before main-net release.
 debug-assertions = true
 
+# Post-quantum signature verification runs 1.1x to 1.6x slower with these
+# checks on; gas prices are calibrated without them.
+[profile.release.package.ml-dsa]
+overflow-checks = false
+debug-assertions = false
+
+[profile.release.package.module-lattice]
+overflow-checks = false
+debug-assertions = false
+
+[profile.release.package.slh-dsa]
+overflow-checks = false
+debug-assertions = false
+
+[profile.release.package.fn-dsa-vrfy]
+overflow-checks = false
+debug-assertions = false
+
+[profile.release.package.fn-dsa-comm]
+overflow-checks = false
+debug-assertions = false
+
 [workspace.dependencies]
 cfxkey = { path = "./crates/cfx_key" }
 cfx-math = { path = "./crates/util/cfx_math" }
@@ -168,6 +191,7 @@ cfxcore-types = { path = "./crates/cfxcore/types" }
 cfxcore-pow = { path = "./crates/cfxcore/pow" }
 cfxcore-errors = { path = "./crates/cfxcore/errors" }
 cfx-crypto = { path = "./crates/cfx_crypto" }
+cfx-pq-signature = { path = "./crates/cfx_pq_signature" }
 cfx-parameters = { path = "./crates/parameters" }
 cfx-execute-helper = { path = "./crates/execution/execute-helper" }
 cfx-executor = { path = "./crates/execution/executor" }
@@ -307,6 +331,15 @@ snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 # crypto & hash
 #fixed-hash = "0.5"
 keccak-hash = "0.12"
+# Post-quantum signatures. Versions are pinned: verification results are
+# consensus-critical.
+ml-dsa = { version = "=0.1.2", default-features = false }
+slh-dsa = { version = "=0.2.0", default-features = false }
+fn-dsa = "=0.4.0"
+fn-dsa-comm = "=0.4.0"
+fn-dsa-vrfy = "=0.4.0"
+# Test-only cross-check of the in-tree LMS verifier.
+lms-signature = "=0.1.0-rc.2"
 tiny-keccak = "2.0"
 bls-signatures = { git = "https://github.com/Conflux-Chain/bls-signatures.git", rev = "fb52187df92d27c365642cb7e7b2aaf60437cf9c", default-features = false, features = [
     "multicore",

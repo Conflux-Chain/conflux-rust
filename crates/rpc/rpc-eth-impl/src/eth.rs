@@ -1352,7 +1352,7 @@ impl EthApiServer for EthApi {
             ));
         }
 
-        if tx.recover_public().is_err() {
+        if tx.check_signature().is_err() {
             bail!(EthApiError::InvalidTransactionSignature);
         }
 

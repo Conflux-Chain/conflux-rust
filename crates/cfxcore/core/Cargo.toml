@@ -111,6 +111,7 @@ cfxcore-pow = { workspace = true }
 cfxcore-errors = { workspace = true}
 
 [dev-dependencies]
+cfx-pq-signature = { workspace = true, features = ["signer"] }
 cfx-storage = { workspace = true, features = ["testonly_code"] }
 cfx-vm-types = { workspace = true, features = ["testonly_code"] }
 proptest = { workspace = true }

@@ -262,11 +262,15 @@ impl<'a, O: ExecutiveObserver> FreshExecutive<'a, O> {
             &tx.data(),
             tx.access_list(),
             tx.authorization_len(),
+            tx.pq_signature(),
             &spec.to_consensus_spec(),
         );
 
-        let floor_gas =
-            eip7623_required_gas(&tx.data(), &spec.to_consensus_spec());
+        let floor_gas = eip7623_required_gas(
+            &tx.data(),
+            tx.pq_signature(),
+            &spec.to_consensus_spec(),
+        );
 
         let minimum_tx_gas = u64::max(base_gas, floor_gas);
 

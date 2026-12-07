@@ -26,6 +26,7 @@ mod executable;
 mod interface;
 mod kzg_point_evaluations;
 mod modexp;
+pub mod pq_verify;
 mod price_plan;
 mod pricer;
 pub mod secp256r1;

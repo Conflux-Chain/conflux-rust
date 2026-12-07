@@ -73,6 +73,7 @@ impl From<TransactionPoolError> for EthApiError {
                 TransactionError::CreateInitCodeSizeLimit => Self::InvalidTransaction(RpcInvalidTransactionError::MaxInitCodeSizeExceeded),
                 TransactionError::EmptyAuthorizationList => Self::InvalidTransaction(RpcInvalidTransactionError::EmptyAuthorizationList),
                 TransactionError::PriortyGreaterThanMaxFee => Self::InvalidTransaction(RpcInvalidTransactionError::PriortyGreaterThanMaxFee),
+                TransactionError::FutureSignatureScheme { .. } => Self::InvalidTransactionSignature,
             },
             TransactionPoolError::GasLimitExceeded { .. } => Self::PoolError(RpcPoolError::ExceedsGasLimit),
             TransactionPoolError::GasPriceLessThanMinimum { .. } => Self::PoolError(RpcPoolError::Underpriced),

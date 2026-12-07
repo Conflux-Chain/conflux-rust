@@ -59,7 +59,7 @@ pub use sync_graph_states::*;
 pub use token_supply_info::TokenSupplyInfo;
 pub use trace::{LocalizedBlockTrace, LocalizedTrace};
 pub use trace_filter::TraceFilter;
-pub use transaction::Transaction;
+pub use transaction::{PqSignature, Transaction};
 pub use transaction_request::*;
 pub use transaction_status::{PendingReason, TransactionStatus};
 pub use tx_pool::*;

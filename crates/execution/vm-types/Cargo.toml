@@ -10,6 +10,7 @@ edition = "2021"
 cfx-bytes = { workspace = true }
 cfx-db-errors = { workspace = true }
 cfx-types = { workspace = true }
+cfx-pq-signature = { workspace = true }
 keccak-hash = { workspace = true }
 primitives = { workspace = true }
 rlp = { workspace = true }
