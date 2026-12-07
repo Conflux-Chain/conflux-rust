@@ -29,7 +29,7 @@ pub use self::{
     instruction_result::InstructionResult,
     interpreter_info::InterpreterInfo,
     return_data::{GasLeft, ReturnData},
-    spec::{CIP645Spec, ConsensusGasSpec, Spec},
+    spec::{CIP645Spec, ConsensusGasSpec, PqVerifyGas, Spec},
 };
 
 /// Virtual Machine interface

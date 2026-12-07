@@ -3,6 +3,7 @@ use crate::{
     bytes::Bytes, transaction::AccessList, AccessListItem, Action,
     AuthorizationList, SignedTransaction, Transaction,
     TransactionWithSignature, TransactionWithSignatureSerializePart,
+    TxSignature,
 };
 use cfx_types::{AddressWithSpace, H256, U256};
 use cfxkey::Address;
@@ -28,9 +29,11 @@ impl Eip155Transaction {
                     // phantom transactions with matching
                     // fields from different senders
                     // will have different hashes
-                    r: U256::from_big_endian(from.address.as_ref()),
-                    s: U256::from_big_endian(from.address.as_ref()),
-                    v: 0,
+                    signature: TxSignature::Ecdsa {
+                        r: U256::from_big_endian(from.address.as_ref()),
+                        s: U256::from_big_endian(from.address.as_ref()),
+                        v: 0,
+                    },
                 },
                 hash: H256::zero(),
                 rlp_size: None,
@@ -51,9 +54,11 @@ impl Eip155Transaction {
                     unsigned: Transaction::Ethereum(
                         EthereumTransaction::Eip155(self),
                     ),
-                    r: U256::one(),
-                    s: U256::one(),
-                    v: 0,
+                    signature: TxSignature::Ecdsa {
+                        r: U256::one(),
+                        s: U256::one(),
+                        v: 0,
+                    },
                 },
                 hash: H256::zero(),
                 rlp_size: None,
@@ -195,9 +200,11 @@ impl EthereumTransaction {
             transaction: TransactionWithSignature {
                 transaction: TransactionWithSignatureSerializePart {
                     unsigned: Transaction::Ethereum(self),
-                    r: U256::one(),
-                    s: U256::one(),
-                    v: 0,
+                    signature: TxSignature::Ecdsa {
+                        r: U256::one(),
+                        s: U256::one(),
+                        v: 0,
+                    },
                 },
                 hash: H256::zero(),
                 rlp_size: None,

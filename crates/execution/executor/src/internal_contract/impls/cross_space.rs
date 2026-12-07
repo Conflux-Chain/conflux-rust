@@ -37,6 +37,7 @@ pub fn create_gas(context: &InternalRefContext, code: &[u8]) -> DbResult<U256> {
         code,
         None,
         0,
+        None,
         &context.spec.to_consensus_spec(),
     ) + context.spec.tx_gas as u64;
 
@@ -77,6 +78,7 @@ pub fn call_gas(
         data,
         None,
         0,
+        None,
         &context.spec.to_consensus_spec(),
     ) + context.spec.tx_gas as u64;
 

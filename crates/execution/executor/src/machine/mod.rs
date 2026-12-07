@@ -7,6 +7,7 @@ mod vm_factory;
 use crate::{
     builtin::{
         build_bls12_builtin_map, builtin_factory,
+        pq_verify::{pq_verify_address, PqVerify, PqVerifyPricer},
         secp256r1::{P256VERIFY_ADDRESS, P256VERIFY_BASE_GAS_FEE_OSAKA},
         ActivateAt, AltBn128PairingPricer, Blake2FPricer, Builtin, ConstPricer,
         IfPricer, Linear, ModexpPricePlan, ModexpPricer, StaticPlan,
@@ -14,8 +15,9 @@ use crate::{
     internal_contract::InternalContractMap,
     spec::{CommonParams, TransitionsBlockNumber, TransitionsEpochHeight},
 };
+use cfx_pq_signature::PqScheme;
 use cfx_types::{Address, AddressWithSpace, Space, H256};
-use cfx_vm_types::Spec;
+use cfx_vm_types::{PqVerifyGas, Spec};
 use primitives::{block::BlockHeight, BlockNumber};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -282,6 +284,22 @@ fn new_builtin_map(
             params.transition_heights.activate_at(|t| t.cip167),
         ),
     );
+
+    for scheme in PqScheme::ALL {
+        btree.insert(
+            Address::from(H256::from_low_u64_be(pq_verify_address(scheme))),
+            Builtin::new(
+                Box::new(StaticPlan(PqVerifyPricer::new(
+                    scheme,
+                    PqVerifyGas::genesis(),
+                ))),
+                Box::new(PqVerify(scheme)),
+                params
+                    .transition_heights
+                    .activate_at(|t| t.post_quantum_signatures),
+            ),
+        );
+    }
 
     btree
 }

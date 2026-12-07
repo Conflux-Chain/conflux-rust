@@ -834,6 +834,8 @@ impl VerificationConfig {
         let cip645 = height >= transitions.cip645;
         let eip7623 = height >= transitions.eip7623;
         let cip172 = height >= transitions.cip172;
+        let post_quantum_signatures =
+            height >= transitions.post_quantum_signatures;
 
         if let Transaction::Native(ref tx) = tx.unsigned {
             Self::verify_transaction_epoch_height(
@@ -865,6 +867,13 @@ impl VerificationConfig {
                 tx_type: EIP7702_TYPE,
                 current_height: height,
                 enable_height: transitions.cip7702,
+            })
+        }
+
+        if !Self::check_pq_signature(tx, post_quantum_signatures, &mode) {
+            bail!(TransactionError::FutureSignatureScheme {
+                current_height: height,
+                enable_height: transitions.post_quantum_signatures,
             })
         }
 
@@ -949,6 +958,24 @@ impl VerificationConfig {
         }
     }
 
+    fn check_pq_signature(
+        tx: &TransactionWithSignature, post_quantum_signatures: bool,
+        mode: &VerifyTxMode,
+    ) -> bool {
+        if tx.pq_signature().is_none() {
+            return true;
+        }
+
+        use VerifyTxLocalMode::*;
+        match mode {
+            VerifyTxMode::Local(Full, spec) => {
+                post_quantum_signatures && spec.post_quantum_signatures
+            }
+            VerifyTxMode::Local(MaybeLater, _spec) => true,
+            VerifyTxMode::Remote(_) => post_quantum_signatures,
+        }
+    }
+
     fn check_eip7702_validation(
         tx: &TransactionWithSignature,
     ) -> Result<(), TransactionError> {
@@ -1007,6 +1034,7 @@ impl VerificationConfig {
             &tx.data(),
             tx.access_list(),
             tx.authorization_len(),
+            tx.pq_signature(),
             &consensus_spec,
         );
 
@@ -1018,7 +1046,11 @@ impl VerificationConfig {
         }
 
         if eip7623 {
-            let floor_gas = eip7623_required_gas(&tx.data(), &consensus_spec);
+            let floor_gas = eip7623_required_gas(
+                &tx.data(),
+                tx.pq_signature(),
+                &consensus_spec,
+            );
 
             if *tx.gas() < floor_gas.into() {
                 bail!(TransactionError::NotEnoughBaseGas {
@@ -1037,7 +1069,9 @@ impl VerificationConfig {
         if !cip130 {
             return Ok(());
         }
-        let data_length = tx.data().len();
+        // Post-quantum public key and signature bytes count as calldata.
+        let data_length =
+            tx.data().len() + tx.pq_signature().map_or(0, |sig| sig.auth_len());
         let min_gas_limit = data_length.saturating_mul(100);
         if tx.gas() < &U256::from(min_gas_limit) {
             bail!(TransactionError::NotEnoughBaseGas {
@@ -1093,6 +1127,220 @@ impl<'a> VerifyTxMode<'a> {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod pq_signature_tests {
+    //! Post-quantum signature activation gate and intrinsic gas of
+    //! post-quantum-signed transactions.
+
+    use super::{VerificationConfig, VerifyTxLocalMode, VerifyTxMode};
+    use cfx_executor::{
+        executive::{eip7623_required_gas, gas_required_for},
+        machine::{Machine, VmFactory},
+        spec::CommonParams,
+    };
+    use cfx_pq_signature::{PqScheme, PqSigningKey};
+    use cfx_types::{AllChainID, Space, H256, U256};
+    use primitives::{
+        transaction::{
+            native_transaction::{Cip1559Transaction, TypedNativeTransaction},
+            Action, Eip1559Transaction, EthereumTransaction, TransactionError,
+        },
+        Transaction, TransactionWithSignature,
+    };
+    use std::sync::Arc;
+
+    const ACTIVATION: u64 = 100;
+
+    fn setup() -> (VerificationConfig, CommonParams, AllChainID) {
+        let mut params = CommonParams::default();
+        params.transition_heights.post_quantum_signatures = ACTIVATION;
+        let chain_id = params.chain_id.read().get_chain_id(1);
+        let machine = Arc::new(Machine::new_with_builtin(
+            params.clone(),
+            VmFactory::new(1024),
+        ));
+        let config = VerificationConfig::new(
+            false,
+            200,
+            200 * 1024,
+            100_000,
+            128,
+            u64::MAX,
+            1,
+            machine,
+        );
+        (config, params, chain_id)
+    }
+
+    fn body(space: Space, chain_id: &AllChainID, gas: u64) -> Transaction {
+        let to = Action::Call(cfx_types::Address::repeat_byte(0x13));
+        match space {
+            Space::Native => Transaction::Native(
+                TypedNativeTransaction::Cip1559(Cip1559Transaction {
+                    nonce: 0.into(),
+                    max_priority_fee_per_gas: 1.into(),
+                    max_fee_per_gas: 1.into(),
+                    gas: gas.into(),
+                    action: to,
+                    value: 0.into(),
+                    storage_limit: 0,
+                    epoch_height: ACTIVATION,
+                    chain_id: chain_id.in_native_space(),
+                    data: vec![],
+                    access_list: vec![],
+                }),
+            ),
+            Space::Ethereum => Transaction::Ethereum(
+                EthereumTransaction::Eip1559(Eip1559Transaction {
+                    chain_id: chain_id.in_space(Space::Ethereum),
+                    nonce: 0.into(),
+                    max_priority_fee_per_gas: 1.into(),
+                    max_fee_per_gas: 1.into(),
+                    gas: gas.into(),
+                    action: to,
+                    value: 0.into(),
+                    data: vec![],
+                    access_list: vec![],
+                }),
+            ),
+        }
+    }
+
+    fn pq_tx(
+        space: Space, chain_id: &AllChainID, gas: u64,
+    ) -> TransactionWithSignature {
+        let body = body(space, chain_id, gas);
+        let sig = PqSigningKey::from_seed(PqScheme::FnDsa512, &[1; 32])
+            .sign(&body.hash_for_compute_signature());
+        body.with_pq_signature(sig).unwrap()
+    }
+
+    fn intrinsic(tx: &TransactionWithSignature, params: &CommonParams) -> u64 {
+        let spec = params.consensus_spec(ACTIVATION);
+        u64::max(
+            gas_required_for(
+                false,
+                tx.data(),
+                tx.access_list(),
+                0,
+                tx.pq_signature(),
+                &spec,
+            ),
+            eip7623_required_gas(tx.data(), tx.pq_signature(), &spec),
+        )
+    }
+
+    #[test]
+    fn remote_mode_follows_activation_height() {
+        let (config, params, chain_id) = setup();
+        let consensus_spec = params.consensus_spec(ACTIVATION);
+        for space in [Space::Native, Space::Ethereum] {
+            let tx = pq_tx(space, &chain_id, 2_000_000);
+            let verify = |height| {
+                config.verify_transaction_common(
+                    &tx,
+                    chain_id.clone(),
+                    height,
+                    &params.transition_heights,
+                    VerifyTxMode::Remote(&consensus_spec),
+                )
+            };
+            assert_eq!(
+                verify(ACTIVATION - 1),
+                Err(TransactionError::FutureSignatureScheme {
+                    enable_height: ACTIVATION,
+                    current_height: ACTIVATION - 1,
+                }),
+                "{space:?}"
+            );
+            assert_eq!(verify(ACTIVATION), Ok(()), "{space:?}");
+        }
+    }
+
+    #[test]
+    fn local_mode_requires_spec_flag() {
+        let (config, params, chain_id) = setup();
+        let tx = pq_tx(Space::Native, &chain_id, 2_000_000);
+        let verify = |spec_flag: bool, local: VerifyTxLocalMode| {
+            let mut spec = params.spec(ACTIVATION, ACTIVATION);
+            spec.post_quantum_signatures = spec_flag;
+            config.verify_transaction_common(
+                &tx,
+                chain_id.clone(),
+                ACTIVATION,
+                &params.transition_heights,
+                VerifyTxMode::Local(local, &spec),
+            )
+        };
+        assert!(verify(true, VerifyTxLocalMode::Full).is_ok());
+        assert!(matches!(
+            verify(false, VerifyTxLocalMode::Full),
+            Err(TransactionError::FutureSignatureScheme { .. })
+        ));
+        assert!(verify(false, VerifyTxLocalMode::MaybeLater).is_ok());
+    }
+
+    #[test]
+    fn gas_limit_must_cover_signature() {
+        let (config, params, chain_id) = setup();
+        let consensus_spec = params.consensus_spec(ACTIVATION);
+        for space in [Space::Native, Space::Ethereum] {
+            let probe = intrinsic(&pq_tx(space, &chain_id, 0), &params);
+            // A plain transfer needs 21000; the signature costs far more.
+            assert!(probe > 40_000);
+            // The exact requirement depends on the zero bytes of each
+            // signature, which depends on the signed gas limit, so compare
+            // every candidate with its own requirement.
+            let (mut accepted, mut rejected) = (0, 0);
+            for gas in probe - 100..probe + 100 {
+                let tx = pq_tx(space, &chain_id, gas);
+                let required = intrinsic(&tx, &params);
+                let result = config.verify_transaction_common(
+                    &tx,
+                    chain_id.clone(),
+                    ACTIVATION,
+                    &params.transition_heights,
+                    VerifyTxMode::Remote(&consensus_spec),
+                );
+                if gas >= required {
+                    assert_eq!(result, Ok(()), "{space:?} gas {gas}");
+                    accepted += 1;
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(TransactionError::NotEnoughBaseGas { required: r, .. })
+                                if r == U256::from(required)
+                        ),
+                        "{space:?} gas {gas}: {result:?}"
+                    );
+                    rejected += 1;
+                }
+            }
+            assert!(accepted > 0 && rejected > 0);
+        }
+    }
+
+    #[test]
+    fn ecdsa_transactions_ignore_the_gate() {
+        let (config, params, chain_id) = setup();
+        let consensus_spec = params.consensus_spec(ACTIVATION);
+        let secret = cfxkey::Secret::from(H256::repeat_byte(5));
+        let tx = body(Space::Native, &chain_id, 2_000_000)
+            .sign(&secret)
+            .transaction;
+        assert!(config
+            .verify_transaction_common(
+                &tx,
+                chain_id.clone(),
+                ACTIVATION - 1,
+                &params.transition_heights,
+                VerifyTxMode::Remote(&consensus_spec),
+            )
+            .is_ok());
     }
 }
 

@@ -86,8 +86,8 @@ impl TestHandler {
         let mut transactions = Vec::new();
 
         for tx in txs {
-            let public = match tx.recover_public() {
-                Ok(public) => public,
+            let mut signed_tx = match tx.authenticate() {
+                Ok(signed_tx) => signed_tx,
                 Err(e) => {
                     return Err(ErrorObjectOwned::owned(
                         INVALID_PARAMS_CODE,
@@ -96,8 +96,6 @@ impl TestHandler {
                     ));
                 }
             };
-
-            let mut signed_tx = SignedTransaction::new(public, tx);
 
             if tx_data_len > 0 {
                 *signed_tx.transaction.transaction.unsigned.data_mut() =

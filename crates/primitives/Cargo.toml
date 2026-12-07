@@ -9,6 +9,7 @@ byteorder = { workspace = true }
 cfx-types = { workspace = true }
 cfx-bytes = { workspace = true }
 cfxkey = { workspace = true }
+cfx-pq-signature = { workspace = true }
 keccak-hash = { workspace = true }
 lazy_static = { workspace = true }
 log = { workspace = true }
@@ -26,6 +27,7 @@ cfx-parameters = { workspace = true }
 cfxcore-errors = { workspace = true }
 
 [dev-dependencies]
+cfx-pq-signature = { workspace = true, features = ["signer"] }
 criterion = { workspace = true }
 serde_json = { workspace = true }
 itertools = { workspace = true }

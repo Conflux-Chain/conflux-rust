@@ -176,6 +176,9 @@ pub struct TransitionsEpochHeight {
     pub cip175: BlockHeight,
     /// CIP-176: Merge Storage Keys of Repeated Addresses in an Access List
     pub cip176: BlockHeight,
+    /// Post-quantum transaction signatures and verification
+    /// precompiles
+    pub post_quantum_signatures: BlockHeight,
     pub cip_hn_fix: BlockHeight,
 }
 
@@ -254,6 +257,8 @@ impl CommonParams {
         spec.cip174 = height >= self.transition_heights.cip174;
         spec.cip175 = height >= self.transition_heights.cip175;
         spec.cip176 = height >= self.transition_heights.cip176;
+        spec.post_quantum_signatures =
+            height >= self.transition_heights.post_quantum_signatures;
 
         spec.overwrite_gas_plan_by_cip();
 

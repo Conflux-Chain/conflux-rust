@@ -1,7 +1,7 @@
 use crate::{
     bytes::Bytes, transaction::AccessListItem, Action, SignedTransaction,
     Transaction, TransactionWithSignature,
-    TransactionWithSignatureSerializePart,
+    TransactionWithSignatureSerializePart, TxSignature,
 };
 use cfx_types::{AddressWithSpace, H256, U256};
 use cfxkey::Address;
@@ -54,9 +54,11 @@ impl NativeTransaction {
                     unsigned: Transaction::Native(
                         TypedNativeTransaction::Cip155(self),
                     ),
-                    r: U256::one(),
-                    s: U256::one(),
-                    v: 0,
+                    signature: TxSignature::Ecdsa {
+                        r: U256::one(),
+                        s: U256::one(),
+                        v: 0,
+                    },
                 },
                 hash: H256::zero(),
                 rlp_size: None,
@@ -232,9 +234,11 @@ impl TypedNativeTransaction {
             transaction: TransactionWithSignature {
                 transaction: TransactionWithSignatureSerializePart {
                     unsigned: Transaction::Native(self),
-                    r: U256::one(),
-                    s: U256::one(),
-                    v: 0,
+                    signature: TxSignature::Ecdsa {
+                        r: U256::one(),
+                        s: U256::one(),
+                        v: 0,
+                    },
                 },
                 hash: H256::zero(),
                 rlp_size: None,

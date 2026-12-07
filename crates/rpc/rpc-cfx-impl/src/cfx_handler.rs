@@ -1042,7 +1042,7 @@ impl CfxRpcServer for CfxHandler {
             TransactionWithSignature::from_raw(&raw_tx.into_vec()),
         )?;
 
-        if tx.recover_public().is_err() {
+        if tx.check_signature().is_err() {
             return Err(invalid_params_detail(
                 "tx",
                 "Can not recover pubkey for Ethereum like tx",
@@ -1386,7 +1386,7 @@ impl CfxRpcServer for CfxHandler {
         let contract_addr_spaced =
             contract_addr.hex_address.with_native_space();
 
-        if storage_limit > U256::from(std::u64::MAX) {
+        if storage_limit > U256::from(u64::MAX) {
             return Err(invalid_params_rpc_err(
                 format!(
                     "storage_limit has to be within the range of u64 but {} supplied!",

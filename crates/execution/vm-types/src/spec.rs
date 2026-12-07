@@ -19,6 +19,7 @@
 // See http://www.gnu.org/licenses/
 
 //! Cost spec and other parameterisations for the EVM.
+use cfx_pq_signature::VerificationWork;
 use cfx_types::{address_util::AddressUtil, Address};
 use primitives::{block::BlockHeight, BlockNumber};
 
@@ -131,6 +132,8 @@ pub struct Spec {
     pub per_auth_base_cost: usize,
     /// `PER_EMPTY_ACCOUNT_COST` in CIP-7702
     pub per_empty_account_cost: usize,
+    /// Post-quantum signature verification prices
+    pub pq_verify_gas: PqVerifyGas,
     /// CIP-43: Introduce Finality via Voting Among Staked
     pub cip43_init: bool,
     pub cip43_contract: bool,
@@ -211,6 +214,49 @@ pub struct Spec {
     pub cip175: bool,
     /// CIP-176: Merge Storage Keys of Repeated Addresses in an Access List
     pub cip176: bool,
+    /// Post-quantum transaction signatures and verification
+    /// precompiles
+    pub post_quantum_signatures: bool,
+}
+
+/// Gas charged for verifying a post-quantum signature, in a transaction or
+/// in a verification precompile call. The public key and signature bytes of
+/// a transaction are priced as calldata.
+#[derive(Debug, Clone, Copy)]
+pub struct PqVerifyGas {
+    pub ml_dsa_44: usize,
+    pub fn_dsa_512: usize,
+    pub slh_dsa_sha2_128s: usize,
+    /// Per SHA-256 compression of an LMS verification (worst case).
+    pub lms_sha256_compression: usize,
+}
+
+impl PqVerifyGas {
+    /// Prices follow ecrecover's 3000 gas per measured time, on a build
+    /// without SHA-NI or AVX2 (the slowest supported hardware path), with
+    /// the release profile, rounded up: ecrecover 25.2 us, ML-DSA-44 92 us,
+    /// FN-DSA-512 21.6 us, SLH-DSA-SHA2-128s 404 us, one SHA-256
+    /// compression 0.169 us. See `cfx-pq-signature`'s `verify_cost`
+    /// example.
+    pub const fn genesis() -> Self {
+        PqVerifyGas {
+            ml_dsa_44: 12_000,
+            fn_dsa_512: 3_000,
+            slh_dsa_sha2_128s: 50_000,
+            lms_sha256_compression: 21,
+        }
+    }
+
+    pub fn verify_gas(&self, work: VerificationWork) -> u64 {
+        match work {
+            VerificationWork::MlDsa44 => self.ml_dsa_44 as u64,
+            VerificationWork::FnDsa512 => self.fn_dsa_512 as u64,
+            VerificationWork::SlhDsaSha2_128s => self.slh_dsa_sha2_128s as u64,
+            VerificationWork::Lms {
+                sha256_compressions,
+            } => self.lms_sha256_compression as u64 * sha256_compressions,
+        }
+    }
 }
 
 /// Represents the feature flags for CIP-645 implementation.
@@ -324,6 +370,8 @@ pub struct ConsensusGasSpec {
     /// The magnification of gas storage occupying related operaions.
     pub evm_gas_ratio: usize,
     pub align_evm: bool,
+    /// Post-quantum signature verification prices
+    pub pq_verify_gas: PqVerifyGas,
 }
 
 impl Spec {
@@ -380,6 +428,7 @@ impl Spec {
             suicide_to_new_account_cost: 25000,
             per_auth_base_cost: 17000,
             per_empty_account_cost: 25000,
+            pq_verify_gas: PqVerifyGas::genesis(),
             sub_gas_cap_divisor: Some(64),
             blockhash_gas: 20,
             cip43_init: false,
@@ -426,6 +475,7 @@ impl Spec {
             cip174: false,
             cip175: false,
             cip176: false,
+            post_quantum_signatures: false,
         }
     }
 
@@ -492,6 +542,7 @@ impl Spec {
             evm_gas_ratio: self.evm_gas_ratio,
             tx_data_floor_zero_gas: self.tx_data_floor_zero_gas,
             tx_data_floor_non_zero_gas: self.tx_data_floor_non_zero_gas,
+            pq_verify_gas: self.pq_verify_gas,
         }
     }
 }

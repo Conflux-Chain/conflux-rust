@@ -19,7 +19,7 @@
 // along with OpenEthereum.  If not, see <http://www.gnu.org/licenses/>.
 
 use crate::{Bytes, SignedAuthorization};
-use cfx_rpc_cfx_types::Transaction as CfxTransaction;
+use cfx_rpc_cfx_types::{PqSignature, Transaction as CfxTransaction};
 use cfx_types::{H160, H256, H512, U256, U64};
 use primitives::{
     transaction::eth_transaction::eip155_signature, AccessList, Action,
@@ -93,6 +93,10 @@ pub struct Transaction {
     /// eip7702 authorization list
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization_list: Option<Vec<SignedAuthorization>>,
+    /// The post-quantum signature, if the transaction carries one. `v`,
+    /// `r` and `s` are zero in that case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pq_signature: Option<PqSignature>,
 }
 
 impl Transaction {
@@ -102,7 +106,9 @@ impl Transaction {
         block_info: (Option<H256>, Option<U64>, Option<U256>),
         exec_info: (Option<U64>, Option<H160>),
     ) -> Transaction {
-        let signature = t.signature();
+        let Some(signature) = t.ecdsa_signature() else {
+            return Self::from_pq_signed(t, block_info, exec_info);
+        };
 
         // for 2718 tx, the v should be equal to the signature.v and y_parity
         let (v, y_parity) = if t.is_2718() {
@@ -170,6 +176,56 @@ impl Transaction {
                     .map(|item| SignedAuthorization::from(item.clone()))
                     .collect()
             }),
+            pq_signature: None,
+        }
+    }
+
+    /// RPC form of a post-quantum-signed transaction: the ECDSA fields are
+    /// zero and the signature is returned in `pq_signature`.
+    fn from_pq_signed(
+        t: &SignedTransaction,
+        block_info: (Option<H256>, Option<U64>, Option<U256>),
+        exec_info: (Option<U64>, Option<H160>),
+    ) -> Transaction {
+        Transaction {
+            hash: t.hash(),
+            nonce: *t.nonce(),
+            block_hash: block_info.0,
+            block_number: block_info.1,
+            transaction_index: block_info.2,
+            from: t.sender().address,
+            to: match t.action() {
+                Action::Create => None,
+                Action::Call(ref address) => Some(*address),
+            },
+            value: *t.value(),
+            gas_price: Some(*t.gas_price()),
+            gas: *t.gas(),
+            input: Bytes::new(t.data().clone()),
+            creates: exec_info.1,
+            raw: Some(Bytes::new(
+                t.transaction.transaction.rlp_bytes().to_vec(),
+            )),
+            public_key: None,
+            chain_id: t.chain_id().map(|x| U64::from(x as u64)),
+            standard_v: None,
+            v: U64::zero(),
+            r: U256::zero(),
+            s: U256::zero(),
+            status: exec_info.0,
+            access_list: t.access_list().cloned(),
+            max_fee_per_gas: t.after_1559().then_some(*t.gas_price()),
+            max_priority_fee_per_gas: t
+                .after_1559()
+                .then_some(*t.max_priority_gas_price()),
+            y_parity: None,
+            transaction_type: Some(U64::from(t.type_id())),
+            authorization_list: t.authorization_list().map(|list| {
+                list.iter()
+                    .map(|item| SignedAuthorization::from(item.clone()))
+                    .collect()
+            }),
+            pq_signature: t.pq_signature().map(PqSignature::from),
         }
     }
 
