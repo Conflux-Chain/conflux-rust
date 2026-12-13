@@ -37,7 +37,7 @@ impl GetBlockHeaders {
     ) {
         let msg_id = self.msg_id();
         self.hashes.retain(|hash| {
-            if !data_man.verified_invalid(hash).0 {
+            if !data_man.is_invalid_block_cached(hash) {
                 return true;
             }
             inflight_keys.write(msg_id).remove(&Key::Hash(*hash));
@@ -124,7 +124,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn invalid_headers_are_removed_from_requests_and_retries() {
+    fn only_cached_invalid_headers_are_removed_from_requests_and_retries() {
         let dir = tempfile::tempdir().unwrap();
         let (_sync, _, data, genesis) = initialize_synchronization_graph(
             dir.path().to_str().unwrap(),
@@ -151,6 +151,12 @@ mod tests {
             &LocalBlockInfo::new(BlockStatus::Invalid, NULLU64, NULLU64),
         );
         request.with_inflight(&keys);
+        request.remove_invalid(&data, &keys);
+        assert_eq!(request.hashes, vec![bad, pending]);
+        assert!(keys.read(id).contains(&Key::Hash(bad)));
+
+        // Full header validation loads the persisted marker into the cache.
+        assert!(data.verified_invalid(&bad).0);
         request.remove_invalid(&data, &keys);
         assert_eq!(request.hashes, vec![pending]);
         assert!(!keys.read(id).contains(&Key::Hash(bad)));

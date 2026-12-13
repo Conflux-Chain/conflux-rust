@@ -1405,6 +1405,11 @@ impl BlockDataManager {
         self.invalid_block_set.write().insert(block_hash);
     }
 
+    /// A cache miss leaves validity unknown until full header validation.
+    pub(crate) fn is_invalid_block_cached(&self, hash: &H256) -> bool {
+        self.invalid_block_set.read().contains(hash)
+    }
+
     /// Check if a block is already marked as invalid.
     pub fn verified_invalid(
         &self, block_hash: &H256,

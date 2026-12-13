@@ -267,8 +267,8 @@ impl RequestManager {
         }
     }
 
-    // Check after deduplication, including requests that skip header recovery
-    // from disk. A missing header can still have a persistent invalid marker.
+    // Filter cached invalid hashes after deduplication. Leave database
+    // lookups to header validation so retries stay cheap.
     fn filter_invalid_headers(&self, request: &mut dyn Request) {
         if let Some(headers) =
             request.as_any_mut().downcast_mut::<GetBlockHeaders>()
