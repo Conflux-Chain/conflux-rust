@@ -7,6 +7,7 @@ use super::{
     synchronization_state::SynchronizationState,
 };
 use crate::{
+    block_data_manager::BlockDataManager,
     sync::{
         message::{
             msgid, GetBlockHashesByEpoch, GetBlockHeaders, GetBlockTxn,
@@ -140,6 +141,9 @@ pub struct RequestManager {
 
     syn: Arc<SynchronizationState>,
 
+    #[ignore_malloc_size_of = "shared with the sync graph"]
+    data_man: Arc<BlockDataManager>,
+
     #[ignore_malloc_size_of = "channels are not handled in MallocSizeOf"]
     recover_public_queue: Arc<AsyncTaskQueue<RecoverPublicTask>>,
 }
@@ -149,6 +153,7 @@ impl RequestManager {
         protocol_config: &ProtocolConfiguration,
         syn: Arc<SynchronizationState>,
         recover_public_queue: Arc<AsyncTaskQueue<RecoverPublicTask>>,
+        data_man: Arc<BlockDataManager>,
     ) -> Self {
         let received_tx_index_maintain_timeout =
             protocol_config.received_tx_index_maintain_timeout;
@@ -178,6 +183,7 @@ impl RequestManager {
             request_handler: Arc::new(RequestHandler::new(protocol_config)),
             syn,
             recover_public_queue,
+            data_man,
         }
     }
 
@@ -208,6 +214,7 @@ impl RequestManager {
     ) {
         // retain the request items that not in flight.
         request.with_inflight(&self.inflight_keys);
+        self.filter_invalid_headers(request.as_mut());
 
         if request.is_empty() {
             request.notify_empty();
@@ -257,6 +264,16 @@ impl RequestManager {
                 WaitingRequest(e, next_delay),
                 None,
             ));
+        }
+    }
+
+    // Check after deduplication, including requests that skip header recovery
+    // from disk. A missing header can still have a persistent invalid marker.
+    fn filter_invalid_headers(&self, request: &mut dyn Request) {
+        if let Some(headers) =
+            request.as_any_mut().downcast_mut::<GetBlockHeaders>()
+        {
+            headers.remove_invalid(&self.data_man, &self.inflight_keys);
         }
     }
 
@@ -924,9 +941,17 @@ impl RequestManager {
             batcher.insert(delay, request);
         }
 
-        for (next_delay, request) in
+        // Do not hold the queue lock across block status reads.
+        drop(waiting_requests);
+        for (next_delay, mut request) in
             batcher.get_batched_requests(prefer_archive_node_for_blocks)
         {
+            // An ancestor may have been invalidated during backoff.
+            self.filter_invalid_headers(request.as_mut());
+            if request.is_empty() {
+                request.notify_empty();
+                continue;
+            }
             let mut filter = PeerFilter::new(request.msg_id());
             if let Some(cap) = request.required_capability() {
                 filter = filter.with_cap(cap);
@@ -944,11 +969,13 @@ impl RequestManager {
                     if let Some(hashes) = try_get_block_hashes(&request) {
                         self.remove_net_inflight_blocks(hashes.iter())
                     }
-                    waiting_requests.push(TimedWaitingRequest::new(
-                        Instant::now() + next_delay,
-                        WaitingRequest(request, next_delay),
-                        None,
-                    ));
+                    self.waiting_requests.lock().push(
+                        TimedWaitingRequest::new(
+                            Instant::now() + next_delay,
+                            WaitingRequest(request, next_delay),
+                            None,
+                        ),
+                    );
                     continue;
                 }
             };
@@ -963,7 +990,7 @@ impl RequestManager {
                 request,
                 Some(next_delay),
             ) {
-                waiting_requests.push(TimedWaitingRequest::new(
+                self.waiting_requests.lock().push(TimedWaitingRequest::new(
                     Instant::now() + next_delay,
                     WaitingRequest(request, next_delay),
                     None,

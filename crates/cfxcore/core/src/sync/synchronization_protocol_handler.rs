@@ -451,6 +451,7 @@ impl SynchronizationProtocolHandler {
             &protocol_config,
             sync_state.clone(),
             recover_public_queue.clone(),
+            sync_graph.data_man.clone(),
         ));
 
         let state_sync = Arc::new(SnapshotChunkSync::new(state_sync_config));

@@ -1553,7 +1553,7 @@ impl SynchronizationGraph {
 
         let (invalid, local_info_opt) = self.data_man.verified_invalid(&hash);
         if invalid {
-            return (BlockHeaderInsertionResult::Invalid, Vec::new());
+            return (BlockHeaderInsertionResult::KnownInvalid, Vec::new());
         }
 
         if let Some(info) = local_info_opt {
@@ -1595,9 +1595,12 @@ impl SynchronizationGraph {
 
         // skip check for consortium currently
         debug!("is_consortium={:?}", self.is_consortium());
+        let invalid_dependency = need_to_verify
+            && !self.is_consortium()
+            && self.parent_or_referees_invalid(header);
         let verification_passed = if need_to_verify {
             self.is_consortium()
-                || !(self.parent_or_referees_invalid(header)
+                || !(invalid_dependency
                     || self
                         .verification_config
                         .verify_header_params(&self.pow, header)
@@ -1677,7 +1680,12 @@ impl SynchronizationGraph {
         inner.process_invalid_blocks(&invalid_set);
 
         if me_invalid {
-            return (BlockHeaderInsertionResult::Invalid, need_to_relay);
+            let result = if invalid_dependency {
+                BlockHeaderInsertionResult::KnownInvalid
+            } else {
+                BlockHeaderInsertionResult::Invalid
+            };
+            return (result, need_to_relay);
         }
 
         inner.try_clear_old_era_blocks();
@@ -2234,9 +2242,11 @@ pub enum BlockHeaderInsertionResult {
     AlreadyProcessedInSync,
     // The block is valid and is processed for the first time.
     NewValid,
-    // The block is definitely invalid. It's not inserted to sync graph
-    // and should not be requested again.
+    // This header failed validation during insertion.
     Invalid,
+    // Rejected solely from an existing invalid marker on this hash, its
+    // parent or a referee. A peer may not have that dependency yet.
+    KnownInvalid,
     // The header is received when we have locked sync graph.
     TemporarySkipped,
 }
@@ -2247,7 +2257,7 @@ impl BlockHeaderInsertionResult {
     }
 
     pub fn is_invalid(&self) -> bool {
-        matches!(self, BlockHeaderInsertionResult::Invalid)
+        matches!(self, Self::Invalid | Self::KnownInvalid)
     }
 
     pub fn should_process_body(&self) -> bool {

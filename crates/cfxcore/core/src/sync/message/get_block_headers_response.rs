@@ -4,11 +4,13 @@
 
 use crate::{
     message::{Message, RequestId},
+    pow::PowComputer,
     sync::{
         message::{
             metrics::BLOCK_HEADER_HANDLE_TIMER, Context, GetBlockHeaders,
             Handleable,
         },
+        synchronization_graph::BlockHeaderInsertionResult,
         synchronization_state::PeerFilter,
         Error,
     },
@@ -121,6 +123,18 @@ impl Handleable for GetBlockHeadersResponse {
 }
 
 impl GetBlockHeadersResponse {
+    // Local invalidity may have become known after we asked for this exact
+    // hash. Never excuse a fresh validation error, an unsolicited header or
+    // a nonce width violation.
+    fn stale_rejection(
+        result: &BlockHeaderInsertionResult, header: &BlockHeader,
+        requested: &HashSet<H256>, pow: &PowComputer,
+    ) -> bool {
+        matches!(result, BlockHeaderInsertionResult::KnownInvalid)
+            && requested.contains(&header.hash())
+            && pow.accepts_nonce_width(&header.nonce(), header.height())
+    }
+
     // FIXME Remove recursive call if block headers exist db
     fn handle_block_headers(
         &self, ctx: &Context, block_headers: &Vec<BlockHeader>,
@@ -206,7 +220,12 @@ impl GetBlockHeadersResponse {
                 )
             };
             if insert_result.is_invalid() {
-                has_invalid_header = true;
+                has_invalid_header |= !Self::stale_rejection(
+                    &insert_result,
+                    header,
+                    &requested,
+                    &ctx.manager.graph.pow,
+                );
                 continue;
             } else if !insert_result.is_new_valid() {
                 continue;
@@ -286,5 +305,98 @@ impl GetBlockHeadersResponse {
             return Err(Error::InvalidBlock.into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{
+            create_simple_block_impl, initialize_synchronization_graph,
+        },
+    };
+    use cfx_types::U256;
+
+    #[test]
+    fn requested_headers_with_invalid_dependencies_are_still_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sync, _, data, genesis) = initialize_synchronization_graph(
+            dir.path().to_str().unwrap(),
+            1,
+            1,
+            1,
+            1,
+            50000,
+            DbType::Rocksdb,
+        );
+        let pow = PowComputer::new(false).with_nonce64_transition(Some(2));
+        let bad = H256::from_low_u64_be(1);
+        data.invalidate_block(bad);
+        for (parent, refs, nonce) in [
+            (bad, vec![], U256::one()),
+            (genesis.hash(), vec![bad], U256::one()),
+            (bad, vec![], U256::one() << 64),
+        ] {
+            let (hash, mut block) = create_simple_block_impl(
+                parent,
+                refs,
+                2,
+                nonce,
+                10.into(),
+                1,
+                false,
+            );
+            let header = &mut block.block_header;
+            // First rejection by dependency, then by the hash itself.
+            for _ in 0..2 {
+                let (result, relay) =
+                    sync.insert_block_header(header, true, false, false, true);
+                assert!(result.is_invalid());
+                assert!(!result.should_process_body());
+                assert!(relay.is_empty());
+                assert!(data.verified_invalid(&hash).0);
+                assert!(!sync.contains_block_header(&hash));
+                assert_eq!(
+                    GetBlockHeadersResponse::stale_rejection(
+                        &result,
+                        header,
+                        &HashSet::from([hash]),
+                        &pow,
+                    ),
+                    nonce.bits() <= 64
+                );
+                assert!(!GetBlockHeadersResponse::stale_rejection(
+                    &result,
+                    header,
+                    &HashSet::new(),
+                    &pow,
+                ));
+            }
+        }
+        let (hash, mut block) = create_simple_block_impl(
+            genesis.hash(),
+            vec![],
+            u64::MAX,
+            1.into(),
+            10.into(),
+            1,
+            false,
+        );
+        let (result, _) = sync.insert_block_header(
+            &mut block.block_header,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert!(result.is_invalid());
+        assert!(!GetBlockHeadersResponse::stale_rejection(
+            &result,
+            &block.block_header,
+            &HashSet::from([hash]),
+            &pow,
+        ));
     }
 }
