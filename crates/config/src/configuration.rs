@@ -215,6 +215,8 @@ build_config! {
         // Left None so it inherits osaka_opcode_transition_height, i.e. fires
         // with the rest of V3.1.
         (hn_fix_transition_height, (Option<u64>), None)
+        // First block height that requires PoW nonces to fit in 64 bits.
+        (nonce64_transition_height, (Option<u64>), None)
         (max_difficulty_guard, (Option<U256>), Some(U256::from(30_000_000_000_000u64)))
         (max_finalize_confirmation_guard, (Option<u64>), Some(600))
 
