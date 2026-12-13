@@ -216,7 +216,7 @@ build_config! {
         // with the rest of V3.1.
         (hn_fix_transition_height, (Option<u64>), None)
         // First block height that requires PoW nonces to fit in 64 bits.
-        (nonce64_transition_height, (Option<u64>), None)
+        (nonce64_transition_height, (Option<u64>), Some(162_236_200))
         (max_difficulty_guard, (Option<U256>), Some(U256::from(30_000_000_000_000u64)))
         (max_finalize_confirmation_guard, (Option<u64>), Some(600))
 
@@ -1642,6 +1642,28 @@ mod tests {
     use cfx_addr::Network;
 
     use crate::configuration::parse_config_address_string;
+
+    #[test]
+    fn mainnet_nonce64_activation() {
+        use cfx_types::U256;
+        use cfxcore::pow::PowComputer;
+
+        let conf = super::Configuration::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../run/hydra.toml"
+        ))
+        .expect("mainnet configuration");
+        let height = 162_236_200;
+        assert_eq!(conf.raw_conf.nonce64_transition_height, Some(height));
+        let pow = PowComputer::new(true)
+            .with_nonce64_transition(conf.raw_conf.nonce64_transition_height);
+        let wide = U256::one() << 64;
+        assert!(pow.accepts_nonce_width(&wide, height - 1));
+        for h in [height, height + 1] {
+            assert!(!pow.accepts_nonce_width(&wide, h));
+            assert!(pow.accepts_nonce_width(&U256::from(u64::MAX), h));
+        }
+    }
 
     #[test]
     fn test_config_address_string() {
