@@ -128,7 +128,7 @@ pub struct StorageManager {
     // snapshot_associated_mpts_by_epoch are locked later.
     pub snapshot_info_map_by_epoch: RwLock<PersistedSnapshotInfoMap>,
 
-    last_confirmed_snapshottable_epoch_id: Mutex<Option<EpochId>>,
+    last_snapshot_maintenance: Mutex<Option<(EpochId, u64)>>,
 
     pub storage_conf: StorageConfiguration,
 
@@ -267,7 +267,7 @@ impl StorageManager {
             in_progress_snapshotting_joiner: Default::default(),
             current_snapshots: Default::default(),
             snapshot_info_map_by_epoch: RwLock::new(snapshot_info_map),
-            last_confirmed_snapshottable_epoch_id: Default::default(),
+            last_snapshot_maintenance: Default::default(),
             storage_conf,
             intermediate_trie_root_merkle: RwLock::new(None),
             persist_state_from_initialization: RwLock::new(None),
@@ -920,21 +920,18 @@ impl StorageManager {
         extra_snapshots_to_keep: &dyn Fn(u64, &mut bool) -> bool,
         stable_checkpoint_height: u64,
     ) -> Result<()> {
-        // Update the confirmed epoch id. Skip remaining actions when the
-        // confirmed snapshot-able epoch id doesn't change
+        // The stable checkpoint also selects which historical snapshots
+        // to retain. It can advance while PoS pins the intermediate epoch.
         {
-            let mut last_confirmed_snapshottable_id_locked =
-                self.last_confirmed_snapshottable_epoch_id.lock();
-            if last_confirmed_snapshottable_id_locked.is_some() {
-                if maintained_state_root.aux_info.intermediate_epoch_id.eq(
-                    last_confirmed_snapshottable_id_locked.as_ref().unwrap(),
-                ) {
-                    return Ok(());
-                }
-            }
-            *last_confirmed_snapshottable_id_locked = Some(
-                maintained_state_root.aux_info.intermediate_epoch_id.clone(),
+            let key = (
+                maintained_state_root.aux_info.intermediate_epoch_id,
+                stable_checkpoint_height,
             );
+            let mut last = self.last_snapshot_maintenance.lock();
+            if *last == Some(key) {
+                return Ok(());
+            }
+            *last = Some(key);
         }
 
         let confirmed_intermediate_height = maintained_state_height_lower_bound
@@ -1628,3 +1625,73 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+
+#[test]
+fn checkpoint_advance_reconsiders_retained_snapshots() {
+    use crate::tests::new_state_manager_for_unit_test_with_snapshot_epoch_count;
+
+    // One epoch per snapshot, four per era. Keep the same confirmed
+    // intermediate snapshot while the stable checkpoint advances twice.
+    let state = new_state_manager_for_unit_test_with_snapshot_epoch_count(1);
+    let storage = state.get_storage_manager();
+    let mut config = storage.storage_conf.clone();
+    config.consensus_param.era_epoch_count = 4;
+    config.keep_era_genesis_snapshot = true;
+    let id = EpochId::from_low_u64_be;
+    let mut boundary =
+        StateAvailabilityBoundary::new(NULL_EPOCH, 0, None, None);
+    let db = storage.get_snapshot_manager().get_snapshot_db_manager();
+    for height in 1..=13 {
+        fs::create_dir(db.get_snapshot_db_path(&id(height))).unwrap();
+        let info = SnapshotInfo {
+            height,
+            parent_snapshot_height: height - 1,
+            parent_snapshot_epoch_id: id(height - 1),
+            pivot_chain_parts: vec![id(height)],
+            ..Default::default()
+        };
+        storage
+            .snapshot_info_map_by_epoch
+            .write()
+            .insert(&id(height), info.clone())
+            .unwrap();
+        storage.current_snapshots.write().push(info);
+        boundary.pivot_chain.push(id(height));
+    }
+    boundary.upper_bound = 13;
+    let boundary = RwLock::new(boundary);
+    let mut root = StateRootWithAuxInfo::genesis(&MERKLE_NULL_NODE);
+    root.aux_info.snapshot_epoch_id = id(11);
+    root.aux_info.intermediate_epoch_id = id(12);
+    let maintain = |stable| {
+        storage
+            .maintain_snapshots_pivot_chain_confirmed(
+                13,
+                &id(13),
+                &root,
+                &boundary,
+                &|height, flag| {
+                    extra_snapshots_to_keep_predicate(
+                        &config, stable, 4, height, flag,
+                    )
+                },
+                stable,
+            )
+            .unwrap();
+    };
+    let retained = |h| {
+        storage.get_snapshot_info_at_epoch(&id(h)).is_some_and(|s| {
+            s.snapshot_info_kept_to_provide_sync
+                != SnapshotKeptToProvideSyncStatus::InfoOnly
+        })
+    };
+    maintain(4);
+    assert!(retained(3) && retained(4));
+    maintain(8);
+    assert!(!retained(3));
+    assert!(retained(4) && retained(7) && retained(8));
+    maintain(12);
+    assert!(!retained(4) && !retained(7));
+    assert!([8, 11, 12, 13].into_iter().all(retained));
+    assert_eq!(boundary.read().lower_bound, 12);
+}

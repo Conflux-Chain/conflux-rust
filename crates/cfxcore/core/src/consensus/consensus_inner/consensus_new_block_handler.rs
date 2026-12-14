@@ -2085,40 +2085,30 @@ impl ConsensusNewBlockHandler {
                     None,
                     recover_mpt_during_construct_pivot_state,
                 );
+            }
 
-                // Remove old-pivot state during start up to save disk,
-                // otherwise, all state will be keep till normal phase, this
-                // will occupy too many disk
-                {
-                    let mut confirmed_height = min(confirmed_epoch_num, height);
-                    if confirmed_height < DEFERRED_STATE_EPOCH_COUNT {
-                        confirmed_height = 0;
-                    } else {
-                        confirmed_height -= DEFERRED_STATE_EPOCH_COUNT;
-                    }
-                    confirmed_height = inner
-                        .confirmed_height_for_state_maintenance(
-                            confirmed_height,
-                        );
-
-                    self.data_man
-                        .storage_manager
-                        .get_storage_manager()
-                        .maintain_state_confirmed(
-                            inner,
-                            inner.cur_era_stable_height,
-                            self.conf.inner_conf.era_epoch_count,
-                            confirmed_height,
-                            &self.data_man.state_availability_boundary,
-                        )
-                        .expect(&concat!(
-                            file!(),
-                            ":",
-                            line!(),
-                            ":",
-                            column!()
-                        ));
-                }
+            // Reclaim obsolete snapshots before replay can start another
+            // copy. Only use a loaded prefix containing both anchor hashes.
+            let before_replay = start_compute_epoch_pivot_index < end_index
+                && pivot_index + 1 == start_compute_epoch_pivot_index
+                && Self::can_maintain_before_replay(inner, height);
+            if compute_epoch || before_replay {
+                let confirmed_height = inner
+                    .confirmed_height_for_state_maintenance(
+                        min(confirmed_epoch_num, height)
+                            .saturating_sub(DEFERRED_STATE_EPOCH_COUNT),
+                    );
+                self.data_man
+                    .storage_manager
+                    .get_storage_manager()
+                    .maintain_state_confirmed(
+                        inner,
+                        inner.cur_era_stable_height,
+                        self.conf.inner_conf.era_epoch_count,
+                        confirmed_height,
+                        &self.data_man.state_availability_boundary,
+                    )
+                    .expect(&concat!(file!(), ":", line!(), ":", column!()));
             }
         }
 
@@ -2129,6 +2119,24 @@ impl ConsensusNewBlockHandler {
             .get_snapshot_manager()
             .get_snapshot_db_manager()
             .clean_snapshot_epoch_id_before_recovered();
+    }
+
+    fn can_maintain_before_replay(
+        inner: &ConsensusGraphInner, height: u64,
+    ) -> bool {
+        let stable = inner.cur_era_stable_height;
+        let &(hash, finalized) = inner.latest_epoch_confirmed_by_pos();
+        inner.cur_era_genesis_height <= stable
+            && stable <= finalized
+            && finalized <= height
+            && height
+                <= inner
+                    .data_man
+                    .state_availability_boundary
+                    .read()
+                    .upper_bound
+            && inner.epoch_hash(stable) == Some(inner.cur_era_stable_block_hash)
+            && inner.epoch_hash(finalized) == Some(hash)
     }
 
     fn get_force_compute_index(
@@ -2576,4 +2584,48 @@ impl ConsensusNewBlockHandler {
             }
         }
     }
+}
+
+#[test]
+fn replay_maintenance_requires_loaded_pivot_anchors() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{
+            create_simple_block_impl, initialize_synchronization_graph,
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_sync, graph, data, genesis) = initialize_synchronization_graph(
+        dir.path().to_str().unwrap(),
+        1,
+        1,
+        1,
+        1,
+        50000,
+        DbType::Rocksdb,
+    );
+    let mut inner = graph.inner.write();
+    let (hash, block) = create_simple_block_impl(
+        genesis.hash(),
+        vec![],
+        1,
+        1.into(),
+        10.into(),
+        1,
+        false,
+    );
+    let (idx, _) = inner.insert(&block.block_header);
+    inner.pivot_chain.push(idx);
+    inner.best_pos_pivot_decision = (hash, 1);
+    let allowed = ConsensusNewBlockHandler::can_maintain_before_replay;
+    assert!(!allowed(&inner, 1));
+    data.state_availability_boundary.write().upper_bound = 1;
+    assert!(allowed(&inner, 1));
+    assert!(!allowed(&inner, 0));
+    inner.best_pos_pivot_decision = (H256::zero(), 1);
+    assert!(!allowed(&inner, 1));
+    inner.best_pos_pivot_decision = (hash, 1);
+    inner.cur_era_stable_block_hash = H256::zero();
+    assert!(!allowed(&inner, 1));
 }
