@@ -67,7 +67,7 @@ pub struct Witnesses {
     // witnesses. e.g. if header 3 is blamed by header 4, we will request
     // witness 4 and insert both 3 and 4 into `in_flight` (as opposed to
     // `sync_manager.in_flight` that will only contain 4).
-    pub in_flight: RwLock<HashSet<u64>>,
+    in_flight: RwLock<HashSet<u64>>,
 
     // helper API for retrieving ledger information
     ledger: LedgerInfo,
@@ -126,23 +126,21 @@ impl Witnesses {
             bail!(Error::WitnessUnavailable { epoch });
         }
 
+        // Keep witness updates out of both the cache lookup and its fallback.
+        let in_flight = self.in_flight.read();
+        if in_flight.contains(&height) {
+            bail!(Error::WitnessUnavailable { epoch });
+        }
+        if let Some(roots) =
+            self.data_man.verified_blamed_roots_by_height(height)
         {
-            // Keep the worker from marking this height during the cache read.
-            let in_flight = self.in_flight.read();
-            if in_flight.contains(&height) {
-                bail!(Error::WitnessUnavailable { epoch });
-            }
-            if let Some(roots) =
-                self.data_man.verified_blamed_roots_by_height(height)
-            {
-                return Ok(roots.into());
-            }
+            return Ok(roots.into());
         }
 
         let header = self
             .ledger
             .pivot_header_of(height)
-            .expect("pivot header should exist");
+            .map_err(|_| Error::WitnessUnavailable { epoch })?;
         // A blaming header commits to vectors of roots. Without a verified
         // witness, its individual roots are unavailable.
         if header.blame() != 0 {
@@ -168,16 +166,19 @@ impl Witnesses {
     }
 
     #[inline]
-    pub fn request(&self, first_blamed_height: u64, witness: u64) {
-        // Mark the blamed range in-flight (so `root_hashes_of` reports it
-        // unavailable until verified) from the authoritative lower bound, not
-        // `witness - header.blame()`: `blame` is unchecked and could underflow.
-        {
+    pub fn update_witness(&self, height: u64, witness: Option<u64>) {
+        // Readers must see invalidation and the new witness status together.
+        let witness = {
             let mut in_flight = self.in_flight.write();
-            for h in first_blamed_height..=witness {
-                in_flight.insert(h);
-            }
-        }
+            self.data_man.remove_blamed_header_verified_roots(height);
+            let Some(witness) = witness else {
+                in_flight.remove(&height);
+                return;
+            };
+            // Use the verified range, not the header's unchecked blame.
+            in_flight.extend(height..=witness);
+            witness
+        };
 
         let blame = self
             .ledger
@@ -410,18 +411,23 @@ mod root_serving_tests {
         };
 
         assert_eq!(root_hashes(0).unwrap(), own_roots);
-        witnesses.in_flight.write().insert(ordinary_height);
+        witnesses.update_witness(ordinary_height, Some(witness_height));
         assert!(matches!(
             root_hashes(0),
             Err(Error::WitnessUnavailable { epoch: 0 })
         ));
         assert!(matches!(
-            root_hashes(1),
-            Err(Error::WitnessUnavailable { epoch: 1 })
-        ));
-        assert!(matches!(
             root_hashes(2),
             Err(Error::WitnessUnavailable { epoch: 2 })
+        ));
+
+        witnesses.update_witness(ordinary_height, None);
+        witnesses.update_witness(witness_height, None);
+        assert_eq!(root_hashes(0).unwrap(), own_roots);
+
+        assert!(matches!(
+            root_hashes(1),
+            Err(Error::WitnessUnavailable { epoch: 1 })
         ));
 
         let verified_roots = [4, 5, 6].map(H256::repeat_byte);
