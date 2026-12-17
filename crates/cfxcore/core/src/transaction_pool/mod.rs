@@ -625,7 +625,7 @@ impl TransactionPool {
 
         if basic_check {
             self.verification_config
-                .check_tx_size(transaction)
+                .check_tx_size(transaction, best_height)
                 .map_err(|e| TransactionPoolError::TransactionError(e))?;
             if let Err(e) = self.verification_config.verify_transaction_common(
                 transaction,

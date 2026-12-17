@@ -124,6 +124,7 @@ build_config! {
         (log_conf, (Option<String>), None)
         (log_file, (Option<String>), None)
         (max_block_size_in_bytes, (usize), MAX_BLOCK_SIZE_IN_BYTES)
+        (tx_rlp_size_transition_height, (Option<u64>), None)
         (evm_transaction_block_ratio,(u64),EVM_TRANSACTION_BLOCK_RATIO)
         (evm_transaction_gas_ratio,(u64),EVM_TRANSACTION_GAS_RATIO)
         (metrics_enabled, (bool), false)
@@ -213,7 +214,6 @@ build_config! {
         (cip175_transition_height, (Option<u64>), None)
         (cip176_transition_height, (Option<u64>), None)
         (hn_fix_transition_height, (Option<u64>), None)
-        (tx_rlp_size_transition_height, (Option<u64>), None)
         (max_difficulty_guard, (Option<U256>), None)
         (max_finalize_confirmation_guard, (Option<u64>), None)
 
