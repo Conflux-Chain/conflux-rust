@@ -644,6 +644,17 @@ fn test_full_sync_verifier_one_chunk() {
 }
 
 #[test]
+fn test_full_sync_identical_subtree_sizes() {
+    // These two branches have the same hash but occupy distinct paths.
+    check_full_sync(DumpedMptKvIterator {
+        kv: [0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23]
+            .into_iter()
+            .map(|key| (vec![key], vec![1].into()))
+            .collect(),
+    });
+}
+
+#[test]
 fn test_full_sync_verifier() {
     // Slice big mpt.
     let mut rng = get_rng_for_test();
@@ -667,12 +678,16 @@ fn test_full_sync_verifier() {
             .collect(),
     };
 
+    check_full_sync(mpt_kv_iter);
+}
+
+fn check_full_sync(mpt_kv_iter: DumpedMptKvIterator) {
     let mut snapshot_mpt = FakeSnapshotMptDb::default();
     let merkle_root = MptMerger::new(None, &mut snapshot_mpt)
         .merge(&mpt_kv_iter)
         .unwrap();
 
-    let mut size_sum = Vec::with_capacity(keys.len());
+    let mut size_sum = Vec::with_capacity(mpt_kv_iter.kv.len());
     let mut total_rlp_size = 0;
     for (key, value) in &mpt_kv_iter.kv {
         total_rlp_size += rlp_key_value_len(key.len() as u16, value.len());
@@ -684,7 +699,7 @@ fn test_full_sync_verifier() {
     let mut right_bound = 0;
     let mut start_size = 0;
     let mut right_bounds = vec![];
-    while right_bound < keys.len() {
+    while right_bound < size_sum.len() {
         if size_sum[right_bound] > chunk_size + start_size {
             right_bounds.push(right_bound);
             start_size = size_sum[right_bound - 1];
