@@ -32,6 +32,9 @@ fn to_index_bytes(mut index: usize, len: usize) -> Vec<u8> {
 
 /// Given an integer-indexed `SimpleMpt` with `num_keys` elements
 /// stored in it, convert `key` into the corresponding key format.
+/// Use these bytes to build the proof. For verification, pass
+/// [`crate::TrieProofKey::SimpleMptIndex`] with the original index and count
+/// so the verifier knows whether the root's first edge was omitted.
 pub fn into_simple_mpt_key(key: usize, num_keys: usize) -> Vec<u8> {
     let key_length = min_repr_bytes(num_keys);
     to_index_bytes(key, key_length)
