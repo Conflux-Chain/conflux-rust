@@ -27,7 +27,7 @@ use cfx_types::{
 use cfx_vm_types::{ConsensusGasSpec, Spec};
 use primitives::{
     block::BlockHeight,
-    block_header::compute_next_price_tuple,
+    block_header::compute_next_prices,
     transaction::{
         native_transaction::TypedNativeTransaction, TransactionError,
         EIP1559_TYPE, EIP7702_TYPE, LEGACY_TX_TYPE,
@@ -647,13 +647,13 @@ impl VerificationConfig {
         let gas_target = gas_limit.map_all(|x| x / ELASTICITY_MULTIPLIER);
         let min_base_price = params.min_base_price();
 
-        let expected_base_price = SpaceMap::zip4(
+        let expected_base_price = compute_next_prices(
             gas_target,
             total_gas,
             parent_base_price,
             min_base_price,
         )
-        .map_all(compute_next_price_tuple);
+        .ok_or(BlockError::BasePriceOverflow)?;
 
         let actual_base_price = block.block_header.base_price().unwrap();
 

@@ -43,6 +43,7 @@ pub enum BlockError {
     /// Total rlp sizes of transactions in block is out of bound.
     InvalidBlockSize(OutOfBounds<u64>),
     InvalidBasePrice(Mismatch<SpaceMap<U256>>),
+    BasePriceOverflow,
     /// Timestamp header field is invalid.
     InvalidTimestamp(OutOfBounds<SystemTime>),
     /// Timestamp header field is too far in future.
@@ -104,6 +105,7 @@ impl fmt::Display for BlockError {
             }
             NonceExceeds64Bits => "The block nonce exceeds 64 bits.".into(),
             InvalidGasLimit(ref oob) => format!("Invalid gas limit: {}", oob),
+            BasePriceOverflow => "Base price exceeds 256 bits.".into(),
             InvalidBasePrice(ref mis) => {
                 format!("Invalid base price: {:?}", mis)
             }
