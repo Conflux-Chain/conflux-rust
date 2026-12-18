@@ -100,17 +100,14 @@ impl PersistentSafetyStorage {
         internal_store: &mut OnDiskStorage, safety_data: SafetyData,
         author: Author,
     ) -> Result<SafetyData, Error> {
-        // Attempting to re-initialize existing storage. This can happen in
-        // environments like cluster test. Rather than be rigid here,
-        // leave it up to the developer to detect inconsistencies or why
-        // they did not reset storage between rounds. Do not repeat the
-        // checks again below, because it is just too strange to have a
-        // partially configured storage.
-        // NOTE: If the key exists, `OnDiskStorage` does not return error
-        // when we `set` the value, so we need to `get` first here.
-        if let Ok(safety_data) = internal_store.get::<SafetyData>(SAFETY_DATA) {
-            diem_warn!("Attempted to re-initialize existing storage");
-            return Ok(safety_data.value);
+        // Never overwrite signing history on an I/O or decoding error.
+        match internal_store.get::<SafetyData>(SAFETY_DATA) {
+            Ok(existing) => {
+                diem_warn!("Attempted to re-initialize existing storage");
+                return Ok(existing.value);
+            }
+            Err(diem_secure_storage::Error::KeyNotSet(_)) => {}
+            Err(error) => return Err(error.into()),
         }
 
         internal_store.set(SAFETY_DATA, safety_data.clone())?;
@@ -152,7 +149,7 @@ impl PersistentSafetyStorage {
 
     pub fn safety_data(&mut self) -> Result<SafetyData, Error> {
         if !self.enable_cached_safety_data {
-            return self.internal_store.get(SAFETY_DATA).map(|v| v.value)?;
+            return Ok(self.internal_store.get(SAFETY_DATA)?.value);
         }
 
         if let Some(cached_safety_data) = self.cached_safety_data.clone() {
