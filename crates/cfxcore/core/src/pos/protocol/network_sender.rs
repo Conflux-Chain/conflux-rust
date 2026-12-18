@@ -2,7 +2,7 @@
 // TreeGraph is free software and distributed under Apache License 2.0.
 // See https://www.apache.org/licenses/LICENSE-2.0
 
-use std::{mem::discriminant, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::format_err;
 use futures::channel::oneshot;
@@ -125,8 +125,9 @@ impl NetworkSender {
     ) -> anyhow::Result<(), anyhow::Error> {
         self.protocol_handler
             .consensus_network_task
-            .consensus_messages_tx
-            .push((self_author, discriminant(&msg)), (self_author, msg))
+            .consensus_inbox
+            .enqueue_local(self_author, msg)?;
+        Ok(())
     }
 
     /// Send msg to peer

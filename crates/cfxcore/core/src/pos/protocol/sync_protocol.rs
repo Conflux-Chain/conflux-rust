@@ -71,6 +71,12 @@ impl PeerState {
     }
 
     pub fn get_id(&self) -> NodeId { self.id }
+
+    fn account_address(&self) -> Result<AccountAddress, Error> {
+        let (key, vrf_key) =
+            self.pos_public_key.as_ref().ok_or(Error::UnknownPeer)?;
+        Ok(from_consensus_public_key(key, vrf_key))
+    }
 }
 
 #[derive(Default)]
@@ -83,26 +89,12 @@ impl Peers {
         self.0.read().get(peer).cloned()
     }
 
-    pub fn insert(
-        &self, peer: H256, id: NodeId,
-        pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
-    ) {
-        self.0.write().insert(
-            peer,
-            Arc::new(RwLock::new(PeerState::new(id, pos_public_key))),
-        );
-    }
-
     pub fn len(&self) -> usize { self.0.read().len() }
 
     pub fn is_empty(&self) -> bool { self.0.read().is_empty() }
 
     pub fn contains(&self, peer: &H256) -> bool {
         self.0.read().contains_key(peer)
-    }
-
-    pub fn remove(&self, peer: &H256) -> Option<Arc<RwLock<PeerState>>> {
-        self.0.write().remove(peer)
     }
 
     pub fn all_peers_satisfying<F>(&self, mut predicate: F) -> Vec<H256>
@@ -131,9 +123,22 @@ pub struct Context<'a> {
     pub peer: NodeId,
     pub peer_hash: H256,
     pub manager: &'a HotStuffSynchronizationProtocol,
+    session: Option<Arc<RwLock<PeerState>>>,
+    encoded_len: usize,
 }
 
 impl<'a> Context<'a> {
+    pub(super) fn enqueue_consensus(
+        &self, msg: ConsensusMsg,
+    ) -> Result<(), Error> {
+        self.manager.enqueue_remote(
+            &self.peer_hash,
+            self.session.as_ref().ok_or(Error::UnknownPeer)?,
+            self.encoded_len,
+            msg,
+        )
+    }
+
     pub fn match_request(
         &self, request_id: u64,
     ) -> Result<RequestMessage, Error> {
@@ -148,20 +153,12 @@ impl<'a> Context<'a> {
     }
 
     pub fn get_peer_account_address(&self) -> Result<AccountAddress, Error> {
-        let k = self.get_pos_public_key().ok_or(Error::UnknownPeer)?;
-        Ok(from_consensus_public_key(&k.0, &k.1))
-    }
-
-    fn get_pos_public_key(
-        &self,
-    ) -> Option<(ConsensusPublicKey, ConsensusVRFPublicKey)> {
         self.manager
             .peers
             .get(&self.peer_hash)
-            .as_ref()?
+            .ok_or(Error::UnknownPeer)?
             .read()
-            .pos_public_key
-            .clone()
+            .account_address()
     }
 }
 
@@ -176,6 +173,63 @@ pub struct HotStuffSynchronizationProtocol {
 }
 
 impl HotStuffSynchronizationProtocol {
+    fn register_peer(
+        &self, hash: H256, id: NodeId,
+        keys: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
+    ) {
+        let state = Arc::new(RwLock::new(PeerState::new(id, keys)));
+        let retired = {
+            let mut peers = self.peers.0.write();
+            peers.insert(hash, state).and_then(|_| {
+                self.consensus_network_task.consensus_inbox.take_peer(id)
+            })
+        };
+        drop(retired);
+    }
+
+    fn unregister_peer(
+        &self, hash: &H256, id: NodeId,
+    ) -> Option<Arc<RwLock<PeerState>>> {
+        let (state, retired) = {
+            let mut peers = self.peers.0.write();
+            let state = peers.remove(hash)?;
+            (
+                state,
+                self.consensus_network_task.consensus_inbox.take_peer(id),
+            )
+        };
+        drop(retired);
+        Some(state)
+    }
+
+    fn enqueue_remote(
+        &self, hash: &H256, original: &Arc<RwLock<PeerState>>,
+        encoded_len: usize, msg: ConsensusMsg,
+    ) -> Result<(), Error> {
+        // Keep the session check and admission atomic with unregister/replace.
+        // Ownership of unused payloads leaves this scope before they drop.
+        let result = {
+            let peers = self.peers.0.read();
+            if !peers
+                .get(hash)
+                .is_some_and(|peer| Arc::ptr_eq(peer, original))
+            {
+                return Ok(());
+            }
+            let (id, account) = {
+                let state = original.read();
+                (state.id, state.account_address()?)
+            };
+            self.consensus_network_task.consensus_inbox.enqueue_remote(
+                id,
+                encoded_len,
+                account,
+                msg,
+            )
+        };
+        result.map(drop).map_err(|(err, _msg)| err)
+    }
+
     pub fn new(
         own_node_hash: H256, consensus_network_task: ConsensusNetworkTask,
         mempool_network_task: MempoolNetworkTask,
@@ -351,17 +405,14 @@ impl HotStuffSynchronizationProtocol {
         msg: &[u8],
     ) -> Result<(), Error> {
         trace!("Dispatching message: peer={:?}, msg_id={:?}", peer, msg_id);
-        let peer_hash = if !io.is_peer_self(peer) {
+        let (peer_hash, session) = if !io.is_peer_self(peer) {
             if *peer == NodeId::default() {
-                return Err(Error::UnknownPeer.into());
+                return Err(Error::UnknownPeer);
             }
-            let peer_hash = keccak(peer);
-            if !self.peers.contains(&peer_hash) {
-                return Err(Error::UnknownPeer.into());
-            }
-            peer_hash
+            let hash = keccak(peer);
+            (hash, Some(self.peers.get(&hash).ok_or(Error::UnknownPeer)?))
         } else {
-            self.own_node_hash.clone()
+            (self.own_node_hash, self.peers.get(&self.own_node_hash))
         };
 
         let ctx = Context {
@@ -369,6 +420,8 @@ impl HotStuffSynchronizationProtocol {
             peer: *peer,
             io,
             manager: self,
+            session,
+            encoded_len: msg.len(),
         };
 
         if !handle_serialized_message(msg_id, &ctx, msg)? {
@@ -485,8 +538,7 @@ impl NetworkProtocolHandler for HotStuffSynchronizationProtocol {
         // and calls on_peer_disconnected before on_peer_connected; any
         // entry observed here is a stale leftover from a thread race
         // between simultaneous connections to the same peer.
-        self.peers
-            .insert(peer_hash, *node_id, pos_public_key.clone());
+        self.register_peer(peer_hash, *node_id, pos_public_key.clone());
         self.request_manager.on_peer_connected(node_id);
 
         if let Some(public_key) = pos_public_key {
@@ -519,7 +571,7 @@ impl NetworkProtocolHandler for HotStuffSynchronizationProtocol {
 
     fn on_peer_disconnected(&self, io: &dyn NetworkContext, peer: &NodeId) {
         let peer_hash = keccak(*peer);
-        if let Some(peer_state) = self.peers.remove(&peer_hash) {
+        if let Some(peer_state) = self.unregister_peer(&peer_hash, *peer) {
             if let Some(pos_public_key) = &peer_state.read().pos_public_key {
                 self.pos_peer_mapping.write().remove(
                     &from_consensus_public_key(
@@ -579,5 +631,76 @@ impl From<bcs::Error> for Error {
 impl From<anyhow::Error> for Error {
     fn from(error: anyhow::Error) -> Self {
         Error::InternalError(format!("{}", error)).into()
+    }
+}
+
+#[cfg(test)]
+mod consensus_queue_tests {
+    use super::*;
+    use diem_types::validator_signer::ValidatorSigner;
+    use futures::{FutureExt, StreamExt};
+
+    #[test]
+    fn disconnect_and_replacement_release_pending_messages_and_reject_stale_decodes(
+    ) {
+        let (task, mut rx) = ConsensusNetworkTask::new();
+        let protocol = HotStuffSynchronizationProtocol::new(
+            H256::zero(),
+            task,
+            MempoolNetworkTask::new().0,
+            ProtocolConfiguration::default(),
+        );
+        let id = NodeId::from([1; 64]);
+        let hash = keccak(id);
+        let signer = ValidatorSigner::from_int(1);
+        let keys =
+            Some((signer.public_key(), signer.vrf_public_key().unwrap()));
+        let request = |end_epoch| {
+            ConsensusMsg::EpochRetrievalRequest(Box::new(
+                EpochRetrievalRequest {
+                    start_epoch: 0,
+                    end_epoch,
+                },
+            ))
+        };
+        let enqueue = |session, end_epoch| {
+            let msg = request(end_epoch);
+            protocol
+                .enqueue_remote(
+                    &hash,
+                    session,
+                    bcs::to_bytes(&msg).unwrap().len(),
+                    msg,
+                )
+                .unwrap();
+        };
+
+        protocol.register_peer(hash, id, keys.clone());
+        let first = protocol.peers.get(&hash).unwrap();
+        enqueue(&first, 1);
+        protocol.unregister_peer(&hash, id);
+        enqueue(&first, 2);
+        assert!(rx.consensus_messages.next().now_or_never().is_none());
+
+        protocol.register_peer(hash, id, keys.clone());
+        let second = protocol.peers.get(&hash).unwrap();
+        enqueue(&second, 3);
+        protocol.register_peer(hash, id, keys);
+        assert!(rx.consensus_messages.next().now_or_never().is_none());
+        let current = protocol.peers.get(&hash).unwrap();
+        enqueue(&current, 4);
+        enqueue(&first, 5);
+        enqueue(&second, 6);
+        let (_, msg) = rx
+            .consensus_messages
+            .next()
+            .now_or_never()
+            .flatten()
+            .unwrap();
+        let ConsensusMsg::EpochRetrievalRequest(req) = msg else {
+            panic!("expected epoch request")
+        };
+        assert_eq!(req.end_epoch, 4);
+        assert!(rx.consensus_messages.next().now_or_never().is_none());
     }
 }

@@ -5,11 +5,12 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-use std::{mem::Discriminant, time::Duration};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, format_err};
 use serde::{Deserialize, Serialize};
 
+use super::consensus_inbox::{ConsensusInbox, ConsensusMessages};
 use channel::{diem_channel, message_queues::QueueStyle};
 use consensus_types::{
     block_retrieval::{BlockRetrievalRequest, BlockRetrievalResponse},
@@ -74,11 +75,8 @@ pub struct IncomingBlockRetrievalRequest {
 /// Just a convenience struct to keep all the network proxy receiving queues in
 /// one place. Will be returned by the NetworkTask upon startup.
 pub struct NetworkReceivers {
-    /// Provide a LIFO buffer for each (Author, MessageType) key
-    pub consensus_messages: diem_channel::Receiver<
-        (AccountAddress, Discriminant<ConsensusMsg>),
-        (AccountAddress, ConsensusMsg),
-    >,
+    /// Round-robin delivery across transport sources and message types.
+    pub consensus_messages: ConsensusMessages,
     pub block_retrieval:
         diem_channel::Receiver<AccountAddress, IncomingBlockRetrievalRequest>,
 }
@@ -277,10 +275,7 @@ impl ConsensusNetworkSender {
 /// Consensus network task
 pub struct NetworkTask {
     /// consensus message sender
-    pub consensus_messages_tx: diem_channel::Sender<
-        (AccountAddress, Discriminant<ConsensusMsg>),
-        (AccountAddress, ConsensusMsg),
-    >,
+    pub(in crate::pos) consensus_inbox: ConsensusInbox,
     /// block retrieval message sender
     pub block_retrieval_tx:
         diem_channel::Sender<AccountAddress, IncomingBlockRetrievalRequest>,
@@ -290,13 +285,13 @@ impl NetworkTask {
     /// Establishes the initial connections with the peers and returns the
     /// receivers.
     pub fn new() -> (NetworkTask, NetworkReceivers) {
-        let (consensus_messages_tx, consensus_messages) =
-            diem_channel::new(QueueStyle::LIFO, 1);
+        let (consensus_inbox, consensus_messages) =
+            ConsensusInbox::new(cfx_parameters::sync::MAX_PACKET_SIZE);
         let (block_retrieval_tx, block_retrieval) =
             diem_channel::new(QueueStyle::LIFO, 1);
         (
             NetworkTask {
-                consensus_messages_tx,
+                consensus_inbox,
                 block_retrieval_tx,
             },
             NetworkReceivers {
@@ -308,4 +303,202 @@ impl NetworkTask {
 
     /// start
     pub async fn start(self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use consensus_types::{
+        block::Block, quorum_cert::QuorumCert, vote::Vote, vote_data::VoteData,
+    };
+    use diem_crypto::HashValue;
+    use diem_types::{
+        block_info::BlockInfo, ledger_info::LedgerInfo,
+        validator_signer::ValidatorSigner,
+    };
+    use futures::{FutureExt, StreamExt};
+    use std::mem::size_of;
+
+    fn signed_messages(
+        signer: &ValidatorSigner,
+    ) -> (ConsensusMsg, ConsensusMsg) {
+        let ledger = LedgerInfo::mock_genesis(None);
+        let genesis = Block::make_genesis_block_from_ledger_info(&ledger);
+        let qc = QuorumCert::certificate_for_genesis_from_ledger_info(
+            &ledger,
+            genesis.id(),
+        );
+        let block = Block::new_proposal(
+            vec![],
+            1,
+            qc.certified_block().timestamp_usecs() + 1,
+            qc.clone(),
+            signer,
+        );
+        let data = VoteData::new(
+            block.gen_block_info(HashValue::zero(), 0, None, None),
+            qc.certified_block().clone(),
+        );
+        let vote = Vote::new(
+            data,
+            signer.author(),
+            LedgerInfo::new(BlockInfo::empty(), HashValue::zero()),
+            signer,
+        );
+        let sync = SyncInfo::new(qc.clone(), qc, None);
+        let proposal = ProposalMsg::new(block, sync.clone());
+        let vote = VoteMsg::new(vote, sync);
+        (
+            ConsensusMsg::ProposalMsg(Box::new(proposal)),
+            ConsensusMsg::VoteMsg(Box::new(vote)),
+        )
+    }
+
+    fn wire_len(msg: &ConsensusMsg) -> usize {
+        bcs::to_bytes(msg).unwrap().len()
+    }
+
+    fn timeout_vote(
+        msg: &ConsensusMsg, signer: &ValidatorSigner,
+    ) -> ConsensusMsg {
+        let ConsensusMsg::VoteMsg(v) = msg else {
+            panic!("expected vote")
+        };
+        let mut vote = v.vote().clone();
+        vote.add_timeout_signature(vote.timeout().sign(signer));
+        ConsensusMsg::VoteMsg(Box::new(VoteMsg::new(
+            vote,
+            v.sync_info().clone(),
+        )))
+    }
+
+    #[test]
+    fn relayed_committee_votes_are_isolated_from_other_sources_and_self() {
+        let (task, mut rx) = NetworkTask::new();
+        let inbox = &task.consensus_inbox;
+        let relay = NodeId::from([1; 64]);
+        let other = NodeId::from([2; 64]);
+        let (signers, committee) =
+            diem_types::validator_verifier::random_validator_verifier(
+                17, None, false,
+            );
+        let account = signers[0].author();
+        let (_, first) = signed_messages(&signers[0]);
+        let ConsensusMsg::VoteMsg(template) = &first else {
+            unreachable!()
+        };
+        let send = |source, msg: ConsensusMsg| {
+            inbox
+                .enqueue_remote(source, wire_len(&msg), account, msg)
+                .unwrap()
+        };
+        for signer in &signers {
+            let vote = Vote::new(
+                template.vote().vote_data().clone(),
+                signer.author(),
+                template.vote().ledger_info().clone(),
+                signer,
+            );
+            assert!(send(
+                relay,
+                ConsensusMsg::VoteMsg(Box::new(VoteMsg::new(
+                    vote,
+                    template.sync_info().clone()
+                )))
+            )
+            .is_none());
+        }
+        assert!(send(other, first.clone()).is_none());
+        inbox.enqueue_local(account, first.clone()).unwrap();
+        assert!(send(relay, timeout_vote(&first, &signers[0])).is_some());
+
+        // Same claimed account on every transport. Only the relay's copy
+        // changes. Each other source gets a turn before the burst drains.
+        let expected = [(account, true), (account, false), (account, false)]
+            .into_iter()
+            .chain(signers[1..].iter().map(|s| (s.author(), false)));
+        for (author, timeout) in expected {
+            let (peer, msg) = rx
+                .consensus_messages
+                .next()
+                .now_or_never()
+                .flatten()
+                .unwrap();
+            let ConsensusMsg::VoteMsg(v) = msg else {
+                panic!("expected vote")
+            };
+            assert_eq!(
+                (peer, v.vote().author(), v.vote().is_timeout()),
+                (account, author, timeout)
+            );
+            v.verify(&committee).unwrap();
+        }
+        assert!(rx.consensus_messages.next().now_or_never().is_none());
+    }
+
+    #[test]
+    fn a_larger_update_at_capacity_keeps_the_old_vote_and_epoch_slot() {
+        let a = ValidatorSigner::from_int(1);
+        let (_, va) = signed_messages(&a);
+        let (_, vb) = signed_messages(&ValidatorSigner::from_int(2));
+        let budget = wire_len(&va)
+            + wire_len(&vb)
+            + 2 * size_of::<(AccountAddress, ConsensusMsg)>();
+        let (inbox, mut rx) = ConsensusInbox::new(budget);
+        let push = |msg: ConsensusMsg| {
+            inbox
+                .enqueue_remote(
+                    NodeId::from([1; 64]),
+                    wire_len(&msg),
+                    a.author(),
+                    msg,
+                )
+                .unwrap()
+        };
+        let update = timeout_vote(&va, &a);
+        assert!(wire_len(&update) > wire_len(&va));
+        let epoch = ConsensusMsg::EpochRetrievalRequest(Box::new(
+            EpochRetrievalRequest {
+                start_epoch: 1,
+                end_epoch: 2,
+            },
+        ));
+        assert!(push(va.clone()).is_none());
+        assert!(push(vb.clone()).is_none());
+        assert!(push(update.clone()).is_some());
+        assert!(push(epoch.clone()).is_none());
+        for expected in [va, epoch, vb] {
+            let (_, msg) = rx.next().now_or_never().flatten().unwrap();
+            assert_eq!(
+                bcs::to_bytes(&msg).unwrap(),
+                bcs::to_bytes(&expected).unwrap()
+            );
+        }
+        assert!(push(update).is_none());
+    }
+
+    #[test]
+    fn pending_proposals_share_one_packet_budget_per_peer() {
+        let a = ValidatorSigner::from_int(1);
+        let (pa, _) = signed_messages(&a);
+        let (pb, _) = signed_messages(&ValidatorSigner::from_int(2));
+        let (pc, _) = signed_messages(&ValidatorSigner::from_int(3));
+        let budget = wire_len(&pa)
+            + wire_len(&pb)
+            + 2 * size_of::<(AccountAddress, ConsensusMsg)>();
+        let (inbox, mut rx) = ConsensusInbox::new(budget);
+        let push = |peer, msg: ConsensusMsg| {
+            inbox
+                .enqueue_remote(peer, wire_len(&msg), a.author(), msg)
+                .unwrap()
+        };
+        let relay = NodeId::from([1; 64]);
+        assert!(push(relay, pa.clone()).is_none());
+        assert!(push(relay, pb).is_none());
+        assert!(push(relay, pc.clone()).is_some());
+        assert!(push(NodeId::from([2; 64]), pc.clone()).is_none());
+        let (_, first) = rx.next().now_or_never().flatten().unwrap();
+        assert_eq!(bcs::to_bytes(&first).unwrap(), bcs::to_bytes(&pa).unwrap());
+        assert!(push(relay, pc).is_none());
+    }
 }
