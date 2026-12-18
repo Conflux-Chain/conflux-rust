@@ -99,6 +99,8 @@ fn on_new_decoded_block(
     );
     if insert_result.should_relay() {
         need_to_relay.push(hash);
+    } else if insert_result.request_again() {
+        ctx.manager.request_blocks(ctx.io, None, vec![hash]);
     }
     Ok(need_to_relay)
 }
