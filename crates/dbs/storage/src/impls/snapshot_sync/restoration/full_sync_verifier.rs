@@ -258,7 +258,7 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
 
         for (path, mut node) in self.pending_boundary_nodes.drain() {
             let mut subtree_index = BoundarySubtreeIndex {
-                parent_node: node.get_merkle().clone(),
+                parent_path: path,
                 child_index: 0,
             };
             for child_index in 0..CHILDREN_COUNT as u8 {
@@ -274,7 +274,7 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
                 }
             }
 
-            snapshot_mpt.write_node(&path, &node)?;
+            snapshot_mpt.write_node(&subtree_index.parent_path, &node)?;
         }
 
         drop(snapshot_mpt);
