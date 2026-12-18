@@ -86,7 +86,8 @@ impl DeferredPool {
             packing_gas_limit,
             parent_base_price,
             min_base_price,
-        );
+        )
+        .expect("the packing limit is bounded by a representable gas price");
         (packing_gas_limit, price_limit)
     }
 
