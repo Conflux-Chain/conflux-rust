@@ -15,10 +15,7 @@ use crate::{
 use cfx_parameters::sync::FAILED_REQUEST_RESEND_WAIT;
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
-use network::{
-    node_table::NodeId, Error as NetworkError, NetworkContext,
-    UpdateNodeOperation,
-};
+use network::{node_table::NodeId, NetworkContext, UpdateNodeOperation};
 use parking_lot::Mutex;
 use std::{
     any::Any,
@@ -171,15 +168,18 @@ impl RequestHandler {
                 if let Some(request_container) =
                     self.peers.lock().get_mut(&peer_id)
                 {
-                    if request_container
-                        .on_timeout_should_disconnect(&self.protocol_config)
+                    if !sync_req.send_failed
+                        && request_container
+                            .on_timeout_should_disconnect(&self.protocol_config)
                     {
                         peers_to_disconnect.insert(peer_id);
                     } else {
                         peers_to_send_pending_requests.insert(peer_id);
                     }
                 }
-                req.request.notify_timeout();
+                if !sync_req.send_failed {
+                    req.request.notify_timeout();
+                }
                 timeout_requests.push(req);
             } else {
                 debug!("Timeout a removed request {:?}", sync_req);
@@ -314,25 +314,15 @@ impl RequestContainer {
         protocol_config: &ProtocolConfiguration,
     ) {
         request_message.request.set_request_id(request_id);
-        let res = request_message.request.send(io, &self.peer_id);
-        let is_send_error = if let Err(e) = res {
-            match e {
-                NetworkError::OversizedPacket => {
-                    panic!("Request packet should not be oversized!")
-                }
-                _ => {}
-            }
-            true
-        } else {
-            false
-        };
+        let send_failed =
+            request_message.request.send(io, &self.peer_id).is_err();
 
         let timed_req = Arc::new(TimedSyncRequests::from_request(
             self.peer_id,
             request_id,
             &request_message,
             protocol_config,
-            is_send_error,
+            send_failed,
         ));
         self.append_inflight_request(
             request_id,
@@ -510,30 +500,27 @@ pub struct TimedSyncRequests {
     pub timeout_time: Instant,
     pub request_id: u64,
     pub removed: AtomicBool,
+    // A failed send uses the timer for retry, without charging a peer timeout.
+    send_failed: bool,
 }
 
 impl TimedSyncRequests {
-    pub fn new(
-        peer_id: NodeId, timeout: Duration, request_id: u64,
-    ) -> TimedSyncRequests {
-        TimedSyncRequests {
-            peer_id,
-            timeout_time: Instant::now() + timeout,
-            request_id,
-            removed: AtomicBool::new(false),
-        }
-    }
-
     pub fn from_request(
         peer_id: NodeId, request_id: u64, msg: &RequestMessage,
-        conf: &ProtocolConfiguration, is_send_error: bool,
+        conf: &ProtocolConfiguration, send_failed: bool,
     ) -> TimedSyncRequests {
-        let timeout = if is_send_error {
+        let timeout = if send_failed {
             FAILED_REQUEST_RESEND_WAIT.clone()
         } else {
             msg.request.timeout(conf)
         };
-        TimedSyncRequests::new(peer_id, timeout, request_id)
+        Self {
+            peer_id,
+            timeout_time: Instant::now() + timeout,
+            request_id,
+            removed: AtomicBool::new(false),
+            send_failed,
+        }
     }
 }
 

@@ -9,11 +9,13 @@ use super::{
 use crate::{
     sync::{
         message::{
-            msgid, GetBlockHashesByEpoch, GetBlockHeaders, GetBlockTxn,
-            GetBlocks, GetCompactBlocks, GetTransactions,
-            GetTransactionsFromTxHashes, Key, KeyContainer, TransactionDigests,
+            msgid, GetBlockHashesByEpoch, GetBlockTxn, GetBlocks,
+            GetCompactBlocks, GetTransactions, GetTransactionsFromTxHashes,
+            Key, KeyContainer, TransactionDigests,
         },
-        request_manager::request_batcher::RequestBatcher,
+        request_manager::request_batcher::{
+            batch_missing_headers, RequestBatcher,
+        },
         synchronization_protocol_handler::{AsyncTaskQueue, RecoverPublicTask},
         synchronization_state::PeerFilter,
         Error,
@@ -204,7 +206,7 @@ impl RequestManager {
     /// add the request to waiting queue to resend later.
     pub fn request_with_delay(
         &self, io: &dyn NetworkContext, mut request: Box<dyn Request>,
-        mut peer: Option<NodeId>, delay: Option<Duration>,
+        peer: Option<NodeId>, delay: Option<Duration>,
     ) {
         // retain the request items that not in flight.
         request.with_inflight(&self.inflight_keys);
@@ -213,6 +215,14 @@ impl RequestManager {
             request.notify_empty();
             return;
         }
+        self.send_inflight_request(io, request, peer, delay);
+    }
+
+    /// Schedule a request whose items are already in `inflight_keys`.
+    fn send_inflight_request(
+        &self, io: &dyn NetworkContext, request: Box<dyn Request>,
+        mut peer: Option<NodeId>, delay: Option<Duration>,
+    ) {
         // Check block-related requests, and put them into waiting_requests
         // if we cannot process it.
         if peer.is_some()
@@ -268,12 +278,9 @@ impl RequestManager {
 
         debug!("request_block_headers: {:?}, peer {:?}", hashes, peer_id);
 
-        let request = GetBlockHeaders {
-            request_id: 0,
-            hashes,
-        };
-
-        self.request_with_delay(io, Box::new(request), peer_id, delay);
+        batch_missing_headers(hashes, &self.inflight_keys, |batch| {
+            self.send_inflight_request(io, Box::new(batch), peer_id, delay);
+        });
     }
 
     pub fn request_epoch_hashes(
