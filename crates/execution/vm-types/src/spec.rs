@@ -159,6 +159,8 @@ pub struct Spec {
     pub cip_sigma_fix: bool,
     /// CIP-107: Reduce storage collateral refund.
     pub cip107: bool,
+    /// Use both collateral types when settling a storage refund.
+    pub cip107_refund_fix: bool,
     /// CIP-118: Query Unused Storage Points in Internal Contract
     pub cip118: bool,
     /// CIP-119: PUSH0 instruction
@@ -399,6 +401,7 @@ impl Spec {
             cip105: false,
             cip_sigma_fix: false,
             cip107: false,
+            cip107_refund_fix: false,
             cip118: false,
             cip119: false,
             cip131: false,
