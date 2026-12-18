@@ -21,7 +21,7 @@ const DB_NAME: &str = "single_mpt";
 
 pub struct SingleMptStorageManager {
     node_memory_manager: Arc<DeltaMptsNodeMemoryManager>,
-    mpt: Arc<DeltaMpt>,
+    pub(in crate::impls) mpt: Arc<DeltaMpt>,
 
     /// If it's None, we will keep data for both spaces.
     pub space: Option<Space>,

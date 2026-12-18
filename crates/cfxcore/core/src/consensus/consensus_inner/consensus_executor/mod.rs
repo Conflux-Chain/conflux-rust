@@ -619,11 +619,14 @@ impl ConsensusExecutor {
         if self.consensus_graph_bench_mode {
             return;
         }
-        self.handler.handle_epoch_execution(
-            task,
-            debug_record,
-            recover_mpt_during_construct_pivot_state,
-        )
+        self.handler
+            .handle_epoch_execution(
+                task,
+                debug_record,
+                recover_mpt_during_construct_pivot_state,
+                None,
+            )
+            .expect("local reward overflow");
     }
 
     pub fn epoch_executed_and_recovered(
@@ -876,7 +879,8 @@ impl ConsensusExecutionHandler {
         debug!("Receive execution task: {:?}", task);
         match task {
             ExecutionTask::ExecuteEpoch(task) => {
-                self.handle_epoch_execution(task, None, false)
+                self.handle_epoch_execution(task, None, false, None)
+                    .expect("local reward overflow");
             }
             ExecutionTask::GetResult(task) => self.handle_get_result_task(task),
             ExecutionTask::Stop => return false,
@@ -884,11 +888,14 @@ impl ConsensusExecutionHandler {
         true
     }
 
-    fn handle_epoch_execution(
+    /// Supply a root only for a new, unpublished epoch during recovery.
+    /// Return None for unsafe reward arithmetic or a state root mismatch.
+    pub(super) fn handle_epoch_execution(
         &self, task: EpochExecutionTask,
         debug_record: Option<&mut ComputeEpochDebugRecord>,
         recover_mpt_during_construct_pivot_state: bool,
-    ) {
+        expected_state_root: Option<&H256>,
+    ) -> Option<()> {
         let _timer = MeterTimer::time_func(CONSENSIS_EXECUTION_TIMER.as_ref());
         self.compute_epoch(
             &task.epoch_hash,
@@ -899,7 +906,8 @@ impl ConsensusExecutionHandler {
             debug_record,
             task.force_recompute,
             recover_mpt_during_construct_pivot_state,
-        );
+            expected_state_root,
+        )
     }
 
     fn handle_get_result_task(&self, task: GetExecutionResultTask) {
@@ -980,15 +988,14 @@ impl ConsensusExecutionHandler {
         )
     }
 
-    /// Compute the epoch `epoch_hash`, and skip it if already computed.
-    /// After the function is called, it's assured that the state, the receipt
-    /// root, and the receipts of blocks executed by this epoch exist.
+    /// Reuse a previous execution when allowed. A newly computed state
+    /// must match the supplied root before publication.
     ///
     /// TODO Not sure if this difference is important.
     /// One different between skipped execution in pivot chain is that the
     /// transactions packed in the skipped epoch will be checked if they can
     /// be recycled.
-    pub fn compute_epoch(
+    fn compute_epoch(
         &self,
         epoch_hash: &H256,
         epoch_block_hashes: &Vec<H256>,
@@ -999,7 +1006,8 @@ impl ConsensusExecutionHandler {
         mut debug_record: Option<&mut ComputeEpochDebugRecord>,
         force_recompute: bool,
         recover_mpt_during_construct_pivot_state: bool,
-    ) {
+        expected_state_root: Option<&H256>,
+    ) -> Option<()> {
         // FIXME: Question: where to calculate if we should make a snapshot?
         // FIXME: Currently we make the snapshotting decision when committing
         // FIXME: a new state.
@@ -1043,7 +1051,7 @@ impl ConsensusExecutionHandler {
                 &pivot_block_header,
                 on_local_pivot,
             );
-            return;
+            return Some(());
         }
 
         // Get blocks in this epoch after skip checking
@@ -1091,7 +1099,8 @@ impl ConsensusExecutionHandler {
                 on_local_pivot,
                 debug_record.as_deref_mut(),
                 spec,
-            );
+                expected_state_root.is_some(),
+            )?;
         }
 
         self.process_pos_interest(
@@ -1105,6 +1114,23 @@ impl ConsensusExecutionHandler {
             .commit(*epoch_hash, debug_record.as_deref_mut())
             .expect(&concat!(file!(), ":", line!(), ":", column!()));
 
+        // Unlink a rejected version before notifying the transaction pool
+        // or publishing the execution commitment.
+        let root = &commit_result.state_root;
+        if expected_state_root
+            .is_some_and(|expected| *expected != root.aux_info.state_root_hash)
+        {
+            warn!(
+                "Snapshot replay state root mismatch at epoch {}",
+                pivot_block_header.height()
+            );
+            let index = StateIndex::new_for_readonly(epoch_hash, root);
+            self.data_man
+                .storage_manager
+                .discard_unpublished_epoch(index)
+                .expect("Failed to unlink rejected checkpoint state");
+            return None;
+        }
         if on_local_pivot {
             self.notify_txpool(&commit_result, epoch_hash);
         };
@@ -1128,6 +1154,7 @@ impl ConsensusExecutionHandler {
             .state_availability_boundary
             .write()
             .adjust_upper_bound(&pivot_block.block_header);
+        Some(())
     }
 
     fn update_on_skipped_execution(
@@ -1259,7 +1286,8 @@ impl ConsensusExecutionHandler {
         &self, state: &mut State, reward_info: &RewardExecutionInfo,
         epoch_later: &H256, on_local_pivot: bool,
         mut debug_record: Option<&mut ComputeEpochDebugRecord>, spec: Spec,
-    ) {
+        check_rewards: bool,
+    ) -> Option<()> {
         /// (Fee, SetOfPackingBlockHash)
         struct TxExecutionInfo(U256, BTreeSet<H256>);
 
@@ -1410,7 +1438,8 @@ impl ConsensusExecutionHandler {
                 }
             };
 
-            secondary_reward += block_receipts.secondary_reward;
+            secondary_reward = secondary_reward
+                .checked_add(block_receipts.secondary_reward)?;
             debug_assert!(
                 block_receipts.receipts.len() == block.transactions.len()
             );
@@ -1465,6 +1494,19 @@ impl ConsensusExecutionHandler {
                 }
             }
             debug_assert!(remainder.is_zero());
+        }
+
+        // The receipt root excludes secondary rewards. Check the largest
+        // product and the upper bound on issuance before updating balances.
+        if check_rewards {
+            epoch_block_total_rewards
+                .iter()
+                .max()?
+                .checked_mul(secondary_reward)?;
+            state
+                .total_issued_tokens()
+                .checked_add(total_base_reward)?
+                .checked_add(secondary_reward)?;
         }
 
         let mut merged_rewards = BTreeMap::new();
@@ -1564,6 +1606,7 @@ impl ConsensusExecutionHandler {
             // The very unlikely case
             state.sub_total_issued(burnt_fee - new_mint);
         }
+        Some(())
     }
 
     fn recompute_states(

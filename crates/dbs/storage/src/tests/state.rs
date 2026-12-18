@@ -3,6 +3,61 @@
 // See http://www.gnu.org/licenses/
 
 #[test]
+fn discard_unpublished_epoch_preserves_other_versions() {
+    let dir = format!("./conflux_unit_test_data_dir{}", rand::random::<u64>());
+    let mut config = crate::StorageConfiguration::new_default(&dir, 10, 20000);
+    config.enable_single_mpt_storage = true;
+    let db = FakeStateManager {
+        state_manager: Some(Arc::new(StateManager::new(config).unwrap())),
+        data_dir: dir,
+    };
+    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
+    let commit = |id, value: u8| {
+        let mut state = db.get_state_for_genesis_write();
+        state.set(key, vec![value].into()).unwrap();
+        state.compute_state_root().unwrap();
+        state.commit(id).unwrap()
+    };
+    let good = H256::repeat_byte(1);
+    let retry = H256::repeat_byte(2);
+    let original = commit(good, 1);
+    let rejected = commit(retry, 1);
+    assert_eq!(original.state_root, rejected.state_root);
+    let index = StateIndex::new_for_readonly(&retry, &rejected);
+    db.discard_unpublished_epoch(index).unwrap();
+    let read = |epoch| {
+        db.get_state_trees(
+            &StateIndex::new_for_test_only_delta_mpt(&epoch),
+            false,
+            false,
+        )
+        .unwrap()
+    };
+    assert!(read(retry).is_none());
+    assert!(read(good).is_some());
+    assert_ne!(commit(retry, 2).state_root, rejected.state_root);
+}
+
+#[test]
+fn discard_unpublished_empty_epoch() {
+    let db = new_state_manager_for_unit_test();
+    let epoch = H256::repeat_byte(1);
+    let mut state = db.get_state_for_genesis_write();
+    state.compute_state_root().unwrap();
+    let committed = state.commit(epoch).unwrap();
+    let index = || StateIndex::new_for_readonly(&epoch, &committed);
+    assert!(db
+        .get_state_trees(&index(), false, false)
+        .unwrap()
+        .is_some());
+    db.discard_unpublished_epoch(index()).unwrap();
+    assert!(db
+        .get_state_trees(&index(), false, false)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn test_empty_genesis_block() {
     let state_manager = new_state_manager_for_unit_test();
 

@@ -26,7 +26,7 @@ use cfx_storage::Result as StorageResult;
 use cfx_types::H256;
 use network::{node_table::NodeId, NetworkContext};
 use parking_lot::RwLock;
-use primitives::EpochId;
+use primitives::{EpochId, EpochNumber};
 use std::{
     collections::HashSet,
     fmt::{Debug, Formatter},
@@ -220,6 +220,26 @@ impl SnapshotChunkSync {
             let r = manifest_manager
                 .handle_snapshot_manifest_response(ctx, response, request)?;
             if let Some(related_data) = r {
+                // A fresh manifest is sufficient after a failed or interrupted
+                // replay.
+                let storage = ctx
+                    .manager
+                    .graph
+                    .data_man
+                    .storage_manager
+                    .get_storage_manager();
+                let id = related_data.snapshot_info.get_snapshot_epoch_id();
+                if storage.get_snapshot_info_at_epoch(id).is_some_and(|saved| {
+                    saved.merkle_root == related_data.snapshot_info.merkle_root
+                        && saved.height == related_data.snapshot_info.height
+                }) && storage.wait_for_snapshot(id, false, false)?.is_some()
+                {
+                    info!("Reusing downloaded snapshot {:?}", id);
+                    inner.related_data = Some(related_data);
+                    inner.manifest_manager = None;
+                    inner.status = Status::Completed;
+                    return Ok(());
+                }
                 // Build into a local first: if `new_and_start` fails, setting
                 // status to `DownloadingChunks` before it would leave
                 // `chunk_manager == None` and panic the next `update_status`.
@@ -268,14 +288,6 @@ impl SnapshotChunkSync {
 
         if let Some(chunk_manager) = &mut inner.chunk_manager {
             if chunk_manager.add_chunk(ctx, chunk_key, chunk)? {
-                // Once the status becomes Completed, it will never be changed
-                // to another status, and all the related fields
-                // (snapshot_id, trust_blame_block, receipts, e.t.c.)
-                // of Inner will not be modified, because we return early in
-                // `update_status`
-                // and `handle_snapshot_manifest_response`. Thus, we can rely on
-                // the phase changing thread
-                // to call `restore_execution_state` later safely.
                 inner.status = Status::Completed;
             }
         } else {
@@ -288,52 +300,79 @@ impl SnapshotChunkSync {
         Ok(())
     }
 
-    pub fn restore_execution_state(
-        &self, sync_handler: &SynchronizationProtocolHandler,
-    ) {
-        let inner = self.inner.read();
-        let related_data = inner
-            .related_data
-            .as_ref()
-            .expect("Set after receving manifest");
-        let mut deferred_block_hash =
-            related_data.snapshot_info.get_snapshot_epoch_id().clone();
-        // FIXME: Because state_root_aux_info can't be computed for state block
-        // FIXME: before snapshot, for the reward epoch count, maybe
-        // FIXME: save it to a dedicated place for reward computation.
-        for i in related_data.blame_vec_offset
-            ..(related_data.blame_vec_offset + REWARD_EPOCH_COUNT as usize)
+    pub(crate) fn reset(&self) { *self.inner.write() = Inner::new(); }
+
+    /// Called under the catch-up lock after body checks may have rebuilt the
+    /// pivot.
+    pub(crate) fn restore_execution_state(
+        &self, graph: &crate::sync::SynchronizationGraph,
+    ) -> Option<Vec<H256>> {
+        if self.status() == Status::Inactive {
+            return Some(Vec::new()); // local checkpoint
+        }
+        let data = self.inner.write().related_data.take()?;
+        let mut epoch = *data.snapshot_info.get_snapshot_epoch_id();
+        if graph.consensus.get_to_sync_epoch_id() != epoch
+            || graph.consensus.get_trusted_blame_block_for_snapshot(&epoch)
+                != Some(data.trusted_blame_block)
         {
-            info!(
-                "insert_epoch_execution_commitment for block hash {:?}",
-                &deferred_block_hash
-            );
-            sync_handler
-                .graph
-                .data_man
-                .insert_epoch_execution_commitment(
-                    deferred_block_hash,
-                    // FIXME: the state root is wrong for epochs before sync
-                    // FIXME: point. but these information won't be used.
-                    related_data.true_state_root_by_blame_info.clone(),
-                    related_data.receipt_blame_vec[i],
-                    related_data.bloom_blame_vec[i],
-                );
-            let block = sync_handler
-                .graph
-                .data_man
-                .block_header_by_hash(&deferred_block_hash)
-                .unwrap();
-            deferred_block_hash = *block.parent_hash();
+            return None;
         }
-        for (block_hash, epoch_hash, receipts) in &related_data.epoch_receipts {
-            sync_handler.graph.data_man.insert_block_execution_result(
-                *block_hash,
-                *epoch_hash,
-                receipts.clone(),
-                true, /* persistent */
+        let db = &graph.data_man;
+        *db.storage_manager
+            .get_storage_manager()
+            .intermediate_trie_root_merkle
+            .write() =
+            Some(data.true_state_root_by_blame_info.state_root.delta_root);
+        let mut receipts = data.epoch_receipts.iter().peekable();
+        for (i, expected) in data.expected_state_roots.iter().rev().enumerate()
+        {
+            let pos = data.blame_vec_offset + i;
+            // As before, only S has usable state aux info.
+            db.insert_epoch_execution_commitment(
+                epoch,
+                data.true_state_root_by_blame_info.clone(),
+                data.receipt_blame_vec[pos],
+                data.bloom_blame_vec[pos],
             );
+            // A fresh sync has no commitment for the replay epoch. On
+            // retry, keep the local receipts for epochs already verified.
+            let height = data
+                .snapshot_info
+                .height
+                .checked_add(REWARD_EPOCH_COUNT - i as u64)?;
+            let replay_epoch = graph
+                .consensus
+                .get_hash_from_epoch_number(EpochNumber::Number(height))
+                .ok()?;
+            let commitment = db
+                .db_manager
+                .epoch_execution_commitment_from_db(&replay_epoch);
+            if let Some(committed) = &commitment {
+                if committed.state_root_with_aux_info.aux_info.state_root_hash
+                    != *expected
+                {
+                    error!("Checkpoint recovery stopped: conflicting local state at {}", height);
+                    self.inner.write().status = Status::Invalid;
+                    return None;
+                }
+            }
+            while let Some((hash, _, result)) =
+                receipts.next_if(|(_, id, _)| *id == epoch)
+            {
+                if commitment.is_none() {
+                    db.remove_block_result(hash, true);
+                    db.insert_block_execution_result(
+                        *hash,
+                        epoch,
+                        result.clone(),
+                        true,
+                    );
+                }
+            }
+            epoch = *db.block_header_by_hash(&epoch)?.parent_hash();
         }
+        Some(data.expected_state_roots)
     }
 
     /// TODO Handling manifest requesting separately

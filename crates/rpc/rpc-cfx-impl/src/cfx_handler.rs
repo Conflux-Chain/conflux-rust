@@ -1657,6 +1657,18 @@ impl CfxRpcServer for CfxHandler {
             }
         };
 
+        // Recovery can stop before state root verification. Only serve
+        // rewards once the execution commitment is available.
+        if self.sync.catch_up_mode()
+            && self
+                .consensus
+                .data_manager()
+                .get_epoch_execution_commitment_with_db(&epoch_later)
+                .is_none()
+        {
+            return Ok(Vec::new());
+        }
+
         let blocks = self
             .consensus
             .get_block_hashes_by_epoch(num.into())

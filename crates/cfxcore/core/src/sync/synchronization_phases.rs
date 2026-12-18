@@ -327,7 +327,6 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
             sync_handler,
         );
         if self.state_sync.status() == Status::Completed {
-            self.state_sync.restore_execution_state(sync_handler);
             *sync_handler.synced_epoch_id.lock() = Some(epoch_to_sync);
             SyncPhaseType::CatchUpFillBlockBodyPhase
         } else {
@@ -336,7 +335,7 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
     }
 
     fn start(
-        &self, io: &dyn NetworkContext,
+        &self, _io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) {
         info!("start phase {:?}", self.name());
@@ -344,41 +343,24 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
         while sync_handler.graph.is_consensus_worker_busy() {
             thread::sleep(time::Duration::from_millis(100));
         }
-        let current_era_genesis = sync_handler
-            .graph
+        let graph = &sync_handler.graph;
+        let checkpoint = graph.consensus.get_to_sync_epoch_id();
+        let genesis = graph.data_man.true_genesis.hash();
+        let local = graph
             .data_man
-            .get_cur_consensus_era_genesis_hash();
-        let epoch_to_sync = sync_handler.graph.consensus.get_to_sync_epoch_id();
-
-        // FIXME: what happens if the snapshot before epoch_to_sync is
-        // corrupted?
-        if let Some(commitment) = sync_handler
-            .graph
-            .data_man
-            .load_epoch_execution_commitment_from_db(&epoch_to_sync)
-        {
-            info!("CatchUpCheckpointPhase: commitment for epoch {:?} exists, skip state sync. \
-                commitment={:?}", epoch_to_sync, commitment);
-            self.has_state.store(true, AtomicOrdering::SeqCst);
-
-            // TODO Here has_state could mean we have the snapshot of the state
-            // or the last snapshot and the delta mpt. We only need to specially
-            // handle the case of snapshot-only state where we
-            // cannot compute state_valid because we do not have a
-            // valid state root.
-            if epoch_to_sync != sync_handler.graph.data_man.true_genesis.hash()
-            {
-                *sync_handler.synced_epoch_id.lock() = Some(epoch_to_sync);
-            }
-            return;
+            .load_epoch_execution_commitment_from_db(&checkpoint)
+            .is_some_and(|record| {
+                let aux = record.state_root_with_aux_info.aux_info;
+                checkpoint == genesis
+                    || aux.snapshot_epoch_id != checkpoint
+                    || graph.is_snapshot_replay_complete(&checkpoint)
+            });
+        self.has_state.store(local, AtomicOrdering::SeqCst);
+        *sync_handler.synced_epoch_id.lock() =
+            (local && checkpoint != genesis).then_some(checkpoint);
+        if local {
+            info!("Checkpoint {:?} exists, skip state sync", checkpoint);
         }
-
-        self.state_sync.update_status(
-            current_era_genesis,
-            epoch_to_sync,
-            io,
-            sync_handler,
-        );
     }
 }
 
@@ -403,16 +385,31 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         &self, io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) -> SyncPhaseType {
-        if self.graph.is_fill_block_completed() {
-            if self.graph.complete_filling_block_bodies() {
-                return SyncPhaseType::CatchUpSyncBlock;
-            } else {
-                // consensus graph is reconstructed and we need to request more
-                // bodies
-                sync_handler.request_block_bodies(io)
-            }
+        let sync = &sync_handler.state_sync;
+        if sync.status() == Status::Invalid
+            || !self.graph.is_fill_block_completed()
+        {
+            return self.phase_type();
         }
-        self.phase_type()
+        if !self.graph.verify_filled_block_bodies() {
+            sync_handler.request_block_bodies(io);
+            return self.phase_type();
+        }
+        let ready =
+            sync.restore_execution_state(&self.graph)
+                .is_some_and(|roots| {
+                    self.graph.consensus.construct_pivot_state(&roots)
+                });
+        if ready {
+            self.graph.inner.write().locked_for_catchup = false;
+            return SyncPhaseType::CatchUpSyncBlock;
+        }
+        if sync.status() == Status::Invalid {
+            return self.phase_type();
+        }
+        warn!("Restarting checkpoint sync after pivot or state mismatch");
+        sync.reset();
+        SyncPhaseType::CatchUpCheckpoint
     }
 
     fn start(
