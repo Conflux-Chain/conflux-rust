@@ -313,6 +313,9 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
         let bad_hash = bad.hash();
         let bad_child_hash = bad_child.hash();
 
+        sync.future_blocks
+            .insert(good.block_header.clone(), Default::default());
+        assert!(sync.admitted_block_header(&good_hash).is_none());
         for block in [&mut good, &mut bad, &mut bad_child] {
             let (result, _) = sync.insert_block_header(
                 &mut block.block_header,
@@ -325,6 +328,10 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
         }
 
         sync.inner.write().locked_for_catchup = true;
+        assert_eq!(
+            sync.admitted_block_header(&good_hash).unwrap().hash(),
+            good_hash
+        );
         for block in [good, bad, bad_child] {
             assert!(matches!(
                 sync.insert_block(block, true, true, false),
