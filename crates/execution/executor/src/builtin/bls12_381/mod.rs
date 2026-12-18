@@ -31,6 +31,18 @@ impl<F: Send + Sync + Fn(&[u8]) -> Result<Vec<u8>, String>> Precompile
     }
 }
 
+struct GatedBls12(fn(&[u8], bool) -> Result<Vec<u8>, String>, bool);
+
+impl Precompile for GatedBls12 {
+    fn execute(
+        &self, input: &[u8], output: &mut cfx_bytes::BytesRef,
+    ) -> Result<(), super::Error> {
+        let res = (self.0)(input, self.1)?;
+        output.write(0, &res);
+        Ok(())
+    }
+}
+
 pub fn bls12_builtin_factory(name: &str) -> Box<dyn Precompile> {
     match name {
         "bls12_g1add" => Box::new(Bls12Wrapper(g1_add::g1_add)),
@@ -59,17 +71,29 @@ macro_rules! bls12_precompile {
 }
 
 pub fn build_bls12_builtin_map(
+    curve_check: bool,
 ) -> Vec<(u64, Box<dyn PricePlan>, Box<dyn Precompile>)> {
     use consts::*;
     vec![
         bls12_precompile!(G1_ADD_ADDRESS, g1_add::g1_add_gas, g1_add::g1_add),
-        bls12_precompile!(G1_MSM_ADDRESS, g1_msm::g1_msm_gas, g1_msm::g1_msm),
+        (
+            G1_MSM_ADDRESS,
+            Box::new(StaticPlan(g1_msm::g1_msm_gas())),
+            Box::new(GatedBls12(g1_msm::g1_msm_with_curve_check, curve_check)),
+        ),
         bls12_precompile!(G2_ADD_ADDRESS, g2_add::g2_add_gas, g2_add::g2_add),
-        bls12_precompile!(G2_MSM_ADDRESS, g2_msm::g2_msm_gas, g2_msm::g2_msm),
-        bls12_precompile!(
+        (
+            G2_MSM_ADDRESS,
+            Box::new(StaticPlan(g2_msm::g2_msm_gas())),
+            Box::new(GatedBls12(g2_msm::g2_msm_with_curve_check, curve_check)),
+        ),
+        (
             PAIRING_ADDRESS,
-            pairing::pairing_gas,
-            pairing::pairing
+            Box::new(StaticPlan(pairing::pairing_gas())),
+            Box::new(GatedBls12(
+                pairing::pairing_with_curve_check,
+                curve_check,
+            )),
         ),
         bls12_precompile!(
             MAP_FP_TO_G1_ADDRESS,
