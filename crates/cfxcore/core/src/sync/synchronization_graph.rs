@@ -14,7 +14,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use cfx_parameters::consensus_internal::ELASTICITY_MULTIPLIER;
+use cfx_parameters::consensus_internal::{
+    ELASTICITY_MULTIPLIER, REWARD_EPOCH_COUNT,
+};
 use parking_lot::{Mutex, RwLock};
 use slab::Slab;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -1985,116 +1987,123 @@ impl SynchronizationGraph {
         self.consensus_unprocessed_count.load(Ordering::SeqCst) != 0
     }
 
+    /// The execution commitment at S + REWARD_EPOCH_COUNT marks the end
+    /// of state root verification for checkpoint S.
+    pub(crate) fn is_snapshot_replay_complete(
+        &self, checkpoint: &H256,
+    ) -> bool {
+        let Some(height) = self
+            .data_man
+            .block_height_by_hash(checkpoint)
+            .and_then(|h| h.checked_add(REWARD_EPOCH_COUNT))
+        else {
+            return false;
+        };
+        let Ok(last) = self
+            .consensus
+            .get_hash_from_epoch_number(EpochNumber::Number(height))
+        else {
+            return false;
+        };
+        self.data_man
+            .db_manager
+            .epoch_execution_commitment_from_db(&last)
+            .is_some()
+    }
+
     pub fn is_fill_block_completed(&self) -> bool {
         self.inner.read().block_to_fill_set.is_empty()
     }
 
-    /// Construct the states along the pivot chain, set all
-    /// `BLOCK_HEADER_GRAPH_READY` blocks as `BLOCK_GRAPH_READY` and remove all
-    /// other blocks. All blocks in the future can be processed normally in
-    /// sync graph and consensus graph.
-    ///
-    /// If some blocks become invalid after validating their bodies, we need to
-    /// remove them and reconstruct the consensus graph. Return `false` if
-    /// there are blocks in the new consensus graph whose bodies are missing.
-    /// Return `true` if we do not need to reconstruct consensus, or all blocks
-    /// in the new consensus graph already have bodies.
-    pub fn complete_filling_block_bodies(&self) -> bool {
-        {
-            let inner = &mut *self.inner.write();
+    /// Check bodies and rebuild the pivot if necessary. Keep the graph
+    /// locked until the caller has also verified the replayed state.
+    pub(crate) fn verify_filled_block_bodies(&self) -> bool {
+        let inner = &mut *self.inner.write();
 
-            // Bodies received while locked skipped `propagate_graph_status`,
-            // so they have not been checked against their parent headers.
-            let received: Vec<usize> = inner
-                .hash_to_arena_indices
-                .values()
-                .copied()
-                .filter(|index| {
-                    inner.arena[*index].graph_status == BLOCK_HEADER_GRAPH_READY
-                        && inner.arena[*index].block_ready
-                })
-                .collect();
-            let mut invalid_frontier = Vec::new();
-            for index in received {
-                if let Err(e) = inner
-                    .verify_graph_ready_block(index, &self.verification_config)
-                {
-                    warn!(
-                        "Invalid block! inserted_header={:?} err={:?}",
-                        inner.arena[index].block_header, e
-                    );
-                    inner.arena[index].graph_status = BLOCK_INVALID;
-                    invalid_frontier.push(index);
-                }
-            }
-            let invalid_set =
-                self.propagate_graph_status(inner, invalid_frontier);
-            inner.process_invalid_blocks(&invalid_set);
-
-            // Iterating over `hash_to_arena_indices` might be more efficient
-            // than iterating over `arena`.
-            let to_remove = {
-                let arena = &mut inner.arena;
-                inner
-                    .hash_to_arena_indices
-                    .iter()
-                    .filter_map(|(_, index)| {
-                        let graph_node = &mut arena[*index];
-                        if graph_node.graph_status == BLOCK_HEADER_GRAPH_READY {
-                            graph_node.block_ready = true;
-                            graph_node.graph_status = BLOCK_GRAPH_READY;
-                        }
-                        if graph_node.graph_status != BLOCK_GRAPH_READY {
-                            Some(*index)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            };
-            inner.remove_blocks(&to_remove);
-
-            // Check if we skip some block bodies. It's either because they are
-            // never retrieved after a long time, or they have invalid
-            // bodies. Blocks found invalid above have entered consensus with
-            // their bodies persisted, so they are not seen as missing.
-            let skipped_body_blocks =
-                self.consensus.get_blocks_needing_bodies();
-            if !skipped_body_blocks.is_empty() || !invalid_set.is_empty() {
-                warn!("Has invalid blocks after downloading block bodies!");
-                // Some headers should not enter consensus, so we just
-                // reconstruct the consensus graph with the
-                // current sync graph.
-                self.consensus.reset();
-
-                let all_block_indices: HashSet<_> = inner
-                    .hash_to_arena_indices
-                    .iter()
-                    .map(|(_, i)| *i)
-                    .collect();
-                // Send blocks in topological order.
-                let sorted_blocks = inner.topological_sort(all_block_indices);
-                for i in sorted_blocks {
-                    self.consensus
-                        .on_new_block(&inner.arena[i].block_header.hash());
-                }
-                let new_to_fill_blocks: HashSet<_> =
-                    self.consensus.get_blocks_needing_bodies();
-                if !new_to_fill_blocks.is_empty() {
-                    // This should not happen if stable checkpoint is not
-                    // reverted because we have downloaded
-                    // all blocks in its subtree.
-                    warn!(
-                        "{} new block bodies to get",
-                        new_to_fill_blocks.len()
-                    );
-                    inner.block_to_fill_set = new_to_fill_blocks;
-                    return false;
-                }
+        // Bodies received while locked skipped `propagate_graph_status`,
+        // so they have not been checked against their parent headers.
+        let received: Vec<usize> = inner
+            .hash_to_arena_indices
+            .values()
+            .copied()
+            .filter(|index| {
+                inner.arena[*index].graph_status == BLOCK_HEADER_GRAPH_READY
+                    && inner.arena[*index].block_ready
+            })
+            .collect();
+        let mut invalid_frontier = Vec::new();
+        for index in received {
+            if let Err(e) =
+                inner.verify_graph_ready_block(index, &self.verification_config)
+            {
+                warn!(
+                    "Invalid block! inserted_header={:?} err={:?}",
+                    inner.arena[index].block_header, e
+                );
+                inner.arena[index].graph_status = BLOCK_INVALID;
+                invalid_frontier.push(index);
             }
         }
-        self.consensus.construct_pivot_state();
-        self.inner.write().locked_for_catchup = false;
+        let invalid_set = self.propagate_graph_status(inner, invalid_frontier);
+        inner.process_invalid_blocks(&invalid_set);
+
+        // Iterating over `hash_to_arena_indices` might be more efficient
+        // than iterating over `arena`.
+        let to_remove = {
+            let arena = &mut inner.arena;
+            inner
+                .hash_to_arena_indices
+                .iter()
+                .filter_map(|(_, index)| {
+                    let graph_node = &mut arena[*index];
+                    if graph_node.graph_status == BLOCK_HEADER_GRAPH_READY {
+                        graph_node.block_ready = true;
+                        graph_node.graph_status = BLOCK_GRAPH_READY;
+                    }
+                    if graph_node.graph_status != BLOCK_GRAPH_READY {
+                        Some(*index)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        inner.remove_blocks(&to_remove);
+
+        // Check if we skip some block bodies. It's either because they are
+        // never retrieved after a long time, or they have invalid
+        // bodies. Blocks found invalid above have entered consensus with
+        // their bodies persisted, so they are not seen as missing.
+        let skipped_body_blocks = self.consensus.get_blocks_needing_bodies();
+        if !skipped_body_blocks.is_empty() || !invalid_set.is_empty() {
+            warn!("Has invalid blocks after downloading block bodies!");
+            // Some headers should not enter consensus, so we just
+            // reconstruct the consensus graph with the
+            // current sync graph.
+            self.consensus.reset();
+
+            let all_block_indices: HashSet<_> = inner
+                .hash_to_arena_indices
+                .iter()
+                .map(|(_, i)| *i)
+                .collect();
+            // Send blocks in topological order.
+            let sorted_blocks = inner.topological_sort(all_block_indices);
+            for i in sorted_blocks {
+                self.consensus
+                    .on_new_block(&inner.arena[i].block_header.hash());
+            }
+            let new_to_fill_blocks: HashSet<_> =
+                self.consensus.get_blocks_needing_bodies();
+            if !new_to_fill_blocks.is_empty() {
+                // This should not happen if stable checkpoint is not
+                // reverted because we have downloaded
+                // all blocks in its subtree.
+                warn!("{} new block bodies to get", new_to_fill_blocks.len());
+                inner.block_to_fill_set = new_to_fill_blocks;
+                return false;
+            }
+        }
         true
     }
 

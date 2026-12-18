@@ -3408,7 +3408,10 @@ impl ConsensusGraphInner {
     ) -> Option<H256> {
         self.get_trusted_blame_block(
             snapshot_epoch_id,
-            self.data_man.get_snapshot_blame_plus_depth(),
+            // Short snapshot intervals must still cover the reward delay.
+            self.data_man
+                .get_snapshot_blame_plus_depth()
+                .max(REWARD_EPOCH_COUNT as usize),
         )
     }
 

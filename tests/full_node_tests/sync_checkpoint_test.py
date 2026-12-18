@@ -103,6 +103,12 @@ class SyncCheckpointTests(ConfluxTestFramework):
         # Wait for execution to complete.
         time.sleep(1)
 
+        # Check rewards for the 12 epochs whose receipts were imported.
+        for epoch in range(snapshot_epoch - 11, snapshot_epoch + 1):
+            rewards = archive_node_client.get_block_reward_info(hex(epoch))
+            assert rewards
+            assert_equal(full_node_client.get_block_reward_info(hex(epoch)), rewards)
+
         # There should be states after checkpoint
         idx = 0
         for i in range(snapshot_epoch + 1, full_node_client.epoch_number() - 3):

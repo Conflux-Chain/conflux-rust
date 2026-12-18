@@ -332,10 +332,11 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
             ));
         }
 
-        assert!(sync.complete_filling_block_bodies());
+        assert!(sync.verify_filled_block_bodies());
 
         let inner = sync.inner.read();
-        assert!(!inner.locked_for_catchup);
+        // The pivot must be replayed before the graph can be unlocked.
+        assert!(inner.locked_for_catchup);
         // Only graph ready blocks survive the promotion.
         assert!(inner.hash_to_arena_indices.contains_key(&good_hash));
         assert!(!inner.hash_to_arena_indices.contains_key(&bad_hash));
