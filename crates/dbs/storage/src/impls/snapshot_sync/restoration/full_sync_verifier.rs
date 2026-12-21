@@ -116,6 +116,13 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
             }
         }
 
+        // Empty values mark deletions in a delta and cannot appear in a full
+        // snapshot.
+        if values.iter().any(Vec::is_empty) {
+            warn!("chunk contains an empty value, rejecting chunk");
+            return Ok(false);
+        }
+
         // Check key monotone.
         if !keys.is_empty() {
             let mut previous = keys.first().unwrap();
