@@ -385,7 +385,7 @@ impl RoundManager {
             .as_mut()
             .expect("checked by process_new_round_event")
             .generate_proposal(
-                new_round_event.round,
+                new_round_event,
                 self.epoch_state.verifier().clone(),
             )
             .await?;
