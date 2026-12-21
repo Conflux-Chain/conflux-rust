@@ -18,6 +18,29 @@ fn verified_commit_rejects_before_replication() {
     });
 }
 
+#[test]
+fn dropping_state_after_subtree_deletion_releases_remaining_nodes() {
+    let db = new_state_manager_for_unit_test();
+    let trie = db
+        .get_storage_manager_arc()
+        .get_delta_mpt(&primitives::NULL_EPOCH)
+        .unwrap();
+    let allocated = || trie.get_node_memory_manager().get_allocator().len();
+    let before = allocated();
+    let mut state = db.get_state_for_genesis_write();
+    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
+    state.set(key, vec![1].into()).unwrap();
+    state
+        .set(
+            StorageKey::AccountKey(&[2; 20]).with_native_space(),
+            vec![2].into(),
+        )
+        .unwrap();
+    assert!(state.delete_all(key).unwrap().is_some());
+    drop(state);
+    assert_eq!(allocated(), before);
+}
+
 fn check_verified_commit(db: FakeStateManager) {
     use std::sync::atomic::Ordering;
     let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
@@ -44,6 +67,12 @@ fn check_verified_commit(db: FakeStateManager) {
             state.commit(epoch),
             Err(crate::Error::StateRootMismatch)
         ));
+        // The candidate remains readable until its owner releases it.
+        assert_eq!(state.get_state_root().unwrap(), root);
+        if value != 0 {
+            assert_eq!(state.get(key).unwrap().as_deref(), Some(&[value][..]));
+        }
+        assert!(state.commit(epoch).is_err());
         drop(state);
         assert!(trie.get_root_node_ref_by_epoch(&epoch).unwrap().is_none());
         assert!(trie
@@ -66,18 +95,24 @@ fn check_verified_commit(db: FakeStateManager) {
     let commit = |value: u8| {
         let mut state = db.get_state_for_genesis_write();
         state.set(key, vec![value].into()).unwrap();
-        let hash = state.compute_state_root().unwrap().aux_info.state_root_hash;
-        state.set_expected_state_root(hash).unwrap();
-        state.commit(epoch)
+        let root = state.compute_state_root().unwrap();
+        state
+            .set_expected_state_root(root.aux_info.state_root_hash)
+            .unwrap();
+        let result = state.commit(epoch);
+        assert_eq!(state.get_state_root().unwrap(), root);
+        result
     };
     let saved = commit(10).unwrap();
     let after = written();
+    let saved_nodes = allocated();
     assert!(after > before);
     assert!(
         matches!(commit(11), Err(crate::Error::StateRootConflict(id)) if id == epoch)
     );
     assert_eq!(commit(10).unwrap(), saved);
     assert_eq!(written(), after);
+    assert_eq!(allocated(), saved_nodes);
 }
 
 #[test]

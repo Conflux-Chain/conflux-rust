@@ -97,11 +97,6 @@ pub struct RewardExecutionInfo {
     pub epoch_block_anticone_difficulties: Vec<U512>,
 }
 
-struct EpochRewards {
-    epoch_hash: H256,
-    blocks: Vec<(H256, BlockRewardResult)>,
-}
-
 impl Debug for RewardExecutionInfo {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(
@@ -1089,25 +1084,22 @@ impl ConsensusExecutionHandler {
             /* virtual_call */ None,
         )?;
 
-        let rewards = if let Some(info) = reward_execution_info {
+        if let Some(info) = reward_execution_info {
             let spec = self
                 .machine
                 .spec(end_block_number, pivot_block.block_header.height());
             // Calculate the block reward for blocks inside the epoch
             // All transaction fees are shared among blocks inside one epoch
-            Some(
-                self.process_rewards_and_fees(
-                    &mut state,
-                    info,
-                    on_local_pivot,
-                    debug_record.as_deref_mut(),
-                    spec,
-                )
-                .ok_or("Block reward overflow")?,
+            self.process_rewards_and_fees(
+                &mut state,
+                info,
+                epoch_hash,
+                on_local_pivot,
+                debug_record.as_deref_mut(),
+                spec,
             )
-        } else {
-            None
-        };
+            .ok_or("Block reward overflow")?;
+        }
 
         self.process_pos_interest(
             &mut state,
@@ -1116,15 +1108,6 @@ impl ConsensusExecutionHandler {
         )?;
 
         let commit_result = state.commit(*epoch_hash, debug_record)?;
-        // A rejected state must never publish its block rewards.
-        if let Some(rewards) = rewards {
-            for (hash, result) in rewards.blocks {
-                self.data_man
-                    .insert_block_reward_result(hash, epoch_hash, result, true);
-                self.data_man
-                    .receipts_retain_epoch(&hash, &rewards.epoch_hash);
-            }
-        }
         if on_local_pivot {
             self.notify_txpool(&commit_result, epoch_hash);
         };
@@ -1278,9 +1261,9 @@ impl ConsensusExecutionHandler {
     /// anticone difficulty
     fn process_rewards_and_fees(
         &self, state: &mut State, reward_info: &RewardExecutionInfo,
-        on_local_pivot: bool,
+        epoch_later: &H256, on_local_pivot: bool,
         mut debug_record: Option<&mut ComputeEpochDebugRecord>, spec: Spec,
-    ) -> Option<EpochRewards> {
+    ) -> Option<()> {
         /// (Fee, SetOfPackingBlockHash)
         struct TxExecutionInfo(U256, BTreeSet<H256>);
 
@@ -1489,8 +1472,6 @@ impl ConsensusExecutionHandler {
         }
 
         let mut merged_rewards = BTreeMap::new();
-        let mut blocks =
-            Vec::with_capacity(if on_local_pivot { epoch_size } else { 0 });
         // Count only the secondary rewards actually allocated after rounding.
         let mut new_mint = total_base_reward;
 
@@ -1543,14 +1524,22 @@ impl ConsensusExecutionHandler {
                 ));
             }
             if on_local_pivot {
-                blocks.push((
+                // TODO: Keep RPC from exposing stale PoW rewards after a
+                // failed replay. Re-execution replaces these records, but
+                // a restart from a later checkpoint may leave them visible
+                // until full-node GC reaches this epoch.
+                self.data_man.insert_block_reward_result(
                     block_hash,
+                    epoch_later,
                     BlockRewardResult {
                         total_reward,
                         tx_fee,
                         base_reward,
                     },
-                ));
+                    true,
+                );
+                self.data_man
+                    .receipts_retain_epoch(&block_hash, &reward_epoch_hash);
             }
         }
 
@@ -1582,10 +1571,7 @@ impl ConsensusExecutionHandler {
         } else {
             state.sub_total_issued(burnt_fee - new_mint);
         }
-        Some(EpochRewards {
-            epoch_hash: reward_epoch_hash,
-            blocks,
-        })
+        Some(())
     }
 
     fn recompute_states(

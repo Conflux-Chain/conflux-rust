@@ -344,16 +344,18 @@ impl<Main: StateTrait> StateTrait for ReplicatedState<Main> {
     }
 
     fn commit(&mut self, epoch_id: EpochId) -> Result<StateRootWithAuxInfo> {
+        let handle = self
+            .replication_handler
+            .thread_handle
+            .take()
+            .ok_or("Replication already finished")?;
         let r = self.state.commit(epoch_id);
         self.replication_handler.send_op(match r {
             Ok(_) => StateOperation::Commit { epoch_id },
             Err(_) => StateOperation::Abort,
         });
         // TODO(lpl): This can be probably delayed.
-        self.replication_handler
-            .thread_handle
-            .take()
-            .expect("only commit once")
+        handle
             .join()
             .expect("ReplicationHandler thread join error")?;
         r

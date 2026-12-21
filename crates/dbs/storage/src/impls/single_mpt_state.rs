@@ -71,19 +71,6 @@ impl SingleMptState {
         self.trie.get_node_memory_manager().enlarge().ok();
     }
 
-    fn revert(&mut self) {
-        self.dirty = false;
-
-        // Free all modified nodes.
-        let owned_node_set = self.owned_node_set.as_ref().unwrap();
-        for owned_node in owned_node_set {
-            self.trie.get_node_memory_manager().free_owned_node(
-                &mut owned_node.clone(),
-                self.trie.get_mpt_id(),
-            );
-        }
-    }
-
     fn state_root_check(&self) -> Result<MerkleHash> {
         let maybe_merkle_root =
             self.trie.get_merkle(Some(self.trie_root.clone()))?;
@@ -146,7 +133,6 @@ impl SingleMptState {
         &mut self, epoch_id: EpochId, merkle_root: &MerkleHash,
     ) -> Result<()> {
         if self.trie.already_committed(&epoch_id, merkle_root)? {
-            self.revert();
             return Ok(());
         }
 
@@ -337,7 +323,8 @@ impl Drop for SingleMptState {
     fn drop(&mut self) {
         // The primary may reject the version after we have applied writes.
         if self.dirty {
-            self.revert();
+            self.trie
+                .free_owned_nodes(self.owned_node_set.as_ref().unwrap());
         }
     }
 }
@@ -435,13 +422,7 @@ impl StateTrait for SingleMptState {
 
         // TODO(yz): Think about leaving these node dirty and only commit when
         // the dirty node is removed from cache.
-        let commit_result = self.do_db_commit(epoch_id, &merkle_root);
-        if commit_result.is_err() {
-            self.revert();
-            debug!("State commitment failed.");
-
-            commit_result?;
-        }
+        self.do_db_commit(epoch_id, &merkle_root)?;
         debug!(
             "single mpt commit: epoch={:?} root={:?}",
             epoch_id, merkle_root

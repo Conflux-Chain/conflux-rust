@@ -392,64 +392,27 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         sync_handler: &SynchronizationProtocolHandler,
     ) {
         info!("start phase {:?}", self.name());
-        {
-            let full_state_start_height = self
-                .graph
-                .data_man
-                .storage_manager
-                .config()
-                .full_state_start_height();
-            let full_state_space = self
-                .graph
-                .data_man
-                .storage_manager
-                .config()
-                .single_mpt_space;
-            // For both archive and full node, synced_epoch_id possible be
-            // `None`. It wil be none when stable epoch is equal to
-            // true genesis In both cases, we should set
-            // `state_availability_boundary` to
-            // `[cur_era_stable_height, cur_era_stable_height]`.
-            if let Some(epoch_synced) = &*sync_handler.synced_epoch_id.lock() {
-                let epoch_synced_height = self
-                    .graph
-                    .data_man
-                    .block_header_by_hash(epoch_synced)
-                    .expect("Header for checkpoint exists")
-                    .height();
-                *self.graph.data_man.state_availability_boundary.write() =
-                    StateAvailabilityBoundary::new(
-                        *epoch_synced,
-                        epoch_synced_height,
-                        full_state_start_height,
-                        full_state_space,
-                    );
-                self.graph
-                    .data_man
-                    .state_availability_boundary
-                    .write()
-                    .set_synced_state_height(epoch_synced_height);
-            } else {
-                let cur_era_stable_hash =
-                    self.graph.data_man.get_cur_consensus_era_stable_hash();
-                let cur_era_stable_height = self
-                    .graph
-                    .data_man
-                    .block_header_by_hash(&cur_era_stable_hash)
-                    .expect("stable era block header must exist")
-                    .height();
-                *self.graph.data_man.state_availability_boundary.write() =
-                    StateAvailabilityBoundary::new(
-                        cur_era_stable_hash,
-                        cur_era_stable_height,
-                        full_state_start_height,
-                        full_state_space,
-                    );
-            }
-            self.graph.inner.write().block_to_fill_set =
-                self.graph.consensus.get_blocks_needing_bodies();
-            sync_handler.request_block_bodies(io);
+        let db = &self.graph.data_man;
+        let config = db.storage_manager.config();
+        let synced = *sync_handler.synced_epoch_id.lock();
+        let checkpoint =
+            synced.unwrap_or_else(|| db.get_cur_consensus_era_stable_hash());
+        let height = db
+            .block_height_by_hash(&checkpoint)
+            .expect("Checkpoint header exists");
+        let mut boundary = StateAvailabilityBoundary::new(
+            checkpoint,
+            height,
+            config.full_state_start_height(),
+            config.single_mpt_space,
+        );
+        if synced.is_some() {
+            boundary.set_synced_state_height(height);
         }
+        *db.state_availability_boundary.write() = boundary;
+        self.graph.inner.write().block_to_fill_set =
+            self.graph.consensus.get_blocks_needing_bodies();
+        sync_handler.request_block_bodies(io);
     }
 }
 

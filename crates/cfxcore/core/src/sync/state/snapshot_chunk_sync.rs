@@ -207,28 +207,40 @@ impl SnapshotChunkSync {
         &self, ctx: &Context, response: SnapshotManifestResponse,
         request: &SnapshotManifestRequest,
     ) -> Result<(), Error> {
-        let inner = &mut *self.inner.write();
-
-        // status mismatch
-        if !matches!(inner.status, Status::DownloadingManifest(_)) {
-            info!("Snapshot manifest received, but mismatch with current status {:?}", inner.status);
+        let download = self.status();
+        if !matches!(download, Status::DownloadingManifest(_)) {
             return Ok(());
+        }
+
+        // Only the final page can start chunk sync. Probe the requested
+        // snapshot without holding the lock across a potentially blocking open.
+        let reusable = if response.manifest.next.is_none() {
+            let id = request.snapshot_to_sync.get_snapshot_epoch_id();
+            ctx.manager
+                .graph
+                .data_man
+                .storage_manager
+                .get_storage_manager()
+                .wait_for_snapshot(id, false, false)
+                .map(|db| db.is_some())
+        } else {
+            Ok(false)
         };
+
+        let inner = &mut *self.inner.write();
+        // The status includes the start time of this download. The manager
+        // also checks the candidate and page before we use the probe result.
+        if inner.status != download {
+            return Ok(());
+        }
         if let Some(manifest_manager) = &mut inner.manifest_manager {
             let r = manifest_manager
                 .handle_snapshot_manifest_response(ctx, response, request)?;
             if let Some(related_data) = r {
-                // Check the local snapshot and its parent against the manifest
-                // after body validation, before replay.
-                let storage = ctx
-                    .manager
-                    .graph
-                    .data_man
-                    .storage_manager
-                    .get_storage_manager();
-                let id = related_data.snapshot_info.get_snapshot_epoch_id();
-                if storage.wait_for_snapshot(id, false, false)?.is_some() {
+                if reusable? {
+                    let id = related_data.snapshot_info.get_snapshot_epoch_id();
                     info!("Reusing downloaded snapshot {:?}", id);
+                    inner.chunk_manager = None;
                     inner.related_data = Some(related_data);
                     inner.manifest_manager = None;
                     inner.status = Status::Completed;

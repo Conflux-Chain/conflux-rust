@@ -164,6 +164,13 @@ impl MultiVersionMerklePatriciaTrie {
 
     pub fn get_mpt_id(&self) -> DeltaMptId { self.mpt_id }
 
+    pub(super) fn free_owned_nodes(&self, nodes: &OwnedNodeSet) {
+        for mut node in nodes {
+            self.node_memory_manager
+                .free_owned_node(&mut node, self.mpt_id);
+        }
+    }
+
     pub fn start_commit(
         &self,
     ) -> Result<AtomicCommitTransaction<'_, Box<DeltaDbTransactionTraitObj>>>
