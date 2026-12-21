@@ -76,6 +76,7 @@ impl ReplicationHandler {
                         StateOperation::ComputeStateRoot => {
                             replicated_state.compute_state_root().err()
                         }
+                        StateOperation::Abort => return Ok(()),
                         StateOperation::Commit { epoch_id } => {
                             return replicated_state
                                 .commit(epoch_id)
@@ -125,6 +126,7 @@ enum StateOperation {
         access_key_prefix: OwnedStorageKeyWithSpace,
     },
     ComputeStateRoot,
+    Abort,
     Commit {
         epoch_id: EpochId,
     },
@@ -140,6 +142,7 @@ impl StateOperation {
                 ..
             } => Some(access_key.as_storage_key()),
             StateOperation::ComputeStateRoot
+            | StateOperation::Abort
             | StateOperation::Commit { .. } => None,
         }
     }
@@ -334,10 +337,18 @@ impl<Main: StateTrait> StateTrait for ReplicatedState<Main> {
         self.state.get_state_root()
     }
 
+    fn set_expected_state_root(
+        &mut self, root: primitives::MerkleHash,
+    ) -> Result<()> {
+        self.state.set_expected_state_root(root)
+    }
+
     fn commit(&mut self, epoch_id: EpochId) -> Result<StateRootWithAuxInfo> {
         let r = self.state.commit(epoch_id);
-        self.replication_handler
-            .send_op(StateOperation::Commit { epoch_id });
+        self.replication_handler.send_op(match r {
+            Ok(_) => StateOperation::Commit { epoch_id },
+            Err(_) => StateOperation::Abort,
+        });
         // TODO(lpl): This can be probably delayed.
         self.replication_handler
             .thread_handle

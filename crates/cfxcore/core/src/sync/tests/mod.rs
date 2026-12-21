@@ -332,11 +332,44 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
             ));
         }
 
-        assert!(sync.verify_filled_block_bodies());
+        let state_sync =
+            super::state::SnapshotChunkSync::new(Default::default());
+        assert!(sync.complete_filling_block_bodies(&state_sync).unwrap());
+
+        // The rebuilt pivot has no trusted blame block yet. A local
+        // genesis can proceed, but a checkpoint needing a manifest must wait.
+        assert!(sync.can_start_checkpoint());
+        data_man.set_cur_consensus_era_genesis_hash(
+            &genesis_block.hash(),
+            &good_hash,
+        );
+        sync.consensus.reset();
+        assert_eq!(sync.consensus.get_to_sync_epoch_id(), None);
+        assert!(!sync.can_start_checkpoint());
+        let sibling = make_block(genesis_block.hash(), 1, 100_000, 4);
+        let sibling_hash = sibling.hash();
+        data_man.insert_block_header(
+            sibling_hash,
+            Arc::new(sibling.block_header),
+            true,
+        );
+        sync.consensus.on_new_block(&sibling_hash);
+        assert_eq!(
+            sync.consensus.inner.read().epoch_hash(1),
+            Some(sibling_hash)
+        );
+        assert_eq!(sync.consensus.get_to_sync_epoch_id(), None);
+        sync.consensus.reset();
+        sync.consensus.on_new_block(&good_hash);
+        assert_eq!(sync.consensus.get_to_sync_epoch_id(), Some(good_hash));
+        assert!(sync
+            .consensus
+            .get_trusted_blame_block_for_snapshot(&good_hash)
+            .is_none());
+        assert!(!sync.can_start_checkpoint());
 
         let inner = sync.inner.read();
-        // The pivot must be replayed before the graph can be unlocked.
-        assert!(inner.locked_for_catchup);
+        assert!(!inner.locked_for_catchup);
         // Only graph ready blocks survive the promotion.
         assert!(inner.hash_to_arena_indices.contains_key(&good_hash));
         assert!(!inner.hash_to_arena_indices.contains_key(&bad_hash));

@@ -38,7 +38,7 @@ use network::{
     throttling::THROTTLING_SERVICE, Error as NetworkError, HandlerWorkType,
     NetworkContext, NetworkProtocolHandler, UpdateNodeOperation,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use primitives::{Block, BlockHeader, EpochId, SignedTransaction};
 use rand::{prelude::SliceRandom, Rng};
 use rlp::Rlp;
@@ -384,6 +384,8 @@ pub struct SynchronizationProtocolHandler {
     // state sync for any checkpoint
     #[ignore_malloc_size_of = "not used on archive nodes"]
     pub state_sync: Arc<SnapshotChunkSync>,
+    #[ignore_malloc_size_of = "shared client shutdown signal"]
+    exit: Arc<(Mutex<bool>, Condvar)>,
 
     /// The epoch id of the remotely synchronized state.
     /// This is always `None` for archive nodes.
@@ -444,6 +446,7 @@ impl SynchronizationProtocolHandler {
         initial_sync_phase: SyncPhaseType,
         sync_graph: SharedSynchronizationGraph,
         light_provider: Arc<LightProvider>, consensus: Arc<ConsensusGraph>,
+        exit: Arc<(Mutex<bool>, Condvar)>,
     ) -> Self {
         let sync_state = Arc::new(SynchronizationState::new(
             protocol_config.is_consortium,
@@ -484,9 +487,17 @@ impl SynchronizationProtocolHandler {
                 10000000000, // TODO: Set a better capacity.
             ),
             state_sync,
+            exit,
             synced_epoch_id: Default::default(),
             light_provider,
         }
+    }
+
+    pub(super) fn shutdown_with_error(&self, message: String) {
+        error!("{message}");
+        eprintln!("{message}");
+        *self.exit.0.lock() = true;
+        self.exit.1.notify_all();
     }
 
     pub fn node_type(&self) -> NodeType {
@@ -1619,6 +1630,9 @@ impl SynchronizationProtocolHandler {
     pub fn update_sync_phase(&self, io: &dyn NetworkContext) {
         match self.phase_manager_lock.try_lock() {
             Some(_pm_lock) => {
+                if *self.exit.0.lock() {
+                    return;
+                }
                 self.phase_manager.try_initialize(io, self);
                 loop {
                     // Allow multiple phase changes in one round.

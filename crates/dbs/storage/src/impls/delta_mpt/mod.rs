@@ -174,23 +174,16 @@ impl MultiVersionMerklePatriciaTrie {
         })
     }
 
-    /// Unlink a freshly committed, unpublished leaf during exclusive
-    /// recovery. Other versions can share the root and its trie nodes.
-    pub(super) fn discard_epoch(&self, epoch: &EpochId) -> Result<()> {
-        let mut batch = self.start_commit()?;
-        // A parent entry by itself denotes a committed empty trie.
-        for prefix in [b"db_key_for_epoch_id_".as_slice(), b"parent_epoch_id_"]
-        {
-            batch
-                .transaction
-                .delete(&[prefix, epoch.as_ref()].concat())?;
+    /// An interrupted commit may have stored this epoch before the
+    /// execution commitment. Only an identical replay may reuse it.
+    pub(super) fn already_committed(
+        &self, epoch: &EpochId, root: &MerkleHash,
+    ) -> Result<bool> {
+        match self.get_merkle_root_by_epoch_id(epoch)? {
+            None => Ok(false),
+            Some(stored) if stored == *root => Ok(true),
+            Some(_) => Err(Error::StateRootConflict(*epoch)),
         }
-        batch
-            .transaction
-            .commit(self.get_arc_db()?.db_ref().as_any())?;
-        self.root_node_by_epoch.write().remove(epoch);
-        self.parent_epoch_by_epoch.write().remove(epoch);
-        Ok(())
     }
 
     pub(super) fn state_root_committed(

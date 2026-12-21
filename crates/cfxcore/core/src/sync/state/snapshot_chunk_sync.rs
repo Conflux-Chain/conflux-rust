@@ -42,7 +42,6 @@ pub enum Status {
     DownloadingManifest(Instant),
     DownloadingChunks(Instant),
     Completed,
-    Invalid,
 }
 
 impl Default for Status {
@@ -64,7 +63,6 @@ impl Debug for Status {
                 format!("downloading chunks ({:?})", t.elapsed())
             }
             Status::Completed => "completed".into(),
-            Status::Invalid => "invalid".into(),
         };
 
         write!(f, "{}", status)
@@ -220,8 +218,8 @@ impl SnapshotChunkSync {
             let r = manifest_manager
                 .handle_snapshot_manifest_response(ctx, response, request)?;
             if let Some(related_data) = r {
-                // A fresh manifest is sufficient after a failed or interrupted
-                // replay.
+                // Check the local snapshot and its parent against the manifest
+                // after body validation, before replay.
                 let storage = ctx
                     .manager
                     .graph
@@ -229,11 +227,7 @@ impl SnapshotChunkSync {
                     .storage_manager
                     .get_storage_manager();
                 let id = related_data.snapshot_info.get_snapshot_epoch_id();
-                if storage.get_snapshot_info_at_epoch(id).is_some_and(|saved| {
-                    saved.merkle_root == related_data.snapshot_info.merkle_root
-                        && saved.height == related_data.snapshot_info.height
-                }) && storage.wait_for_snapshot(id, false, false)?.is_some()
-                {
+                if storage.wait_for_snapshot(id, false, false)?.is_some() {
                     info!("Reusing downloaded snapshot {:?}", id);
                     inner.related_data = Some(related_data);
                     inner.manifest_manager = None;
@@ -300,33 +294,93 @@ impl SnapshotChunkSync {
         Ok(())
     }
 
-    pub(crate) fn reset(&self) { *self.inner.write() = Inner::new(); }
-
     /// Called under the catch-up lock after body checks may have rebuilt the
     /// pivot.
     pub(crate) fn restore_execution_state(
         &self, graph: &crate::sync::SynchronizationGraph,
-    ) -> Option<Vec<H256>> {
-        if self.status() == Status::Inactive {
-            return Some(Vec::new()); // local checkpoint
+    ) -> Result<Vec<H256>, String> {
+        let checkpoint = graph
+            .consensus
+            .get_to_sync_epoch_id()
+            .ok_or("Stable checkpoint missing from rebuilt pivot")?;
+        let (status, data) = {
+            let mut inner = self.inner.write();
+            (inner.status, inner.related_data.take())
+        };
+        if status == Status::Inactive {
+            // Body checks can also change the last replay epoch.
+            if !graph.has_local_checkpoint(&checkpoint) {
+                return Err("Local checkpoint no longer complete".into());
+            }
+            return Ok(Vec::new());
         }
-        let data = self.inner.write().related_data.take()?;
+        let data = data.ok_or("Missing snapshot manifest")?;
         let mut epoch = *data.snapshot_info.get_snapshot_epoch_id();
-        if graph.consensus.get_to_sync_epoch_id() != epoch
+        if checkpoint != epoch
             || graph.consensus.get_trusted_blame_block_for_snapshot(&epoch)
                 != Some(data.trusted_blame_block)
         {
-            return None;
+            return Err("Snapshot checkpoint or trusted blame block changed \
+                        after body validation"
+                .into());
         }
         let db = &graph.data_man;
-        *db.storage_manager
-            .get_storage_manager()
-            .intermediate_trie_root_merkle
-            .write() =
-            Some(data.true_state_root_by_blame_info.state_root.delta_root);
-        let mut receipts = data.epoch_receipts.iter().peekable();
+        let storage = db.storage_manager.get_storage_manager();
+        // The first replayed epoch also needs the parent snapshot's root.
+        for expected in std::iter::once(&data.snapshot_info)
+            .chain(&data.parent_snapshot_info)
+        {
+            let id = expected.get_snapshot_epoch_id();
+            if !storage.get_snapshot_info_at_epoch(id).is_some_and(|saved| {
+                saved.height == expected.height
+                    && saved.merkle_root == expected.merkle_root
+                    && saved.parent_snapshot_epoch_id
+                        == expected.parent_snapshot_epoch_id
+            }) {
+                return Err(format!(
+                    "Missing or inconsistent snapshot metadata for {id:?}"
+                ));
+            }
+        }
+
+        // Check the entire window before changing any execution records.
+        let mut epochs = Vec::with_capacity(data.expected_state_roots.len());
         for (i, expected) in data.expected_state_roots.iter().rev().enumerate()
         {
+            let height = data
+                .snapshot_info
+                .height
+                .checked_add(REWARD_EPOCH_COUNT - i as u64)
+                .ok_or("Replay height overflow")?;
+            let replay_epoch = graph
+                .consensus
+                .get_hash_from_epoch_number(EpochNumber::Number(height))
+                .map_err(|_| {
+                    format!("Missing pivot block at height {height}")
+                })?;
+            let commitment = db
+                .db_manager
+                .epoch_execution_commitment_from_db(&replay_epoch);
+            if let Some(committed) = &commitment {
+                if committed.state_root_with_aux_info.aux_info.state_root_hash
+                    != *expected
+                {
+                    return Err(format!(
+                        "Conflicting local state at height {height} ({replay_epoch:?})"
+                    ));
+                }
+            }
+            epochs.push((epoch, commitment.is_some()));
+            let header = db
+                .block_header_by_hash(&epoch)
+                .ok_or_else(|| format!("Missing local header {epoch:?}"))?;
+            epoch = *header.parent_hash();
+        }
+
+        *storage.intermediate_trie_root_merkle.write() =
+            Some(data.true_state_root_by_blame_info.state_root.delta_root);
+        let mut receipts = data.epoch_receipts.into_iter().peekable();
+        for (i, (epoch, committed)) in epochs.into_iter().enumerate() {
             let pos = data.blame_vec_offset + i;
             // As before, only S has usable state aux info.
             db.insert_epoch_execution_commitment(
@@ -335,44 +389,16 @@ impl SnapshotChunkSync {
                 data.receipt_blame_vec[pos],
                 data.bloom_blame_vec[pos],
             );
-            // A fresh sync has no commitment for the replay epoch. On
-            // retry, keep the local receipts for epochs already verified.
-            let height = data
-                .snapshot_info
-                .height
-                .checked_add(REWARD_EPOCH_COUNT - i as u64)?;
-            let replay_epoch = graph
-                .consensus
-                .get_hash_from_epoch_number(EpochNumber::Number(height))
-                .ok()?;
-            let commitment = db
-                .db_manager
-                .epoch_execution_commitment_from_db(&replay_epoch);
-            if let Some(committed) = &commitment {
-                if committed.state_root_with_aux_info.aux_info.state_root_hash
-                    != *expected
-                {
-                    error!("Checkpoint recovery stopped: conflicting local state at {}", height);
-                    self.inner.write().status = Status::Invalid;
-                    return None;
-                }
-            }
             while let Some((hash, _, result)) =
                 receipts.next_if(|(_, id, _)| *id == epoch)
             {
-                if commitment.is_none() {
-                    db.remove_block_result(hash, true);
-                    db.insert_block_execution_result(
-                        *hash,
-                        epoch,
-                        result.clone(),
-                        true,
-                    );
+                if !committed {
+                    db.remove_block_result(&hash, true);
+                    db.insert_block_execution_result(hash, epoch, result, true);
                 }
             }
-            epoch = *db.block_header_by_hash(&epoch)?.parent_hash();
         }
-        Some(data.expected_state_roots)
+        Ok(data.expected_state_roots)
     }
 
     /// TODO Handling manifest requesting separately
@@ -570,6 +596,7 @@ impl SnapshotChunkSync {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct StateSyncConfiguration {
     pub max_downloading_chunks: usize,
     pub candidate_request_timeout: Duration,

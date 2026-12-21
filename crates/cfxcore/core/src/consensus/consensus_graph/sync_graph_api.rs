@@ -109,7 +109,7 @@ impl ConsensusGraph {
     }
 
     /// Return the epoch that we are going to sync the state
-    pub fn get_to_sync_epoch_id(&self) -> EpochId {
+    pub fn get_to_sync_epoch_id(&self) -> Option<EpochId> {
         self.inner.read().get_to_sync_epoch_id()
     }
 
@@ -187,18 +187,16 @@ impl ConsensusGraph {
     /// on_new_block().
     pub(crate) fn construct_pivot_state(
         &self, expected_state_roots: &[H256],
-    ) -> bool {
+    ) -> Result<(), String> {
         let inner = &mut *self.inner.write();
         inner.recover_state_valid();
-        if !self.new_block_handler.construct_pivot_state(
+        self.new_block_handler.construct_pivot_state(
             inner,
             &self.confirmation_meter,
             expected_state_roots,
-        ) {
-            return false;
-        }
+        )?;
         inner.finish_block_recovery();
-        true
+        Ok(())
     }
 
     /// Compute the expected difficulty of a new block given its parent

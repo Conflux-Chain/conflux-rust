@@ -24,6 +24,7 @@ pub struct State {
     height: Option<u64>,
     owned_node_set: Option<OwnedNodeSet>,
     dirty: bool,
+    expected_state_root: Option<MerkleHash>,
 
     /// Children merkle hashes. Only used for committing and computing
     /// merkle root. It will be cleared after being committed.
@@ -59,6 +60,7 @@ impl State {
             height: state_trees.maybe_height,
             owned_node_set: Some(Default::default()),
             dirty: false,
+            expected_state_root: None,
             children_merkle_map: ChildrenMerkleMap::new(),
             parent_epoch_id: state_trees.parent_epoch_id,
             recover_mpt_during_construct_pivot_state: construct_pivot_state,
@@ -333,11 +335,24 @@ impl StateTrait for State {
         Ok(self.state_root(self.state_root_check()?))
     }
 
+    fn set_expected_state_root(&mut self, root: MerkleHash) -> Result<()> {
+        self.expected_state_root = Some(root);
+        Ok(())
+    }
+
     // TODO(yz): replace coarse lock with a queue.
     fn commit(&mut self, epoch_id: EpochId) -> Result<StateRootWithAuxInfo> {
         self.ensure_temp_slab_for_db_load();
 
         let merkle_root = self.state_root_check()?;
+        let root = self.state_root(merkle_root);
+        if self
+            .expected_state_root
+            .is_some_and(|expected| expected != root.aux_info.state_root_hash)
+        {
+            self.revert();
+            return Err(Error::StateRootMismatch);
+        }
 
         // TODO(yz): Think about leaving these node dirty and only commit when
         // the dirty node is removed from cache.
@@ -382,7 +397,7 @@ impl StateTrait for State {
             )?;
         }
 
-        Ok(self.state_root(merkle_root))
+        Ok(root)
     }
 }
 
@@ -634,22 +649,7 @@ impl State {
     fn do_db_commit(
         &mut self, epoch_id: EpochId, merkle_root: &MerkleHash,
     ) -> Result<()> {
-        let maybe_existing_merkle_root =
-            self.delta_trie.get_merkle_root_by_epoch_id(&epoch_id)?;
-        if maybe_existing_merkle_root.is_some() {
-            // TODO This may happen for genesis when we restart
-            info!(
-                "Overwriting computed state for epoch {:?}, \
-                 committed merkle root {:?}, new merkle root {:?}",
-                epoch_id,
-                maybe_existing_merkle_root.unwrap(),
-                merkle_root
-            );
-            assert_eq!(
-                maybe_existing_merkle_root,
-                Some(*merkle_root),
-                "Overwriting computed state with a different merkle root."
-            );
+        if self.delta_trie.already_committed(&epoch_id, merkle_root)? {
             self.revert();
             return Ok(());
         }

@@ -25,6 +25,7 @@ pub fn run(
     if !*lock {
         exit_cond_var.1.wait(&mut lock);
     }
+    drop(lock);
 
     shutdown(this)
 }

@@ -707,18 +707,6 @@ impl StateManager {
         }
     }
 
-    /// Only for the unpublished tip of a snapshot replay. Resolve the
-    /// actual delta trie through the same snapshot fallback as a reader.
-    pub fn discard_unpublished_epoch(&self, index: StateIndex) -> Result<()> {
-        let trees = self
-            .get_state_trees(&index, false, false)?
-            .ok_or(Error::DeltaMPTEntryNotFound)?;
-        if let Some(single) = &self.single_mpt_storage_manager {
-            single.mpt.discard_epoch(&index.epoch_id)?;
-        }
-        trees.delta_trie.discard_epoch(&index.epoch_id)
-    }
-
     pub fn notify_genesis_hash(&self, genesis_hash: EpochId) {
         if let Some(single_mpt_manager) = &self.single_mpt_storage_manager {
             *single_mpt_manager.genesis_hash.lock() = genesis_hash;

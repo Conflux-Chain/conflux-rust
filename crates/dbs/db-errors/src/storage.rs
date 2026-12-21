@@ -54,6 +54,12 @@ pub enum Error {
     #[error("State commit called before computing Merkle hash.")]
     StateCommitWithoutMerkleHash,
 
+    #[error("State root does not match the expected root")]
+    StateRootMismatch,
+
+    #[error("Stored trie conflicts with the computed state for epoch {0:?}")]
+    StateRootConflict(primitives::EpochId),
+
     #[error("Not allowed to operate on an readonly empty db.")]
     DbNotExist,
 

@@ -3,58 +3,81 @@
 // See http://www.gnu.org/licenses/
 
 #[test]
-fn discard_unpublished_epoch_preserves_other_versions() {
-    let dir = format!("./conflux_unit_test_data_dir{}", rand::random::<u64>());
-    let mut config = crate::StorageConfiguration::new_default(&dir, 10, 20000);
-    config.enable_single_mpt_storage = true;
-    let db = FakeStateManager {
-        state_manager: Some(Arc::new(StateManager::new(config).unwrap())),
-        data_dir: dir,
-    };
-    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
-    let commit = |id, value: u8| {
-        let mut state = db.get_state_for_genesis_write();
-        state.set(key, vec![value].into()).unwrap();
-        state.compute_state_root().unwrap();
-        state.commit(id).unwrap()
-    };
-    let good = H256::repeat_byte(1);
-    let retry = H256::repeat_byte(2);
-    let original = commit(good, 1);
-    let rejected = commit(retry, 1);
-    assert_eq!(original.state_root, rejected.state_root);
-    let index = StateIndex::new_for_readonly(&retry, &rejected);
-    db.discard_unpublished_epoch(index).unwrap();
-    let read = |epoch| {
-        db.get_state_trees(
-            &StateIndex::new_for_test_only_delta_mpt(&epoch),
-            false,
-            false,
-        )
-        .unwrap()
-    };
-    assert!(read(retry).is_none());
-    assert!(read(good).is_some());
-    assert_ne!(commit(retry, 2).state_root, rejected.state_root);
+fn verified_commit_rejects_before_writing() {
+    check_verified_commit(new_state_manager_for_unit_test());
 }
 
 #[test]
-fn discard_unpublished_empty_epoch() {
-    let db = new_state_manager_for_unit_test();
+fn verified_commit_rejects_before_replication() {
+    let dir = format!("./conflux_unit_test_data_dir{}", rand::random::<u64>());
+    let mut config = crate::StorageConfiguration::new_default(&dir, 10, 20000);
+    config.enable_single_mpt_storage = true;
+    check_verified_commit(FakeStateManager {
+        state_manager: Some(Arc::new(StateManager::new(config).unwrap())),
+        data_dir: dir,
+    });
+}
+
+fn check_verified_commit(db: FakeStateManager) {
+    use std::sync::atomic::Ordering;
+    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
     let epoch = H256::repeat_byte(1);
-    let mut state = db.get_state_for_genesis_write();
-    state.compute_state_root().unwrap();
-    let committed = state.commit(epoch).unwrap();
-    let index = || StateIndex::new_for_readonly(&epoch, &committed);
-    assert!(db
-        .get_state_trees(&index(), false, false)
-        .unwrap()
-        .is_some());
-    db.discard_unpublished_epoch(index()).unwrap();
-    assert!(db
-        .get_state_trees(&index(), false, false)
-        .unwrap()
-        .is_none());
+    let trie = db
+        .get_storage_manager_arc()
+        .get_delta_mpt(&primitives::NULL_EPOCH)
+        .unwrap();
+    let written = || db.number_committed_nodes.load(Ordering::Relaxed);
+    let allocated = || trie.get_node_memory_manager().get_allocator().len();
+    let before = written();
+    let initial_nodes = allocated();
+    for value in 0..8u8 {
+        let mut state = db.get_state_for_genesis_write();
+        if value != 0 {
+            state.set(key, vec![value].into()).unwrap();
+        }
+        let root = state.compute_state_root().unwrap();
+        // The delta root alone must not pass the full state root check.
+        state
+            .set_expected_state_root(root.state_root.delta_root)
+            .unwrap();
+        assert!(matches!(
+            state.commit(epoch),
+            Err(crate::Error::StateRootMismatch)
+        ));
+        drop(state);
+        assert!(trie.get_root_node_ref_by_epoch(&epoch).unwrap().is_none());
+        assert!(trie
+            .get_root_node_ref(&root.state_root.delta_root)
+            .unwrap()
+            .is_none());
+        assert!(trie.get_parent_epoch(&epoch).unwrap().is_none());
+        // Includes the SingleMpt fallback when replication is enabled.
+        let index = StateIndex::new_for_test_only_delta_mpt(&epoch);
+        assert!(db
+            .get_state_no_commit(index, false, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(written(), before);
+        assert_eq!(allocated(), initial_nodes);
+    }
+
+    // Retry with a different trie. A restart after an accepted trie commit
+    // must be idempotent, and an older conflicting version must survive.
+    let commit = |value: u8| {
+        let mut state = db.get_state_for_genesis_write();
+        state.set(key, vec![value].into()).unwrap();
+        let hash = state.compute_state_root().unwrap().aux_info.state_root_hash;
+        state.set_expected_state_root(hash).unwrap();
+        state.commit(epoch)
+    };
+    let saved = commit(10).unwrap();
+    let after = written();
+    assert!(after > before);
+    assert!(
+        matches!(commit(11), Err(crate::Error::StateRootConflict(id)) if id == epoch)
+    );
+    assert_eq!(commit(10).unwrap(), saved);
+    assert_eq!(written(), after);
 }
 
 #[test]

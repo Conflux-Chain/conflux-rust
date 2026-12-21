@@ -17,6 +17,7 @@ use crate::{
 use cfx_types::H256;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use network::{NetworkService, ProtocolId};
+use parking_lot::{Condvar, Mutex};
 use primitives::{transaction::SignedTransaction, Block};
 use std::sync::Arc;
 
@@ -36,7 +37,7 @@ impl SynchronizationService {
         protocol_config: ProtocolConfiguration,
         state_sync_config: StateSyncConfiguration,
         initial_sync_phase: SyncPhaseType, light_provider: Arc<LightProvider>,
-        consensus: Arc<ConsensusGraph>,
+        consensus: Arc<ConsensusGraph>, exit: Arc<(Mutex<bool>, Condvar)>,
     ) -> Self {
         let sync_handler = Arc::new(SynchronizationProtocolHandler::new(
             node_type,
@@ -46,6 +47,7 @@ impl SynchronizationService {
             sync_graph.clone(),
             light_provider,
             consensus,
+            exit,
         ));
 
         assert_eq!(sync_handler.is_consortium(), sync_graph.is_consortium());

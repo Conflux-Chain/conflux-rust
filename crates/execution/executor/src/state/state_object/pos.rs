@@ -72,7 +72,8 @@ impl State {
         &mut self, address: &Address, interest: &U256,
     ) -> DbResult<()> {
         let address = address.with_native_space();
-        self.add_total_issued(*interest);
+        self.checked_add_total_issued(*interest)
+            .ok_or("PoS interest overflows total issuance")?;
         self.add_balance(&address, interest)?;
         self.write_account_or_new_lock(&address)?
             .record_interest_receive(interest);

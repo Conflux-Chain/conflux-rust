@@ -3415,19 +3415,12 @@ impl ConsensusGraphInner {
         )
     }
 
-    /// Return the epoch that we are going to sync the state
-    pub fn get_to_sync_epoch_id(&self) -> EpochId {
-        let height_to_sync = self.latest_snapshot_height();
-        // The height_to_sync is within the range of `self.pivit_chain`.
-        let epoch_to_sync = self.arena
-            [self.pivot_chain[self.height_to_pivot_index(height_to_sync)]]
-        .hash;
-        epoch_to_sync
+    /// Body recovery uses the stable block's subtree. During recovery the
+    /// pivot can be shorter or follow a different branch at that height.
+    pub fn get_to_sync_epoch_id(&self) -> Option<EpochId> {
+        self.epoch_hash(self.cur_era_stable_height)
+            .filter(|hash| *hash == self.cur_era_stable_block_hash)
     }
-
-    /// FIXME Use snapshot-related information when we can sync snapshot states.
-    /// Return the latest height that a snapshot should be available.
-    fn latest_snapshot_height(&self) -> u64 { self.cur_era_stable_height }
 
     fn collect_defer_blocks_missing_execution_commitments(
         &self, me: usize,
