@@ -3415,12 +3415,16 @@ impl ConsensusGraphInner {
         )
     }
 
-    /// Body recovery uses the stable block's subtree. During recovery the
-    /// pivot can be shorter or follow a different branch at that height.
+    /// Return the epoch that we are going to sync the state
     pub fn get_to_sync_epoch_id(&self) -> Option<EpochId> {
-        self.epoch_hash(self.cur_era_stable_height)
+        // A rebuilt pivot may be shorter or follow a different branch.
+        self.epoch_hash(self.latest_snapshot_height())
             .filter(|hash| *hash == self.cur_era_stable_block_hash)
     }
+
+    /// FIXME Use snapshot-related information when we can sync snapshot states.
+    /// Return the latest height that a snapshot should be available.
+    fn latest_snapshot_height(&self) -> u64 { self.cur_era_stable_height }
 
     fn collect_defer_blocks_missing_execution_commitments(
         &self, me: usize,

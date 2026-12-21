@@ -164,13 +164,6 @@ impl MultiVersionMerklePatriciaTrie {
 
     pub fn get_mpt_id(&self) -> DeltaMptId { self.mpt_id }
 
-    pub(super) fn free_owned_nodes(&self, nodes: &OwnedNodeSet) {
-        for mut node in nodes {
-            self.node_memory_manager
-                .free_owned_node(&mut node, self.mpt_id);
-        }
-    }
-
     pub fn start_commit(
         &self,
     ) -> Result<AtomicCommitTransaction<'_, Box<DeltaDbTransactionTraitObj>>>
@@ -179,18 +172,6 @@ impl MultiVersionMerklePatriciaTrie {
             info: self.commit_lock.lock(),
             transaction: self.get_arc_db()?.start_transaction_dyn(true)?,
         })
-    }
-
-    /// An interrupted commit may have stored this epoch before the
-    /// execution commitment. Only an identical replay may reuse it.
-    pub(super) fn already_committed(
-        &self, epoch: &EpochId, root: &MerkleHash,
-    ) -> Result<bool> {
-        match self.get_merkle_root_by_epoch_id(epoch)? {
-            None => Ok(false),
-            Some(stored) if stored == *root => Ok(true),
-            Some(_) => Err(Error::StateRootConflict(*epoch)),
-        }
     }
 
     pub(super) fn state_root_committed(

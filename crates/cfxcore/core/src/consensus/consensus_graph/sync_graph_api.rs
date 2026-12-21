@@ -189,6 +189,8 @@ impl ConsensusGraph {
         &self, expected_state_roots: &[H256],
     ) -> Result<(), String> {
         let inner = &mut *self.inner.write();
+        // Ensure that `state_valid` of the first valid block after
+        // cur_era_stable_genesis is set
         inner.recover_state_valid();
         self.new_block_handler.construct_pivot_state(
             inner,

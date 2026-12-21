@@ -2044,7 +2044,12 @@ impl ConsensusNewBlockHandler {
             let pivot_hash = inner.arena[pivot_arena_index].hash;
             let height = inner.arena[pivot_arena_index].height;
 
-            let compute_epoch = pivot_index >= start_compute_epoch_pivot_index;
+            let compute_epoch =
+                if pivot_index >= start_compute_epoch_pivot_index {
+                    true
+                } else {
+                    false
+                };
 
             if self
                 .data_man
@@ -2075,23 +2080,22 @@ impl ConsensusNewBlockHandler {
                     "compute epoch recovery flag {}",
                     recover_mpt_during_construct_pivot_state
                 );
-                self.executor
-                    .compute_epoch(
-                        EpochExecutionTask::new(
-                            pivot_arena_index,
-                            inner,
-                            reward_execution_info,
-                            true, /* on_local_pivot */
-                            true, /* force_recompute */
-                        ),
-                        None,
-                        recover_mpt_during_construct_pivot_state,
-                        expected_state_roots
-                            .get(pivot_index - start_pivot_index - 1),
-                    )
-                    .map_err(|err| {
-                        format!("Epoch {height} ({pivot_hash:?}): {err}")
-                    })?;
+                let result = self.executor.compute_epoch(
+                    EpochExecutionTask::new(
+                        pivot_arena_index,
+                        inner,
+                        reward_execution_info,
+                        true, /* on_local_pivot */
+                        true, /* force_recompute */
+                    ),
+                    None,
+                    recover_mpt_during_construct_pivot_state,
+                    expected_state_roots
+                        .get(pivot_index - start_pivot_index - 1),
+                );
+                result.map_err(|err| {
+                    format!("Epoch {height} ({pivot_hash:?}): {err}")
+                })?;
 
                 // Remove old-pivot state during start up to save disk,
                 // otherwise, all state will be keep till normal phase, this

@@ -1107,6 +1107,9 @@ impl ConsensusExecutionHandler {
             end_block_number,
         )?;
 
+        // TODO: PoW and PoS reward records precede the state root check.
+        // After a failed replay, RPC may return stale rewards until
+        // re-execution or, for PoW, full-node GC.
         let commit_result = state.commit(*epoch_hash, debug_record)?;
         if on_local_pivot {
             self.notify_txpool(&commit_result, epoch_hash);
@@ -1524,10 +1527,6 @@ impl ConsensusExecutionHandler {
                 ));
             }
             if on_local_pivot {
-                // TODO: Keep RPC from exposing stale PoW rewards after a
-                // failed replay. Re-execution replaces these records, but
-                // a restart from a later checkpoint may leave them visible
-                // until full-node GC reaches this epoch.
                 self.data_man.insert_block_reward_result(
                     block_hash,
                     epoch_later,

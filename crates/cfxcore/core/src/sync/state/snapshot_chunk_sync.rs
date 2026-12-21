@@ -42,6 +42,7 @@ pub enum Status {
     DownloadingManifest(Instant),
     DownloadingChunks(Instant),
     Completed,
+    Invalid,
 }
 
 impl Default for Status {
@@ -63,6 +64,7 @@ impl Debug for Status {
                 format!("downloading chunks ({:?})", t.elapsed())
             }
             Status::Completed => "completed".into(),
+            Status::Invalid => "invalid".into(),
         };
 
         write!(f, "{}", status)
@@ -294,6 +296,8 @@ impl SnapshotChunkSync {
 
         if let Some(chunk_manager) = &mut inner.chunk_manager {
             if chunk_manager.add_chunk(ctx, chunk_key, chunk)? {
+                // Only the phase changing thread consumes the manifest after
+                // completion.
                 inner.status = Status::Completed;
             }
         } else {
@@ -315,18 +319,19 @@ impl SnapshotChunkSync {
             .consensus
             .get_to_sync_epoch_id()
             .ok_or("Stable checkpoint missing from rebuilt pivot")?;
-        let (status, data) = {
-            let mut inner = self.inner.write();
-            (inner.status, inner.related_data.take())
-        };
-        if status == Status::Inactive {
+        if self.status() == Status::Inactive {
             // Body checks can also change the last replay epoch.
-            if !graph.has_local_checkpoint(&checkpoint) {
-                return Err("Local checkpoint no longer complete".into());
-            }
+            graph
+                .local_checkpoint(&checkpoint)
+                .ok_or("Local checkpoint no longer complete")?;
             return Ok(Vec::new());
         }
-        let data = data.ok_or("Missing snapshot manifest")?;
+        let data = self
+            .inner
+            .write()
+            .related_data
+            .take()
+            .ok_or("Missing snapshot manifest")?;
         let mut epoch = *data.snapshot_info.get_snapshot_epoch_id();
         if checkpoint != epoch
             || graph.consensus.get_trusted_blame_block_for_snapshot(&epoch)
@@ -355,14 +360,17 @@ impl SnapshotChunkSync {
             }
         }
 
-        // Check the entire window before changing any execution records.
+        // Check the whole window before changing any execution records.
+        // Receipts at S pay out at S+12, S-1 at S+11, and so on.
         let mut epochs = Vec::with_capacity(data.expected_state_roots.len());
-        for (i, expected) in data.expected_state_roots.iter().rev().enumerate()
-        {
-            let height = data
-                .snapshot_info
-                .height
-                .checked_add(REWARD_EPOCH_COUNT - i as u64)
+        let mut keep_receipts = HashSet::new();
+        for expected in data.expected_state_roots.iter().rev() {
+            let header = db
+                .block_header_by_hash(&epoch)
+                .ok_or_else(|| format!("Missing local header {epoch:?}"))?;
+            let height = header
+                .height()
+                .checked_add(REWARD_EPOCH_COUNT)
                 .ok_or("Replay height overflow")?;
             let replay_epoch = graph
                 .consensus
@@ -370,44 +378,38 @@ impl SnapshotChunkSync {
                 .map_err(|_| {
                     format!("Missing pivot block at height {height}")
                 })?;
-            let commitment = db
+            if let Some(committed) = db
                 .db_manager
-                .epoch_execution_commitment_from_db(&replay_epoch);
-            if let Some(committed) = &commitment {
+                .epoch_execution_commitment_from_db(&replay_epoch)
+            {
                 if committed.state_root_with_aux_info.aux_info.state_root_hash
                     != *expected
                 {
-                    return Err(format!(
-                        "Conflicting local state at height {height} ({replay_epoch:?})"
-                    ));
+                    return Err(format!("Conflicting local state at height {height} ({replay_epoch:?})"));
                 }
+                keep_receipts.insert(epoch);
             }
-            epochs.push((epoch, commitment.is_some()));
-            let header = db
-                .block_header_by_hash(&epoch)
-                .ok_or_else(|| format!("Missing local header {epoch:?}"))?;
+            epochs.push(epoch);
             epoch = *header.parent_hash();
         }
 
         *storage.intermediate_trie_root_merkle.write() =
             Some(data.true_state_root_by_blame_info.state_root.delta_root);
-        let mut receipts = data.epoch_receipts.into_iter().peekable();
-        for (i, (epoch, committed)) in epochs.into_iter().enumerate() {
-            let pos = data.blame_vec_offset + i;
-            // As before, only S has usable state aux info.
+        for (i, epoch) in (data.blame_vec_offset..).zip(epochs) {
+            // Only the snapshot epoch has usable state aux info.
             db.insert_epoch_execution_commitment(
                 epoch,
                 data.true_state_root_by_blame_info.clone(),
-                data.receipt_blame_vec[pos],
-                data.bloom_blame_vec[pos],
+                data.receipt_blame_vec[i],
+                data.bloom_blame_vec[i],
             );
-            while let Some((hash, _, result)) =
-                receipts.next_if(|(_, id, _)| *id == epoch)
-            {
-                if !committed {
-                    db.remove_block_result(&hash, true);
-                    db.insert_block_execution_result(hash, epoch, result, true);
-                }
+        }
+        for (block_hash, epoch_hash, receipts) in data.epoch_receipts {
+            if !keep_receipts.contains(&epoch_hash) {
+                db.remove_block_result(&block_hash, true);
+                db.insert_block_execution_result(
+                    block_hash, epoch_hash, receipts, true,
+                );
             }
         }
         Ok(data.expected_state_roots)

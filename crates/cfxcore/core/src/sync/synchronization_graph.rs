@@ -14,6 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use cfx_internal_common::EpochExecutionCommitment;
 use cfx_parameters::consensus_internal::{
     ELASTICITY_MULTIPLIER, REWARD_EPOCH_COUNT,
 };
@@ -1996,39 +1997,32 @@ impl SynchronizationGraph {
         self.consensus
             .get_trusted_blame_block_for_snapshot(&checkpoint)
             .is_some()
-            || self.has_local_checkpoint(&checkpoint)
+            || self.local_checkpoint(&checkpoint).is_some()
     }
 
-    /// Trust completed replays across upgrades. An interrupted import still
-    /// needs the manifest until the last reward epoch on this pivot commits.
-    pub(crate) fn has_local_checkpoint(&self, checkpoint: &H256) -> bool {
+    /// The last reward epoch's commitment marks a completed import.
+    /// We trust completed imports even from clients without replay checks.
+    pub(crate) fn local_checkpoint(
+        &self, checkpoint: &H256,
+    ) -> Option<EpochExecutionCommitment> {
         let db = &self.data_man.db_manager;
-        let Some(record) = db.epoch_execution_commitment_from_db(checkpoint)
-        else {
-            return false;
-        };
-        // An imported snapshot points to itself. A locally executed epoch
-        // references an earlier snapshot.
-        if *checkpoint == self.data_man.true_genesis.hash()
-            || record.state_root_with_aux_info.aux_info.snapshot_epoch_id
-                != *checkpoint
+        let record = db.epoch_execution_commitment_from_db(checkpoint)?;
+        // Only an imported snapshot points to itself, except for genesis.
+        if *checkpoint != self.data_man.true_genesis.hash()
+            && record.state_root_with_aux_info.aux_info.snapshot_epoch_id
+                == *checkpoint
         {
-            return true;
+            let height = self
+                .data_man
+                .block_height_by_hash(checkpoint)?
+                .checked_add(REWARD_EPOCH_COUNT)?;
+            let last = self
+                .consensus
+                .get_hash_from_epoch_number(EpochNumber::Number(height))
+                .ok()?;
+            db.epoch_execution_commitment_from_db(&last)?;
         }
-        let Some(height) = self
-            .data_man
-            .block_height_by_hash(checkpoint)
-            .and_then(|h| h.checked_add(REWARD_EPOCH_COUNT))
-        else {
-            return false;
-        };
-        let Ok(last) = self
-            .consensus
-            .get_hash_from_epoch_number(EpochNumber::Number(height))
-        else {
-            return false;
-        };
-        db.epoch_execution_commitment_from_db(&last).is_some()
+        Some(record)
     }
 
     pub fn is_fill_block_completed(&self) -> bool {
