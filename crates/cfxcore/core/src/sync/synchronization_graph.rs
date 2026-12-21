@@ -167,9 +167,8 @@ pub struct SynchronizationGraphInner {
     /// `CatchUpRecoverBlockFromDB`, `CatchUpSyncBlock`, and `Normal`.
     pub not_ready_blocks_frontier: UnreadyBlockFrontier,
 
-    /// This includes the blocks whose parent and referees are all ready, and
-    /// only pos_reference has not been ready (pos_reference not committed
-    /// or its pivot decision is not ready).
+    /// Blocks waiting for their PoS reference, its pivot decision or
+    /// committed PoS data for a parent or referee.
     pub pos_not_ready_blocks_frontier: HashSet<usize>,
     pub old_era_blocks_frontier: VecDeque<usize>,
     pub old_era_blocks_frontier_set: HashSet<usize>,
@@ -698,9 +697,14 @@ impl SynchronizationGraphInner {
         )
     }
 
+    /// Return Ok(false) while dependencies are pending. Only a definitive
+    /// validation error should cause the block to be marked invalid.
     fn verify_header_graph_ready_block(
-        &self, index: usize,
-    ) -> Result<(), Error> {
+        &mut self, index: usize, verify_context: bool,
+    ) -> Result<bool, Error> {
+        if !self.new_to_be_header_graph_ready(index) {
+            return Ok(false);
+        }
         let epoch = self.arena[index].block_header.height();
         let (
             parent_height,
@@ -710,13 +714,15 @@ impl SynchronizationGraphInner {
             predecessor_pos_references,
         ) = self.get_parent_and_referee_info(index);
 
-        // Verify the height and epoch numbers are correct
-        if parent_height + 1 != epoch {
-            warn!("Invalid height. mine {}, parent {}", epoch, parent_height);
-            return Err(From::from(BlockError::InvalidHeight(Mismatch {
-                expected: parent_height + 1,
+        // Even local headers must use the height implied by their parent.
+        if parent_height.checked_add(1) != Some(epoch) {
+            bail!(BlockError::InvalidHeight(Mismatch {
+                expected: parent_height.saturating_add(1),
                 found: epoch,
-            })));
+            }));
+        }
+        if !verify_context {
+            return Ok(true);
         }
 
         // Verify the timestamp being correctly set.
@@ -848,15 +854,20 @@ impl SynchronizationGraphInner {
                     pred_pos_ref_list.push(pos_ref);
                 }
             }
-            if !self
-                .pos_verifier
-                .verify_against_predecessors(pos_reference, &pred_pos_ref_list)
-            {
-                bail!(BlockError::InvalidPosReference);
+            match self.pos_verifier.try_verify_against_predecessors(
+                pos_reference,
+                &pred_pos_ref_list,
+            ) {
+                None => {
+                    self.pos_not_ready_blocks_frontier.insert(index);
+                    return Ok(false);
+                }
+                Some(false) => bail!(BlockError::InvalidPosReference),
+                Some(true) => {}
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     fn verify_graph_ready_block(
@@ -1406,12 +1417,11 @@ impl SynchronizationGraph {
                 .any(|referee| self.data_man.verified_invalid(referee).0)
     }
 
-    /// subroutine called by `insert_block_header` and `remove_expire_blocks`
+    /// Propagate header readiness after insertion or a PoS dependency update.
     fn propagate_header_graph_status(
         &self, inner: &mut SynchronizationGraphInner,
-        frontier_index_list: Vec<usize>, need_to_verify: bool,
-        header_index_to_insert: usize, insert_to_consensus: bool,
-        persistent: bool,
+        header_index_to_insert: usize, need_to_verify: bool,
+        insert_to_consensus: bool, persistent: bool,
     ) -> (HashSet<usize>, Vec<H256>) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1419,13 +1429,9 @@ impl SynchronizationGraph {
             .as_secs();
         let mut need_to_relay: Vec<H256> = Vec::new();
         let mut invalid_set: HashSet<usize> = HashSet::new();
-        let mut queue = VecDeque::new();
-
-        for index in frontier_index_list {
-            if inner.arena[index].graph_status == BLOCK_INVALID {
-                invalid_set.insert(index);
-            }
-            queue.push_back(index);
+        let mut queue = VecDeque::from([header_index_to_insert]);
+        if inner.arena[header_index_to_insert].graph_status == BLOCK_INVALID {
+            invalid_set.insert(header_index_to_insert);
         }
 
         while let Some(index) = queue.pop_front() {
@@ -1435,19 +1441,20 @@ impl SynchronizationGraph {
                     &mut invalid_set,
                     index,
                 );
-            } else if inner.new_to_be_header_graph_ready(index) {
-                inner.arena[index].graph_status = BLOCK_HEADER_GRAPH_READY;
-                inner.arena[index].last_update_timestamp = now;
-                debug!("BlockIndex {} parent_index {} hash {:?} is header graph ready", index,
-                           inner.arena[index].parent, inner.arena[index].block_header.hash());
-
-                let r = inner.verify_header_graph_ready_block(index);
-
-                if need_to_verify && r.is_err() {
+                continue;
+            }
+            // Only the locally supplied header can skip the remaining
+            // contextual checks. Its descendants must pass their own checks.
+            let verify_context =
+                need_to_verify || index != header_index_to_insert;
+            let ready = match inner
+                .verify_header_graph_ready_block(index, verify_context)
+            {
+                Ok(ready) => ready,
+                Err(e) => {
                     warn!(
-                        "Invalid header_arc! inserted_header={:?} err={:?}",
-                        inner.arena[index].block_header.clone(),
-                        r
+                        "Invalid header! inserted_header={:?} err={:?}",
+                        inner.arena[index].block_header, e
                     );
                     invalid_set.insert(index);
                     inner.arena[index].graph_status = BLOCK_INVALID;
@@ -1458,6 +1465,12 @@ impl SynchronizationGraph {
                     );
                     continue;
                 }
+            };
+            if ready {
+                inner.arena[index].graph_status = BLOCK_HEADER_GRAPH_READY;
+                inner.arena[index].last_update_timestamp = now;
+                debug!("BlockIndex {} parent_index {} hash {:?} is header graph ready", index,
+                           inner.arena[index].parent, inner.arena[index].block_header.hash());
 
                 // Maintain `old_era_blocks_frontier` for future garbage
                 // collection after making a checkpoint.
@@ -1664,9 +1677,8 @@ impl SynchronizationGraph {
         // Start to pass influence to descendants
         let (invalid_set, need_to_relay) = self.propagate_header_graph_status(
             inner,
-            vec![me],
-            need_to_verify,
             me,
+            need_to_verify,
             insert_to_consensus,
             persistent,
         );
@@ -1736,7 +1748,7 @@ impl SynchronizationGraph {
         }
     }
 
-    /// subroutine called by `insert_block` and `remove_expire_blocks`
+    /// Propagate full block readiness or invalidate dependent blocks.
     fn propagate_graph_status(
         &self, inner: &mut SynchronizationGraphInner,
         frontier_index_list: Vec<usize>,
@@ -1758,6 +1770,20 @@ impl SynchronizationGraph {
                     index,
                 );
             } else if inner.new_to_be_block_graph_ready(index) {
+                // A PoS dependency can become ready between header and body
+                // arrival. Finish the pending header checks on this event.
+                if inner.arena[index].graph_status == BLOCK_HEADER_ONLY {
+                    let (invalid_headers, _) = self
+                        .propagate_header_graph_status(
+                            inner, index, true,  /* need_to_verify */
+                            false, /* insert_to_consensus */
+                            false, /* header already stored */
+                        );
+                    invalid_set.extend(invalid_headers);
+                }
+                if inner.arena[index].graph_status != BLOCK_HEADER_GRAPH_READY {
+                    continue;
+                }
                 let verify_result = inner
                     .verify_graph_ready_block(index, &self.verification_config);
                 if verify_result.is_err() {
@@ -2098,10 +2124,7 @@ impl SynchronizationGraph {
         true
     }
 
-    /// TODO(lpl): Only triggered when pos commits new blocks?
-    /// Check if not_ready_frontier blocks become ready now.
-    /// Blocks that are not ready because of missing pos references only become
-    /// ready here.
+    /// Retry headers and full blocks still waiting for PoS dependencies.
     pub fn check_not_ready_frontier(&self, header_only: bool) {
         debug!("check_not_ready_frontier starts");
         let mut inner = self.inner.write();
@@ -2110,45 +2133,36 @@ impl SynchronizationGraph {
             // `CatchUpFillBlockBodyPhase`.
             return;
         }
-        if header_only {
-            for b in inner.pos_not_ready_blocks_frontier.clone() {
-                debug!(
-                    "check_not_ready_frontier: check {:?}",
-                    inner.arena[b].block_header.hash()
+        for b in inner.pos_not_ready_blocks_frontier.clone() {
+            // Propagation from an earlier entry may have removed this one.
+            if !inner.pos_not_ready_blocks_frontier.contains(&b) {
+                continue;
+            }
+            debug!(
+                "check_not_ready_frontier: check {:?}",
+                inner.arena[b].block_header.hash()
+            );
+            if inner.new_to_be_header_graph_ready(b) {
+                let (invalid_set, _) = self.propagate_header_graph_status(
+                    &mut inner,
+                    b,
+                    true, /* need_to_verify */
+                    header_only,
+                    false, /* header already stored */
                 );
-                if inner.new_to_be_header_graph_ready(b) {
-                    self.propagate_header_graph_status(
-                        &mut *inner,
-                        vec![b],
-                        true, /* need_to_verify */
-                        b,
-                        true, /* insert_to_consensus */
-                        true, /* persistent */
-                    );
+                inner.process_invalid_blocks(&invalid_set);
+                if invalid_set.contains(&b) {
+                    continue;
                 }
             }
-        } else {
-            for b in inner.pos_not_ready_blocks_frontier.clone() {
-                debug!(
-                    "check_not_ready_frontier: check {:?}",
-                    inner.arena[b].block_header.hash()
-                );
-                if inner.new_to_be_header_graph_ready(b) {
-                    self.propagate_header_graph_status(
-                        &mut *inner,
-                        vec![b],
-                        true, /* need_to_verify */
-                        b,
-                        false, /* insert_to_consensus */
-                        true,  /* persistent */
-                    );
-                }
-                // This will not introduce new invalid blocks, so we do not need
-                // to process the return value.
-                if inner.new_to_be_block_graph_ready(b) {
-                    debug!("new graph ready found");
-                    self.propagate_graph_status(&mut *inner, vec![b]);
-                }
+            if !header_only
+                && inner.arena[b].graph_status == BLOCK_HEADER_GRAPH_READY
+                && inner.arena[b].block_ready
+                && inner.new_to_be_block_graph_ready(b)
+            {
+                let invalid_set =
+                    self.propagate_graph_status(&mut inner, vec![b]);
+                inner.process_invalid_blocks(&invalid_set);
             }
         }
     }
