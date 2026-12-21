@@ -387,13 +387,14 @@ impl StateTrait for State {
             // TODO: use a better criteria and put it in consensus maybe.
             let snapshot_height = self.height.clone().unwrap()
                 - self.delta_trie_height.unwrap() as u64;
-            self.manager.check_make_snapshot(
+            let result = self.manager.check_make_snapshot(
                 self.maybe_intermediate_trie.clone(),
                 self.intermediate_trie_root.clone(),
                 &self.intermediate_epoch_id,
                 snapshot_height,
                 self.recover_mpt_during_construct_pivot_state,
-            )?;
+            );
+            result.map_err(|err| Error::SnapshotAfterCommit(Box::new(err)))?;
         }
 
         Ok(root)

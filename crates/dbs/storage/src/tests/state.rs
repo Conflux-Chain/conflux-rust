@@ -8,6 +8,49 @@ fn verified_commit_rejects_before_writing() {
 }
 
 #[test]
+fn verified_commit_preserves_replica_on_snapshot_error() {
+    use crate::impls::{
+        replicated_state::ReplicatedState,
+        storage_manager::single_mpt_storage_manager::SingleMptStorageManager,
+    };
+    let db = new_state_manager_for_unit_test();
+    let parent = H256::repeat_byte(1);
+    let mut genesis = db.get_state_for_genesis_write();
+    genesis.compute_state_root().unwrap();
+    genesis.commit(parent).unwrap();
+    let index = StateIndex::new_for_test_only_delta_mpt(&parent);
+    let mut trees = db.get_state_trees(&index, false, true).unwrap().unwrap();
+    let primary = trees.delta_trie.clone();
+    // Missing ancestry fails snapshot scheduling after the primary commit.
+    trees.maybe_intermediate_trie = Some(trees.delta_trie.clone());
+    trees.intermediate_epoch_id = H256::repeat_byte(9);
+    trees.maybe_height = Some(14);
+    trees.maybe_delta_trie_height = Some(4);
+    let dir = std::path::Path::new(&db.data_dir).join("single_mpt");
+    let replica =
+        SingleMptStorageManager::new_arc(dir, None, 0, 1000, 20000, 1000);
+    let mut state = ReplicatedState::new(
+        State::new(Arc::clone(&db), trees, false),
+        replica.get_state_for_genesis().unwrap(),
+        None,
+    );
+    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
+    state.set(key, vec![1].into()).unwrap();
+    state.compute_state_root().unwrap();
+    let epoch = H256::repeat_byte(2);
+    assert!(matches!(
+        state.commit(epoch),
+        Err(crate::Error::SnapshotAfterCommit(_))
+    ));
+    assert!(primary
+        .get_root_node_ref_by_epoch(&epoch)
+        .unwrap()
+        .is_some());
+    let saved = replica.get_state_by_epoch(epoch).unwrap().unwrap();
+    assert_eq!(saved.get(key).unwrap().as_deref(), Some(&[1][..]));
+}
+
+#[test]
 fn verified_commit_rejects_before_replication() {
     let dir = format!("./conflux_unit_test_data_dir{}", rand::random::<u64>());
     let mut config = crate::StorageConfiguration::new_default(&dir, 10, 20000);

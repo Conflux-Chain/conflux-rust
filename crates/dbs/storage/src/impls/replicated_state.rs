@@ -351,7 +351,9 @@ impl<Main: StateTrait> StateTrait for ReplicatedState<Main> {
             .ok_or("Replication already finished")?;
         let r = self.state.commit(epoch_id);
         self.replication_handler.send_op(match r {
-            Ok(_) => StateOperation::Commit { epoch_id },
+            Ok(_) | Err(Error::SnapshotAfterCommit(_)) => {
+                StateOperation::Commit { epoch_id }
+            }
             Err(_) => StateOperation::Abort,
         });
         // TODO(lpl): This can be probably delayed.
