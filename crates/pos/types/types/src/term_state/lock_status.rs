@@ -172,8 +172,15 @@ impl NodeLockStatus {
         }
 
         if self.force_retired.map_or(false, |retire_view| {
+            // Gate on the callback view so retirements crossing activation
+            // expire with the delay used to schedule their only callback.
+            let delay_view = if POS_STATE_CONFIG.out_queue_fix_active(view) {
+                retire_view
+            } else {
+                view
+            };
             view >= retire_view
-                + POS_STATE_CONFIG.force_retired_locked_views(view)
+                + POS_STATE_CONFIG.force_retired_locked_views(delay_view)
         }) {
             self.force_retired = None;
         }

@@ -32,6 +32,7 @@ pub struct PosStateConfig {
     cip156_transition_view: u64,
     cip156_dispute_locked_views: u64,
     cip173_transition_view: u64,
+    out_queue_fix_transition_view: u64,
 
     nonce_limit_transition_view: u64,
     max_nonce_per_account: u64,
@@ -46,6 +47,7 @@ pub trait PosStateConfigTrait {
     fn term_max_size(&self) -> usize;
     fn term_elected_size(&self) -> usize;
     fn in_queue_locked_views(&self, view: u64) -> u64;
+    fn out_queue_fix_active(&self, view: u64) -> bool;
     fn out_queue_locked_views(&self, view: u64) -> u64;
     fn force_retired_locked_views(&self, view: u64) -> u64;
 
@@ -77,7 +79,7 @@ impl PosStateConfig {
         cip136_transition_view: u64, cip136_in_queue_locked_views: u64,
         cip136_out_queue_locked_views: u64, cip136_round_per_term: u64,
         cip156_transition_view: u64, cip156_dispute_locked_views: u64,
-        cip173_transition_view: u64,
+        cip173_transition_view: u64, out_queue_fix_transition_view: u64,
     ) -> Self {
         let config = Self {
             round_per_term,
@@ -98,6 +100,7 @@ impl PosStateConfig {
             cip156_transition_view,
             cip156_dispute_locked_views,
             cip173_transition_view,
+            out_queue_fix_transition_view,
             nonce_limit_transition_view,
             max_nonce_per_account,
         };
@@ -186,9 +189,18 @@ impl PosStateConfigTrait for OnceCell<PosStateConfig> {
         }
     }
 
+    fn out_queue_fix_active(&self, view: u64) -> bool {
+        let conf = self.get().unwrap();
+        conf.out_queue_fix_transition_view != u64::MAX
+            && view >= conf.out_queue_fix_transition_view
+    }
+
     fn out_queue_locked_views(&self, view: u64) -> u64 {
         let conf = self.get().unwrap();
-        if view >= conf.fix_cip99_transition_view {
+        // Replay the original priority until the fix, even after CIP-136.
+        if self.out_queue_fix_active(view) {
+            conf.cip136_out_queue_locked_views
+        } else if view >= conf.fix_cip99_transition_view {
             conf.fix_cip99_out_queue_locked_views
         } else if view >= conf.cip99_transition_view
             && view < conf.cip136_transition_view
@@ -291,6 +303,7 @@ impl Default for PosStateConfig {
             cip156_transition_view: u64::MAX,
             cip156_dispute_locked_views: u64::MAX,
             cip173_transition_view: u64::MAX,
+            out_queue_fix_transition_view: u64::MAX,
             nonce_limit_transition_view: u64::MAX,
             max_nonce_per_account: u64::MAX,
         }

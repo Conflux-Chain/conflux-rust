@@ -1826,6 +1826,8 @@ mod tests {
     /// Epoch `n` is term `n - 1`, so this is the first epoch CIP-173 admits.
     const FIRST_EPOCH: u64 = 3;
     const DISPUTE_LOCK: u64 = 1000;
+    const FIX_CIP99: View = 3 * ROUND_PER_TERM;
+    const OUT_QUEUE_FIX: View = 5 * ROUND_PER_TERM + 10;
 
     fn install_config() {
         const M: u64 = u64::MAX;
@@ -1839,20 +1841,20 @@ mod tests {
                 M,
                 0,
                 0,
-                // fix_cip99_* is mainnet-only and absent from master's helper;
-                // M keeps it unscheduled so the test sees master's behaviour.
-                M,
-                0,
-                0,
-                M,
+                // As on mainnet, fix_cip99 shadows the longer CIP-136 delay.
+                FIX_CIP99,
+                IN_QUEUE_LOCKED_VIEWS,
+                4,
                 M,
                 M,
-                0,
-                0,
+                4 * ROUND_PER_TERM,
+                IN_QUEUE_LOCKED_VIEWS,
+                8,
                 ROUND_PER_TERM,
                 0,
                 DISPUTE_LOCK,
                 TRANSITION,
+                OUT_QUEUE_FIX,
             )
         });
     }
@@ -1890,6 +1892,65 @@ mod tests {
             .iter()
             .map(|item| item.view)
             .collect()
+    }
+
+    #[test]
+    fn retirement_uses_the_delay_when_the_exit_is_queued() {
+        install_config();
+        let mut status = NodeLockStatus::default();
+        let mut updates = Vec::new();
+        let view = OUT_QUEUE_FIX;
+        status.new_lock(0, 2, true, None, &mut updates);
+        status.new_lock(view - 2, 2, false, None, &mut updates);
+        let maturity = view - 2 + IN_QUEUE_LOCKED_VIEWS;
+
+        status.new_unlock(view - 1, 1, &mut updates);
+        status.new_unlock(view, 1, &mut updates);
+        status.new_unlock(view + 1, 2, &mut updates);
+        assert_eq!(updates, [maturity, view - 1 + 4, view + 8, maturity + 8]);
+        assert!(status.update(view - 1 + 4));
+        assert_eq!(status.unlocked_votes(), 1);
+    }
+
+    #[test]
+    fn historical_force_retirement_uses_the_delay_at_update() {
+        install_config();
+        let mut status = NodeLockStatus::default();
+        let retire = FIX_CIP99 - 1;
+        let mut updates = Vec::new();
+        status.force_retire(retire, &mut updates);
+        assert_eq!(updates, [retire + OUT_QUEUE_LOCKED_VIEWS]);
+
+        // Before the new fix, an intervening update uses the shorter delay.
+        status.update(retire + 4);
+        assert_eq!(status.force_retired(), None);
+    }
+
+    #[test]
+    fn force_retirement_expires_at_its_original_callback() {
+        let alice = keys_from_seed(1);
+        let view = OUT_QUEUE_FIX;
+        for (retire, delay) in [(view - 4, 4), (view - 1, 4), (view, 8)] {
+            let mut state = staked_state(&alice, retire, FIRST_EPOCH, 10);
+            state.force_retire_node(&alice.addr).unwrap();
+            let expiry = retire + delay;
+            // Pending stake exits later, so only the force-retirement
+            // callback can clear the flag at expiry.
+            assert_eq!(
+                exits_of(&state, &alice),
+                [expiry + IN_QUEUE_LOCKED_VIEWS]
+            );
+            while state.current_view < expiry {
+                assert_eq!(
+                    lock_status_of(&state, &alice).force_retired(),
+                    Some(retire)
+                );
+                state.next_view().unwrap();
+            }
+            assert_eq!(lock_status_of(&state, &alice).force_retired(), None);
+            state.update_voting_power(&alice.addr, 1).unwrap();
+            assert_eq!(lock_status_of(&state, &alice).available_votes(), 1);
+        }
     }
 
     #[test]
