@@ -45,7 +45,10 @@ use rlp::Rlp;
 use std::{
     cmp::{self, min},
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -386,6 +389,8 @@ pub struct SynchronizationProtocolHandler {
     pub state_sync: Arc<SnapshotChunkSync>,
     #[ignore_malloc_size_of = "shared client shutdown signal"]
     exit: Arc<(Mutex<bool>, Condvar)>,
+    #[ignore_malloc_size_of = "shared with the client"]
+    pub(super) sync_failed: Arc<AtomicBool>,
 
     /// The epoch id of the remotely synchronized state.
     /// This is always `None` for archive nodes.
@@ -488,12 +493,14 @@ impl SynchronizationProtocolHandler {
             ),
             state_sync,
             exit,
+            sync_failed: Default::default(),
             synced_epoch_id: Default::default(),
             light_provider,
         }
     }
 
     pub(super) fn shutdown_with_error(&self, message: String) {
+        self.sync_failed.store(true, Ordering::Release);
         error!("{message}");
         eprintln!("{message}");
         *self.exit.0.lock() = true;
