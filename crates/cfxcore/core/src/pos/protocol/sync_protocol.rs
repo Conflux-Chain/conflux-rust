@@ -680,9 +680,13 @@ pub(super) mod consensus_queue_tests {
         }
 
         fn send(
-            &self, _: &NodeId, _: Vec<u8>, _: ProtocolVersion,
-            _: ProtocolVersion, _: priority_send_queue::SendQueuePriority,
+            &self, _: &NodeId, expected: Option<&SessionId>, _: Vec<u8>,
+            _: ProtocolVersion, _: ProtocolVersion,
+            _: priority_send_queue::SendQueuePriority,
         ) -> Result<(), network::Error> {
+            if expected.is_some() && expected != self.session_id() {
+                return Err(network::Error::Expired);
+            }
             Ok(())
         }
 
@@ -753,6 +757,9 @@ pub(super) mod consensus_queue_tests {
 
     #[test]
     fn reconnect_ignores_old_frames_and_late_disconnects() {
+        use consensus_types::block_retrieval::{
+            BlockRetrievalResponse, BlockRetrievalStatus,
+        };
         let (task, mut rx) = ConsensusNetworkTask::new();
         let (mempool, mut events) = MempoolNetworkTask::new();
         let protocol = HotStuffSynchronizationProtocol::new(
@@ -796,26 +803,44 @@ pub(super) mod consensus_queue_tests {
                 .enqueue_consensus(msg)
                 .unwrap();
         };
+        let retrieve = |io, request_id| {
+            let req = block_request(request_id);
+            let len = bcs::to_bytes(&req).unwrap().len();
+            req.handle(&context(io, len)).unwrap();
+        };
+        let reply = || {
+            BlockRetrievalResponse::new(
+                BlockRetrievalStatus::IdNotFound,
+                vec![],
+            )
+        };
         let old = TestSession::connected();
         let current = TestSession::connected();
         let first = connect(&old, 1);
         enqueue(&old, 1);
+        retrieve(&old, 2);
         let second = connect(&current, 2);
         assert_ne!(first, second);
         assert!(rx.consensus_messages.next().now_or_never().is_none());
 
+        // A request already admitted before the reconnect keeps its original
+        // destination even when the new connection reuses its request ID.
+        let pending =
+            rx.block_retrieval.next().now_or_never().flatten().unwrap();
+        assert!(matches!(
+            pending.respond(&current, reply()),
+            Err(network::Error::Expired)
+        ));
         enqueue(&current, 2);
         enqueue(&old, 3);
         // A retrieval already decoding on the old connection must not
         // displace the new connection's pending request.
-        for (io, request_id) in [(&current, 2), (&old, 1)] {
-            let req = block_request(request_id);
-            let len = bcs::to_bytes(&req).unwrap().len();
-            req.handle(&context(io, len)).unwrap();
-        }
+        retrieve(&current, 2);
+        retrieve(&old, 1);
         let retrieval =
             rx.block_retrieval.next().now_or_never().flatten().unwrap();
         assert_eq!(retrieval.request_id, 2);
+        retrieval.respond(&current, reply()).unwrap();
         assert!(rx.block_retrieval.next().now_or_never().is_none());
         protocol.on_peer_disconnected(&old, &id);
         assert_eq!(

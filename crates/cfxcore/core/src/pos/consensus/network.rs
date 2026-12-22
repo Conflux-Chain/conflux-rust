@@ -25,7 +25,7 @@ use diem_types::{
     account_address::AccountAddress, epoch_change::EpochChangeProof,
     validator_verifier::ValidatorVerifier,
 };
-use network::node_table::NodeId;
+use network::{node_table::NodeId, SessionId};
 
 use crate::{
     message::RequestId,
@@ -69,6 +69,7 @@ pub enum ConsensusMsg {
 pub struct IncomingBlockRetrievalRequest {
     pub req: BlockRetrievalRequest,
     pub peer_id: NodeId,
+    pub session_id: SessionId,
     pub request_id: RequestId,
 }
 

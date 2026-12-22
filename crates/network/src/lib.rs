@@ -290,8 +290,9 @@ pub trait NetworkContext {
 
     fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool>;
 
+    /// A session-bound reply must never be redirected to a replacement socket.
     fn send(
-        &self, node_id: &NodeId, msg: Vec<u8>,
+        &self, node_id: &NodeId, session: Option<&SessionId>, msg: Vec<u8>,
         min_protocol_version: ProtocolVersion,
         version_valid_till: ProtocolVersion, priority: SendQueuePriority,
     ) -> Result<(), Error>;

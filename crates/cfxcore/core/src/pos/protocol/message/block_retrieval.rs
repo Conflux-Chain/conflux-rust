@@ -73,16 +73,17 @@ impl Handleable for BlockRetrievalRpcRequest {
             req.block_id(),
             self.request_id
         );
+        let session = ctx.io.session_id().ok_or(Error::UnknownPeer)?;
         let req_with_callback = IncomingBlockRetrievalRequest {
             req,
             peer_id: ctx.peer,
+            session_id: session.clone(),
             request_id: self.request_id,
         };
         // We only keep one pending retrieval with a LIFO style, so if an old
         // request is dropped, we respond with an empty response so the
         // sender does not need to wait for timeout.
         let (status_tx, mut status_rx) = oneshot::channel();
-        let session = ctx.io.session_id().ok_or(Error::UnknownPeer)?;
         ctx.manager
             .with_current_peer(&ctx.peer_hash, session, |_, account| {
                 ctx.manager
@@ -97,15 +98,32 @@ impl Handleable for BlockRetrievalRpcRequest {
             .transpose()?;
         if let Ok(Some(ElementStatus::Dropped(request))) = status_rx.try_recv()
         {
-            let response = BlockRetrievalRpcResponse {
-                request_id: request.request_id,
-                response: BlockRetrievalResponse::new(
+            request.respond(
+                ctx.io,
+                BlockRetrievalResponse::new(
                     BlockRetrievalStatus::IdNotFound,
                     vec![],
                 ),
-            };
-            response.send(ctx.io, &ctx.peer)?;
+            )?;
         }
         Ok(())
+    }
+}
+
+impl IncomingBlockRetrievalRequest {
+    pub(crate) fn respond(
+        &self, io: &dyn network::NetworkContext,
+        response: BlockRetrievalResponse,
+    ) -> Result<(), network::Error> {
+        BlockRetrievalRpcResponse {
+            request_id: self.request_id,
+            response,
+        }
+        .send_with_options(
+            io,
+            &self.peer_id,
+            Some(&self.session_id),
+            false,
+        )
     }
 }

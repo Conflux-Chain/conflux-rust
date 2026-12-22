@@ -1987,7 +1987,7 @@ impl<'a> NetworkContextTrait for NetworkContext<'a> {
 
     /// Message is sent through this method.
     fn send(
-        &self, node_id: &NodeId, msg: Vec<u8>,
+        &self, node_id: &NodeId, expected: Option<&SessionId>, msg: Vec<u8>,
         min_protocol_version: ProtocolVersion,
         version_valid_till: ProtocolVersion, priority: SendQueuePriority,
     ) -> Result<(), Error> {
@@ -2009,6 +2009,10 @@ impl<'a> NetworkContextTrait for NetworkContext<'a> {
         let session = self.network_service.sessions.get_by_id(node_id);
         trace!("Sending {} bytes to {}", msg.len(), node_id);
         if let Some(session) = session {
+            // Both immediate and delayed delivery use this exact session Arc.
+            if expected.is_some_and(|id| &session.read().session_id != id) {
+                return Err(Error::Expired);
+            }
             let latency =
                 self.network_service.delayed_queue.as_ref().and_then(|q| {
                     session
