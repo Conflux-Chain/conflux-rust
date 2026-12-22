@@ -1,8 +1,6 @@
 use crate::{
     sync::{
-        message::{
-            GetBlockHashesByEpoch, GetBlockHeaders, GetBlocks, KeyContainer,
-        },
+        message::{GetBlockHashesByEpoch, GetBlockHeaders, GetBlocks},
         request_manager::Request,
     },
     NodeType,
@@ -15,29 +13,29 @@ const DEFAULT_REQUEST_HEADER_BATCH_SIZE: usize = 100;
 const DEFAULT_REQUEST_BLOCK_BATCH_SIZE: usize = 50;
 const DEFAULT_REQUEST_EPOCH_BATCH_SIZE: usize = 10;
 
-/// Claim missing hashes once across all batches before scheduling any of them.
-pub(super) fn batch_missing_headers(
-    hashes: Vec<H256>, inflight: &KeyContainer,
-    mut submit: impl FnMut(GetBlockHeaders),
-) {
-    let mut request = GetBlockHeaders {
-        request_id: 0,
-        hashes,
+/// Submit one batch and return the remaining items with their keys reserved.
+pub(super) fn submit_initial_batch(
+    mut request: Box<dyn Request>,
+    submit: impl FnOnce(Box<dyn Request>) -> Result<(), Box<dyn Request>>,
+) -> Option<Box<dyn Request>> {
+    let limit = DEFAULT_REQUEST_HEADER_BATCH_SIZE;
+    let Some(headers) = request
+        .as_any_mut()
+        .downcast_mut::<GetBlockHeaders>()
+        .filter(|headers| headers.hashes.len() > limit)
+    else {
+        return submit(request).err();
     };
-    request.with_inflight(inflight);
-    if request.is_empty() {
-        return;
+
+    let first = GetBlockHeaders {
+        request_id: 0,
+        hashes: headers.hashes[..limit].to_vec(),
+    };
+    // A rejected batch must stay in the original request for retry.
+    if submit(Box::new(first)).is_ok() {
+        headers.hashes.drain(..limit);
     }
-    if request.hashes.len() <= DEFAULT_REQUEST_HEADER_BATCH_SIZE {
-        submit(request);
-        return;
-    }
-    for hashes in request.hashes.chunks(DEFAULT_REQUEST_HEADER_BATCH_SIZE) {
-        submit(GetBlockHeaders {
-            request_id: 0,
-            hashes: hashes.to_vec(),
-        });
-    }
+    Some(request)
 }
 
 /// Batch requests that are going to be resent.
@@ -204,21 +202,33 @@ impl<T: Clone> DelayBucket<T> {
 }
 
 #[test]
-fn missing_headers_are_batched_after_deduplication() {
+fn only_the_first_header_batch_is_submitted_immediately() {
+    use crate::sync::message::KeyContainer;
+
+    fn hashes_of(req: &dyn Request) -> &[H256] {
+        let headers = req.as_any().downcast_ref::<GetBlockHeaders>().unwrap();
+        &headers.hashes
+    }
+
     let limit = DEFAULT_REQUEST_HEADER_BATCH_SIZE;
     let hashes: Vec<_> =
-        (0..=limit as u64).map(H256::from_low_u64_be).collect();
-    let mut announced = hashes.clone();
-    announced.push(hashes[0]);
+        (0..=2 * limit as u64).map(H256::from_low_u64_be).collect();
+    let mut request = GetBlockHeaders {
+        request_id: 0,
+        hashes: hashes.clone(),
+    };
+    request.hashes.push(hashes[0]);
+    request.with_inflight(&KeyContainer::default());
 
-    let mut batches = Vec::new();
-    batch_missing_headers(announced, &KeyContainer::default(), |req| {
-        batches.push(req.hashes)
-    });
-    assert_eq!(
-        batches,
-        [hashes[..limit].to_vec(), hashes[limit..].to_vec()]
-    );
+    let remaining = submit_initial_batch(Box::new(request.clone()), |first| {
+        assert_eq!(hashes_of(first.as_ref()), &hashes[..limit]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(hashes_of(remaining.as_ref()), &hashes[limit..]);
+
+    let rejected = submit_initial_batch(Box::new(request), Err).unwrap();
+    assert_eq!(hashes_of(rejected.as_ref()), hashes);
 }
 
 #[test]

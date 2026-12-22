@@ -5,7 +5,7 @@
 use crate::{
     message::{Message, SetRequestId},
     sync::{
-        message::{DynamicCapability, KeyContainer},
+        message::{msgid, DynamicCapability, KeyContainer},
         request_manager::RequestManager,
         synchronization_protocol_handler::ProtocolConfiguration,
         Error,
@@ -113,10 +113,7 @@ impl RequestHandler {
 
         let request_id = match peer_info.get_next_request_id() {
             Some(id) => id,
-            None => {
-                peer_info.append_pending_request(msg);
-                return Ok(());
-            }
+            None => return peer_info.try_append_pending_request(msg),
         };
 
         peer_info.immediate_send_request_to_peer(
@@ -281,8 +278,20 @@ impl RequestContainer {
         );
     }
 
-    pub fn append_pending_request(&mut self, msg: RequestMessage) {
+    fn try_append_pending_request(
+        &mut self, msg: RequestMessage,
+    ) -> Result<(), Box<dyn Request>> {
+        // Avoid a run of header batches if the waiting queue keeps choosing
+        // the same busy peer. Allow headers to queue behind other traffic.
+        if msg.request.msg_id() == msgid::GET_BLOCK_HEADERS
+            && self.pending_requests.back().is_some_and(|last| {
+                last.request.msg_id() == msgid::GET_BLOCK_HEADERS
+            })
+        {
+            return Err(msg.request);
+        }
         self.pending_requests.push_back(msg);
+        Ok(())
     }
 
     pub fn has_pending_requests(&self) -> bool {
@@ -542,4 +551,27 @@ impl PartialEq for TimedSyncRequests {
     fn eq(&self, other: &Self) -> bool {
         self.timeout_time == other.timeout_time
     }
+}
+
+#[test]
+fn busy_peer_defers_extra_header_batches_but_queues_other_requests() {
+    use crate::sync::message::{GetBlockHashesByEpoch, GetBlockHeaders};
+
+    let mut peer = RequestContainer::default();
+    let headers = GetBlockHeaders {
+        request_id: 0,
+        hashes: vec![Default::default()],
+    };
+    let epochs = GetBlockHashesByEpoch {
+        request_id: 0,
+        epochs: vec![1],
+    };
+    let mut enqueue = |request| {
+        peer.try_append_pending_request(RequestMessage::new(request, None))
+    };
+    enqueue(Box::new(headers.clone())).unwrap();
+    assert!(enqueue(Box::new(headers.clone())).is_err());
+    enqueue(Box::new(epochs)).unwrap();
+    enqueue(Box::new(headers)).unwrap();
+    assert_eq!(peer.pending_requests.len(), 3);
 }
