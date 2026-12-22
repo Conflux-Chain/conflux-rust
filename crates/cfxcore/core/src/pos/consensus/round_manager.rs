@@ -23,7 +23,6 @@ use futures::{
 };
 use serde::Serialize;
 
-use cfx_parameters::sync::MAX_PACKET_SIZE;
 use consensus_types::{
     block::Block,
     block_retrieval::{BlockRetrievalResponse, BlockRetrievalStatus},
@@ -245,11 +244,6 @@ impl RoundManager {
                     let proposal_msg = ConsensusMsg::ProposalMsg(Box::new(
                         self.generate_proposal(new_round_event).await?,
                     ));
-                    // Reserve one byte for the trailing PoS message ID.
-                    ensure!(
-                        bcs::serialized_size(&proposal_msg)? < MAX_PACKET_SIZE,
-                        "PoS proposal exceeds packet limit"
-                    );
                     let mut network = self.network.clone();
                     network.broadcast(proposal_msg, vec![]).await;
                 }
