@@ -382,6 +382,7 @@ impl NetworkService {
         let io = IoContext::new(self.io_service.as_ref().unwrap().channel(), 0);
         inner.kill_connection(
             id,
+            None,
             &io,
             true,
             op,
@@ -489,6 +490,7 @@ impl DelayedQueue {
                 );
                 network_service.kill_connection(
                     &context.peer,
+                    None,
                     &context.io,
                     true,
                     Some(UpdateNodeOperation::Failure),
@@ -899,6 +901,7 @@ impl NetworkServiceInner {
         for node_id in w.iter() {
             if self.kill_connection(
                 node_id,
+                None,
                 io,
                 true,
                 Some(UpdateNodeOperation::Failure),
@@ -1320,8 +1323,9 @@ impl NetworkServiceInner {
     }
 
     fn kill_connection(
-        &self, node_id: &NodeId, io: &IoContext<NetworkIoMessage>,
-        remote: bool, op: Option<UpdateNodeOperation>, reason: &str,
+        &self, node_id: &NodeId, expected: Option<&SessionId>,
+        io: &IoContext<NetworkIoMessage>, remote: bool,
+        op: Option<UpdateNodeOperation>, reason: &str,
     ) -> bool {
         let mut to_disconnect = Vec::new();
         let mut deregister = false;
@@ -1329,10 +1333,21 @@ impl NetworkServiceInner {
 
         if let Some(session) = self.sessions.get_by_id(node_id) {
             let mut sess = session.write();
+            // A callback may finish after a reconnect. Check the very
+            // session we are about to expire, before applying peer penalties.
+            if expected
+                .is_some_and(|id| id != &sess.session_id || sess.expired())
+            {
+                return false;
+            }
             if !sess.expired() {
                 // Removed before the disconnect packets (not just before
                 // `set_expired`) to minimize the stale-entry window.
-                self.sessions.remove_node_id_entry(node_id, sess.token());
+                let removed =
+                    self.sessions.remove_node_id_entry(node_id, sess.token());
+                if expected.is_some() && !removed {
+                    return false;
+                }
                 if sess.is_ready() {
                     for (p, _) in self.handlers.read().iter() {
                         if sess.have_capability(*p) {
@@ -2044,7 +2059,22 @@ impl<'a> NetworkContextTrait for NetworkContext<'a> {
         &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
     ) {
         self.network_service
-            .kill_connection(node_id, self.io, true, op, reason);
+            .kill_connection(node_id, None, self.io, true, op, reason);
+    }
+
+    fn disconnect_session(
+        &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
+    ) {
+        if let Some(session) = self.session_id {
+            self.network_service.kill_connection(
+                node_id,
+                Some(session),
+                self.io,
+                true,
+                op,
+                reason,
+            );
+        }
     }
 
     fn register_timer(

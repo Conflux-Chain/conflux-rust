@@ -11,7 +11,7 @@ use crate::{
 };
 use futures::channel::oneshot;
 use network::{
-    node_table::NodeId, Error as NetworkError, NetworkContext,
+    node_table::NodeId, Error as NetworkError, NetworkContext, SessionId,
     UpdateNodeOperation,
 };
 use parking_lot::Mutex;
@@ -43,11 +43,12 @@ impl RequestHandler {
         }
     }
 
-    pub fn add_peer(&self, peer_id: NodeId) {
+    pub fn add_peer(&self, peer_id: NodeId, session_id: SessionId) {
         self.peers.lock().insert(
             peer_id,
             RequestContainer {
                 peer_id,
+                session_id,
                 inflight_requests: HashMap::new(),
                 next_request_id: 0,
                 max_inflight_request_count: self
@@ -216,6 +217,7 @@ impl RequestHandler {
 #[derive(Default)]
 struct RequestContainer {
     peer_id: NodeId,
+    session_id: SessionId,
     pub inflight_requests: HashMap<u64, SynchronizationPeerRequest>,
     pub next_request_id: u64,
     pub max_inflight_request_count: u64,
@@ -292,8 +294,13 @@ impl RequestContainer {
     }
 
     pub fn remove_inflight_request(
-        &mut self, request_id: u64,
+        &mut self, request_id: u64, session: Option<&SessionId>,
     ) -> Option<SynchronizationPeerRequest> {
+        // A response can outlive the connection that assigned this request
+        // ID. The local timeout path has no originating socket.
+        if session.is_some_and(|id| id != &self.session_id) {
+            return None;
+        }
         if let Some(save_req) = self.inflight_requests.remove(&request_id) {
             Some(save_req)
         } else {
@@ -316,7 +323,8 @@ impl RequestContainer {
         requests_queue: &mut BinaryHeap<Arc<TimedSyncRequests>>,
         protocol_config: &ProtocolConfiguration,
     ) -> Result<RequestMessage, Error> {
-        let removed_req = self.remove_inflight_request(request_id);
+        let removed_req =
+            self.remove_inflight_request(request_id, io.session_id());
         if let Some(removed_req) = removed_req {
             removed_req
                 .timed_req

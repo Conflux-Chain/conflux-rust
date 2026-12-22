@@ -300,6 +300,11 @@ pub trait NetworkContext {
         &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
     );
 
+    /// Disconnect only the transport session that originated this callback.
+    fn disconnect_session(
+        &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
+    );
+
     /// Register a new IO timer. 'IoHandler::timeout' will be called with the
     /// token.
     fn register_timer(

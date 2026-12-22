@@ -9,7 +9,7 @@ use crate::{
 use cfx_parameters::sync::REQUEST_START_WAITING_TIME;
 use diem_logger::prelude::diem_debug;
 use futures::{channel::oneshot, future::Future};
-use network::{node_table::NodeId, NetworkContext};
+use network::{node_table::NodeId, NetworkContext, SessionId};
 use parking_lot::Mutex;
 pub use request_handler::{
     AsAny, Request, RequestHandler, RequestMessage, SynchronizationPeerRequest,
@@ -149,8 +149,8 @@ impl RequestManager {
         }
     }
 
-    pub fn on_peer_connected(&self, peer: &NodeId) {
-        self.request_handler.add_peer(*peer);
+    pub fn on_peer_connected(&self, peer: &NodeId, session: &SessionId) {
+        self.request_handler.add_peer(*peer, session.clone());
     }
 
     /// Detach outstanding requests so the protocol can notify their callers

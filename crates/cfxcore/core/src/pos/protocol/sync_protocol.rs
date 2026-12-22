@@ -224,7 +224,7 @@ impl HotStuffSynchronizationProtocol {
         let requests =
             old.and_then(|_| self.request_manager.take_peer_requests(&id));
         if current.is_some() {
-            self.request_manager.on_peer_connected(&id);
+            self.request_manager.on_peer_connected(&id, session);
         }
         let account = current.and_then(|p| p.read().account_address().ok());
         if let Some(address) = account {
@@ -448,13 +448,13 @@ impl HotStuffSynchronizationProtocol {
         }
 
         if disconnect {
-            io.disconnect_peer(peer, op, reason.as_str());
+            io.disconnect_session(peer, op, reason.as_str());
         }
     }
 
     fn dispatch_message(
         &self, io: &dyn NetworkContext, peer: &NodeId, msg_id: MsgId,
-        msg: &[u8],
+        raw: &[u8],
     ) -> Result<(), Error> {
         trace!("Dispatching message: peer={:?}, msg_id={:?}", peer, msg_id);
         let peer_hash = if !io.is_peer_self(peer) {
@@ -474,6 +474,12 @@ impl HotStuffSynchronizationProtocol {
             self.own_node_hash
         };
 
+        // Even a frame rejected before decoding must belong to the current
+        // session.
+        if raw.len() < 2 {
+            return Err(Error::InvalidMessageFormat);
+        }
+        let msg = &raw[..raw.len() - 1];
         let ctx = Context {
             peer_hash,
             peer: *peer,
@@ -486,7 +492,7 @@ impl HotStuffSynchronizationProtocol {
             warn!("Unknown message: peer={:?} msgid={:?}", peer, msg_id);
             let reason =
                 format!("unknown sync protocol message id {:?}", msg_id);
-            io.disconnect_peer(
+            io.disconnect_session(
                 peer,
                 Some(UpdateNodeOperation::Remove),
                 reason.as_str(),
@@ -561,23 +567,13 @@ impl NetworkProtocolHandler for HotStuffSynchronizationProtocol {
     }
 
     fn on_message(&self, io: &dyn NetworkContext, peer: &NodeId, raw: &[u8]) {
-        let len = raw.len();
-        if len < 2 {
-            // Empty message.
-            return self.handle_error(
-                io,
-                peer,
-                msgid::INVALID,
-                Error::InvalidMessageFormat.into(),
-            );
-        }
-
-        let msg_id = raw[len - 1];
-        debug!("on_message: peer={:?}, msgid={:?}", peer, msg_id);
-
-        let msg = &raw[0..raw.len() - 1];
-        self.dispatch_message(io, peer, msg_id.into(), msg)
-            .unwrap_or_else(|e| self.handle_error(io, peer, msg_id.into(), e));
+        let msg_id = raw
+            .last()
+            .copied()
+            .map(MsgId::from)
+            .unwrap_or(msgid::INVALID);
+        self.dispatch_message(io, peer, msg_id, raw)
+            .unwrap_or_else(|e| self.handle_error(io, peer, msg_id, e));
     }
 
     fn on_peer_connected(
@@ -644,6 +640,104 @@ mod consensus_queue_tests {
     use super::*;
     use diem_types::validator_signer::ValidatorSigner;
     use futures::{FutureExt, StreamExt};
+
+    #[derive(Default)]
+    struct TestSession {
+        id: SessionId,
+        disconnects: std::cell::Cell<usize>,
+    }
+
+    impl NetworkContext for TestSession {
+        fn session_id(&self) -> Option<&SessionId> { Some(&self.id) }
+
+        fn get_peer_connection_origin(&self, _: &NodeId) -> Option<bool> {
+            Some(false)
+        }
+
+        fn is_peer_self(&self, _: &NodeId) -> bool { false }
+
+        fn get_protocol(&self) -> network::ProtocolId { HSB_PROTOCOL_ID }
+
+        fn self_node_id(&self) -> NodeId { NodeId::zero() }
+
+        fn disconnect_peer(
+            &self, _: &NodeId, _: Option<UpdateNodeOperation>, _: &str,
+        ) {
+            panic!("A frame must never trigger a node-wide disconnect");
+        }
+
+        fn disconnect_session(
+            &self, _: &NodeId, _: Option<UpdateNodeOperation>, _: &str,
+        ) {
+            self.disconnects.set(self.disconnects.get() + 1);
+        }
+
+        fn send(
+            &self, _: &NodeId, _: Vec<u8>, _: ProtocolVersion,
+            _: ProtocolVersion, _: priority_send_queue::SendQueuePriority,
+        ) -> Result<(), network::Error> {
+            Ok(())
+        }
+
+        fn register_timer(
+            &self, _: TimerToken, _: std::time::Duration,
+        ) -> Result<(), network::Error> {
+            unreachable!()
+        }
+
+        fn dispatch_work(&self, _: network::HandlerWorkType) { unreachable!() }
+
+        fn insert_peer_node_tag(&self, _: NodeId, _: &str, _: &str) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn only_current_callbacks_handle_errors_and_complete_requests() {
+        use consensus_types::block_retrieval::BlockRetrievalRequest;
+        let (task, _rx) = ConsensusNetworkTask::new();
+        let (mempool, _events) = MempoolNetworkTask::new();
+        let protocol = HotStuffSynchronizationProtocol::new(
+            H256::zero(),
+            task,
+            mempool,
+            ProtocolConfiguration {
+                max_inflight_request_count: 1,
+                ..Default::default()
+            },
+        );
+        let id = NodeId::from([1; 64]);
+        let old = TestSession::default();
+        let current = TestSession::default();
+        for io in [&old, &current] {
+            protocol.on_peer_connected(io, &id, HSB_PROTOCOL_VERSION, None);
+            let req = BlockRetrievalRpcRequest {
+                request_id: 0,
+                request: BlockRetrievalRequest::new(
+                    diem_crypto::HashValue::zero(),
+                    1,
+                ),
+                is_empty: false,
+                response_tx: None,
+                timeout: std::time::Duration::from_secs(30),
+            };
+            protocol.request_manager.request_with_delay(
+                io,
+                Box::new(req),
+                Some(id),
+                None,
+            );
+        }
+
+        // Model a response that entered the decoder before the reconnect.
+        let complete = |io| protocol.request_manager.match_request(io, &id, 0);
+        assert!(matches!(complete(&old), Err(Error::RequestNotFound)));
+        assert!(complete(&current).is_ok());
+        protocol.on_message(&old, &id, &[]);
+        assert_eq!(old.disconnects.get(), 0);
+        protocol.on_message(&current, &id, &[]);
+        assert_eq!(current.disconnects.get(), 1);
+    }
 
     #[test]
     fn reconnect_ignores_old_frames_and_late_disconnects() {
