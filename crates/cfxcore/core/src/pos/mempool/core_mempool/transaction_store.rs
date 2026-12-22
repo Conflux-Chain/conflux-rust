@@ -29,8 +29,12 @@ use std::{
     time::Duration,
 };
 
-// Two ordinary proposals can total several hundred KiB during elections
-// or epoch changes. Allow 2 MiB for the signed dispute to leave headroom.
+// With the default limits, a signed block with 300 QC signatures, 999
+// election transactions and one aggregated pivot is about 522 KiB.
+// A signed dispute carrying two such blocks needs just over 1 MiB.
+// Allow 2 MiB for headroom while limiting one dispute to a quarter of
+// the 8 MiB batch budget. This cap applies only to local mempool admission
+// and does not affect block validation.
 const MAX_DISPUTE_BYTES: usize = 2 * 1024 * 1024;
 
 /// TransactionStore is in-memory storage for all transactions in mempool.
