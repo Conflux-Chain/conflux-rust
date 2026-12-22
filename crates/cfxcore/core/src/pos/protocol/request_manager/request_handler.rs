@@ -110,7 +110,12 @@ impl RequestHandler {
         };
 
         request.set_request_id(request_id);
-        let send_res = request.send(io, &peer);
+        let send_res = request.send_with_options(
+            io,
+            &peer,
+            Some(&peer_info.session_id),
+            false,
+        );
         let is_send_error = if let Err(e) = send_res {
             match e {
                 NetworkError::OversizedPacket => {
@@ -340,7 +345,12 @@ impl RequestContainer {
                 if let Some(new_request_id) = self.get_next_request_id() {
                     let mut pending_msg = self.pop_pending_request().unwrap();
                     pending_msg.set_request_id(new_request_id);
-                    let send_res = pending_msg.request.send(io, &self.peer_id);
+                    let send_res = pending_msg.request.send_with_options(
+                        io,
+                        &self.peer_id,
+                        Some(&self.session_id),
+                        false,
+                    );
                     let is_send_error = if let Err(e) = send_res {
                         match e {
                             NetworkError::OversizedPacket => panic!(

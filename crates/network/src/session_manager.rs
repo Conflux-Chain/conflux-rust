@@ -7,7 +7,7 @@ use crate::{
     node_table::NodeId,
     service::NetworkServiceInner,
     session::{Session, PACKET_HEADER_VERSION},
-    NetworkIoMessage,
+    Error, NetworkIoMessage, SessionId,
 };
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use io::IoContext;
@@ -154,6 +154,17 @@ impl SessionManager {
         let sessions = self.sessions.read();
         let token = self.node_id_index.read().get(node_id)?.token;
         sessions.get(token).cloned()
+    }
+
+    pub fn get_by_session(
+        &self, node_id: &NodeId, expected: &SessionId,
+    ) -> Result<Arc<RwLock<Session>>, Error> {
+        self.get_by_id(node_id)
+            .filter(|session| {
+                let session = session.read();
+                !session.expired() && &session.session_id == expected
+            })
+            .ok_or(Error::Expired)
     }
 
     /// Get all the sessions in `SessionManager`.
@@ -526,6 +537,10 @@ mod tests {
         assert_eq!(sessions.get_index_by_id(&id), Some(1));
         assert!(sessions.remove_node_id_entry(&id, 1));
         assert_eq!(sessions.get_index_by_id(&id), None);
+        assert!(matches!(
+            sessions.get_by_session(&id, &crate::SessionId::default()),
+            Err(crate::Error::Expired)
+        ));
     }
 
     #[test]

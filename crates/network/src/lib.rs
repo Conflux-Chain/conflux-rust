@@ -288,6 +288,10 @@ pub trait NetworkContext {
     /// Connection that originated this callback, if it is session-bound.
     fn session_id(&self) -> Option<&SessionId> { None }
 
+    /// Whether the connection that originated this callback still owns the
+    /// peer.
+    fn is_current_session(&self, node_id: &NodeId) -> bool;
+
     fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool>;
 
     /// A session-bound reply must never be redirected to a replacement socket.

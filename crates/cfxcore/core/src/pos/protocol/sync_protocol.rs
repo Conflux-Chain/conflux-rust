@@ -173,11 +173,23 @@ enum PeerChange {
 }
 
 impl HotStuffSynchronizationProtocol {
-    fn update_peer(&self, id: NodeId, session: &SessionId, change: PeerChange) {
+    fn update_peer(
+        &self, io: &dyn NetworkContext, id: NodeId, change: PeerChange,
+    ) {
+        let Some(session) = io.session_id() else {
+            return;
+        };
         let hash = keccak(id);
         // Serialize lifecycle changes in the same order as send_to: routes
         // before peers. A late disconnect must leave the new session alone.
         let mut routes = self.pos_peer_mapping.write();
+        // The disconnect callback may already have finished before we took
+        // the lifecycle lock. A later disconnect will take the same lock.
+        if matches!(change, PeerChange::Connect(_))
+            && !io.is_current_session(&id)
+        {
+            return;
+        }
         let mut peers = self.peers.0.write();
         let (old, current) = match change {
             PeerChange::Connect(keys) => {
@@ -577,23 +589,11 @@ impl NetworkProtocolHandler for HotStuffSynchronizationProtocol {
         _peer_protocol_version: ProtocolVersion,
         pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
     ) {
-        if io.get_peer_connection_origin(node_id).is_none() {
-            debug!("Peer does not exist when just connected");
-            return;
-        }
-        if let Some(session) = io.session_id() {
-            self.update_peer(
-                *node_id,
-                session,
-                PeerChange::Connect(pos_public_key),
-            );
-        }
+        self.update_peer(io, *node_id, PeerChange::Connect(pos_public_key));
     }
 
     fn on_peer_disconnected(&self, io: &dyn NetworkContext, peer: &NodeId) {
-        if let Some(session) = io.session_id() {
-            self.update_peer(*peer, session, PeerChange::Disconnect);
-        }
+        self.update_peer(io, *peer, PeerChange::Disconnect);
     }
 
     fn on_timeout(&self, io: &dyn NetworkContext, timer: TimerToken) {
@@ -640,6 +640,8 @@ pub(super) mod consensus_queue_tests {
     #[derive(Default)]
     pub(in crate::pos::protocol) struct TestSession {
         id: Option<SessionId>,
+        retired: std::cell::Cell<bool>,
+        bound_sends: std::cell::Cell<usize>,
         disconnects: std::cell::Cell<usize>,
     }
 
@@ -654,6 +656,10 @@ pub(super) mod consensus_queue_tests {
 
     impl NetworkContext for TestSession {
         fn session_id(&self) -> Option<&SessionId> { self.id.as_ref() }
+
+        fn is_current_session(&self, _: &NodeId) -> bool {
+            self.id.is_some() && !self.retired.get()
+        }
 
         fn get_peer_connection_origin(&self, _: &NodeId) -> Option<bool> {
             Some(false)
@@ -684,8 +690,11 @@ pub(super) mod consensus_queue_tests {
             _: ProtocolVersion, _: ProtocolVersion,
             _: priority_send_queue::SendQueuePriority,
         ) -> Result<(), network::Error> {
-            if expected.is_some() && expected != self.session_id() {
-                return Err(network::Error::Expired);
+            if let Some(expected) = expected {
+                if self.id.as_ref() != Some(expected) || self.retired.get() {
+                    return Err(network::Error::Expired);
+                }
+                self.bound_sends.set(self.bound_sends.get() + 1);
             }
             Ok(())
         }
@@ -745,10 +754,19 @@ pub(super) mod consensus_queue_tests {
             );
         }
 
+        // The second request waits for the first one's in-flight slot.
+        protocol.request_manager.request_with_delay(
+            &current,
+            Box::new(block_request(1)),
+            Some(id),
+            None,
+        );
+        assert_eq!(current.bound_sends.get(), 1);
         // Model a response that entered the decoder before the reconnect.
         let complete = |io| protocol.request_manager.match_request(io, &id, 0);
         assert!(matches!(complete(&old), Err(Error::RequestNotFound)));
         assert!(complete(&current).is_ok());
+        assert_eq!(current.bound_sends.get(), 2);
         protocol.on_message(&old, &id, &[]);
         assert_eq!(old.disconnects.get(), 0);
         protocol.on_message(&current, &id, &[]);
@@ -821,6 +839,10 @@ pub(super) mod consensus_queue_tests {
         retrieve(&old, 2);
         let second = connect(&current, 2);
         assert_ne!(first, second);
+        // A connection callback can resume after its disconnect was handled.
+        old.retired.set(true);
+        protocol.on_peer_disconnected(&old, &id);
+        connect(&old, 1);
         assert!(rx.consensus_messages.next().now_or_never().is_none());
 
         // A request already admitted before the reconnect keeps its original

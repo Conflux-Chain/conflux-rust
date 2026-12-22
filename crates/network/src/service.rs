@@ -488,9 +488,10 @@ impl DelayedQueue {
                     "Error sending delayed message: peer={:?} err={:?}",
                     context.peer, e
                 );
+                let session_id = context.session.read().session_id.clone();
                 network_service.kill_connection(
                     &context.peer,
-                    None,
+                    Some(&session_id),
                     &context.io,
                     true,
                     Some(UpdateNodeOperation::Failure),
@@ -1975,6 +1976,15 @@ impl<'a> NetworkContextTrait for NetworkContext<'a> {
 
     fn session_id(&self) -> Option<&SessionId> { self.session_id }
 
+    fn is_current_session(&self, node_id: &NodeId) -> bool {
+        self.session_id.is_some_and(|id| {
+            self.network_service
+                .sessions
+                .get_by_session(node_id, id)
+                .is_ok()
+        })
+    }
+
     fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool> {
         self.network_service.get_peer_connection_origin(node_id)
     }
@@ -2001,18 +2011,20 @@ impl<'a> NetworkContextTrait for NetworkContext<'a> {
             });
         }
 
-        if *node_id == *self.network_service.metadata.id() {
+        if expected.is_none() && *node_id == *self.network_service.metadata.id()
+        {
             self.handler.send_local_message(self, msg);
             return Ok(());
         }
 
-        let session = self.network_service.sessions.get_by_id(node_id);
+        // Both immediate and delayed delivery use the session selected here.
+        let sessions = &self.network_service.sessions;
+        let session = match expected {
+            Some(id) => Some(sessions.get_by_session(node_id, id)?),
+            None => sessions.get_by_id(node_id),
+        };
         trace!("Sending {} bytes to {}", msg.len(), node_id);
         if let Some(session) = session {
-            // Both immediate and delayed delivery use this exact session Arc.
-            if expected.is_some_and(|id| &session.read().session_id != id) {
-                return Err(Error::Expired);
-            }
             let latency =
                 self.network_service.delayed_queue.as_ref().and_then(|q| {
                     session
