@@ -5,8 +5,12 @@
 use crate::UniqueId;
 use cfx_types::H256;
 use log::warn;
-use parking_lot::RwLock;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    collections::BTreeMap,
+    sync::{mpsc as std_mpsc, Arc},
+    time::Duration,
+};
 use tokio::{runtime, sync::mpsc, time::timeout};
 
 pub use tokio::{sync::mpsc::error::TryRecvError, time::error::Elapsed};
@@ -109,10 +113,75 @@ impl<T: Clone> Channel<T> {
     }
 }
 
+/// Light-client decisions are ordered. A rewind always starts at a range
+/// boundary.
+#[derive(Clone, Debug)]
+pub enum BlameVerification {
+    RevertFrom(u64),
+    Unblamed(u64),
+    /// The verification offset now permits more of an existing range.
+    CoveredThrough(u64),
+    Witness {
+        first: u64,
+        header: Arc<primitives::BlockHeader>,
+    },
+}
+
+/// The verifier may enqueue several rewinds before the single witness worker
+/// catches up. Keep the earliest affected height hidden until it applies them
+/// all.
+pub struct BlameVerificationChannel {
+    sender: std_mpsc::Sender<BlameVerification>,
+    receiver: Mutex<Option<std_mpsc::Receiver<BlameVerification>>>,
+    // Outstanding rewinds and the highest header still safe to serve.
+    rewinds: RwLock<(usize, u64)>,
+}
+
+impl BlameVerificationChannel {
+    fn new() -> Self {
+        let (sender, receiver) = std_mpsc::channel();
+        Self {
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+            rewinds: RwLock::new((0, u64::MAX)),
+        }
+    }
+
+    pub fn take_receiver(&self) -> std_mpsc::Receiver<BlameVerification> {
+        self.receiver
+            .lock()
+            .take()
+            .expect("only one witness worker")
+    }
+
+    pub fn send(&self, decision: BlameVerification) {
+        if let BlameVerification::RevertFrom(first) = decision {
+            // Limit reads before enqueueing. A stopped worker cannot
+            // acknowledge the rewind, so the revoked roots stay hidden.
+            let (count, limit) = &mut *self.rewinds.write();
+            *count += 1;
+            *limit = (*limit).min(first.saturating_sub(1));
+        }
+        if self.sender.send(decision).is_err() {
+            warn!("Witness worker stopped receiving blame decisions");
+        }
+    }
+
+    pub fn rewind_applied(&self) {
+        let (count, limit) = &mut *self.rewinds.write();
+        *count -= 1;
+        if *count == 0 {
+            *limit = u64::MAX;
+        }
+    }
+
+    pub fn height_limit(&self) -> u64 { self.rewinds.read().1 }
+}
+
 pub struct Notifications {
     pub new_block_hashes: Arc<Channel<H256>>,
     pub epochs_ordered: Arc<Channel<(u64, Vec<H256>)>>,
-    pub blame_verification_results: Arc<Channel<(u64, Option<u64>)>>, /* <height, witness> */
+    pub blame_verification_results: Arc<BlameVerificationChannel>,
 }
 
 impl Notifications {
@@ -120,9 +189,9 @@ impl Notifications {
         Arc::new(Notifications {
             new_block_hashes: Arc::new(Channel::new("new-block-hashes")),
             epochs_ordered: Arc::new(Channel::new("epochs-executed")),
-            blame_verification_results: Arc::new(Channel::new(
-                "blame-verification-results",
-            )),
+            blame_verification_results: Arc::new(
+                BlameVerificationChannel::new(),
+            ),
         })
     }
 }
