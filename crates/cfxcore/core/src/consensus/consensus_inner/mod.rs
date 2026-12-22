@@ -1103,15 +1103,25 @@ impl ConsensusGraphInner {
     pub fn find_first_trusted_starting_from(
         &self, from: usize, blame_bound: Option<u32>, min_vote_count: usize,
     ) -> Option<usize> {
-        let mut trusted_index = match self
-            .find_first_with_trusted_blame_starting_from(
-                from,
-                blame_bound,
-                min_vote_count,
-            ) {
-            None => return None,
-            Some(index) => index,
-        };
+        self.find_first_trusted_with_search_end(
+            from,
+            blame_bound,
+            min_vote_count,
+        )
+        .map(|(index, _)| index)
+    }
+
+    /// Return the selected index and the last pivot index tested before
+    /// walking back through the blame chain.
+    fn find_first_trusted_with_search_end(
+        &self, from: usize, blame_bound: Option<u32>, min_vote_count: usize,
+    ) -> Option<(usize, usize)> {
+        let search_end = self.find_first_with_trusted_blame_starting_from(
+            from,
+            blame_bound,
+            min_vote_count,
+        )?;
+        let mut trusted_index = search_end;
 
         // iteratively search for the smallest trusted index greater than
         // or equal to `from`
@@ -1123,7 +1133,7 @@ impl ConsensusGraphInner {
             }
         }
 
-        Some(trusted_index)
+        Some((trusted_index, search_end))
     }
 
     fn find_first_with_trusted_blame_starting_from(
