@@ -109,10 +109,22 @@ impl<T: Clone> Channel<T> {
     }
 }
 
+/// Light-client decisions are ordered. A rewind always starts at a range
+/// boundary.
+#[derive(Clone, Debug)]
+pub enum BlameVerification {
+    RevertFrom(u64),
+    Unblamed(u64),
+    Witness {
+        first: u64,
+        header: Arc<primitives::BlockHeader>,
+    },
+}
+
 pub struct Notifications {
     pub new_block_hashes: Arc<Channel<H256>>,
     pub epochs_ordered: Arc<Channel<(u64, Vec<H256>)>>,
-    pub blame_verification_results: Arc<Channel<(u64, Option<u64>)>>, /* <height, witness> */
+    pub blame_verification_results: Arc<Channel<BlameVerification>>,
 }
 
 impl Notifications {

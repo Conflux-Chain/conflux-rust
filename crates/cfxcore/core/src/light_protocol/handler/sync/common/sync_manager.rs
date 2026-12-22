@@ -105,12 +105,15 @@ where
         }
     }
 
+    pub fn request_id(&self, key: &Key) -> Option<RequestId> {
+        self.in_flight.read().get(key).map(|req| req.request_id)
+    }
+
     #[inline]
     pub fn check_if_requested(
         &self, peer: &NodeId, request_id: RequestId, key: &Key,
     ) -> Result<Option<RequestId>, Error> {
-        let id = match self.in_flight.read().get(&key).map(|req| req.request_id)
-        {
+        let id = match self.request_id(key) {
             Some(id) if id == request_id => return Ok(Some(id)),
             x => x,
         };
