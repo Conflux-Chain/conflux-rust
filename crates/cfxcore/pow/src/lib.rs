@@ -289,6 +289,7 @@ pub const MAX_POW_HEIGHT: u64 = 1 << 31;
 
 pub struct PowComputer {
     use_octopus: bool,
+    nonce64_transition_height: Option<u64>,
     cache_builder: CacheBuilder,
 }
 
@@ -296,10 +297,24 @@ impl PowComputer {
     pub fn new(use_octopus: bool) -> Self {
         PowComputer {
             use_octopus,
+            nonce64_transition_height: None,
             cache_builder: CacheBuilder::new(),
         }
     }
 
+    pub fn with_nonce64_transition(mut self, height: Option<u64>) -> Self {
+        self.nonce64_transition_height = height;
+        self
+    }
+
+    pub fn accepts_nonce_width(&self, nonce: &U256, block_height: u64) -> bool {
+        self.nonce64_transition_height
+            .is_none_or(|height| block_height < height)
+            || nonce.bits() <= 64
+    }
+
+    /// Computes the hash using the legacy nonce representation. Callers that
+    /// validate a proof must also enforce the nonce width at its block height.
     pub fn compute(
         &self, nonce: &U256, block_hash: &H256, block_height: u64,
     ) -> H256 {
@@ -327,6 +342,9 @@ impl PowComputer {
         &self, problem: &ProofOfWorkProblem, solution: &ProofOfWorkSolution,
     ) -> bool {
         let nonce = solution.nonce;
+        if !self.accepts_nonce_width(&nonce, problem.block_height) {
+            return false;
+        }
         let hash =
             self.compute(&nonce, &problem.block_hash, problem.block_height);
         ProofOfWorkProblem::validate_hash_against_boundary(
@@ -358,4 +376,19 @@ fn test_nonce_has_non_zero_high_128_bits() {
     assert!(nonce_has_non_zero_high_128_bits(&(U256::one() << 128)));
     assert!(nonce_has_non_zero_high_128_bits(&(U256::one() << 254)));
     assert!(nonce_has_non_zero_high_128_bits(&(U256::one() << 255)));
+}
+
+#[test]
+fn nonce_width_activates_at_block_height() {
+    let transition = 10;
+    let above_limit = U256::one() << 64;
+    for use_octopus in [false, true] {
+        let pow = PowComputer::new(use_octopus);
+        assert!(pow.accepts_nonce_width(&above_limit, transition));
+
+        let pow = pow.with_nonce64_transition(Some(transition));
+        assert!(pow.accepts_nonce_width(&above_limit, transition - 1));
+        assert!(!pow.accepts_nonce_width(&above_limit, transition));
+        assert!(pow.accepts_nonce_width(&U256::from(u64::MAX), transition));
+    }
 }
