@@ -300,9 +300,10 @@ pub trait NetworkContext {
         &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
     );
 
-    /// Disconnect only the transport session that originated this callback.
+    /// Disconnect only if the specified transport session is still current.
     fn disconnect_session(
-        &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
+        &self, node_id: &NodeId, session: &SessionId,
+        op: Option<UpdateNodeOperation>, reason: &str,
     );
 
     /// Register a new IO timer. 'IoHandler::timeout' will be called with the

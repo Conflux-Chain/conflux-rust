@@ -2063,18 +2063,17 @@ impl<'a> NetworkContextTrait for NetworkContext<'a> {
     }
 
     fn disconnect_session(
-        &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
+        &self, node_id: &NodeId, session: &SessionId,
+        op: Option<UpdateNodeOperation>, reason: &str,
     ) {
-        if let Some(session) = self.session_id {
-            self.network_service.kill_connection(
-                node_id,
-                Some(session),
-                self.io,
-                true,
-                op,
-                reason,
-            );
-        }
+        self.network_service.kill_connection(
+            node_id,
+            Some(session),
+            self.io,
+            true,
+            op,
+            reason,
+        );
     }
 
     fn register_timer(

@@ -67,7 +67,6 @@ impl Request for BlockRetrievalRpcRequest {
 
 impl Handleable for BlockRetrievalRpcRequest {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
-        let peer_address = ctx.get_peer_account_address()?;
         let req = self.request;
         diem_debug!(
             "Received block retrieval request [block id: {}, request_id: {}]",
@@ -83,14 +82,19 @@ impl Handleable for BlockRetrievalRpcRequest {
         // request is dropped, we respond with an empty response so the
         // sender does not need to wait for timeout.
         let (status_tx, mut status_rx) = oneshot::channel();
+        let session = ctx.io.session_id().ok_or(Error::UnknownPeer)?;
         ctx.manager
-            .consensus_network_task
-            .block_retrieval_tx
-            .push_with_feedback(
-                peer_address,
-                req_with_callback,
-                Some(status_tx),
-            )?;
+            .with_current_peer(&ctx.peer_hash, session, |_, account| {
+                ctx.manager
+                    .consensus_network_task
+                    .block_retrieval_tx
+                    .push_with_feedback(
+                        account,
+                        req_with_callback,
+                        Some(status_tx),
+                    )
+            })?
+            .transpose()?;
         if let Ok(Some(ElementStatus::Dropped(request))) = status_rx.try_recv()
         {
             let response = BlockRetrievalRpcResponse {

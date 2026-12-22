@@ -155,15 +155,6 @@ impl<'a> Context<'a> {
         response.send(self.io, &self.peer)?;
         Ok(())
     }
-
-    pub fn get_peer_account_address(&self) -> Result<AccountAddress, Error> {
-        self.manager
-            .peers
-            .get(&self.peer_hash)
-            .ok_or(Error::UnknownPeer)?
-            .read()
-            .account_address()
-    }
 }
 
 pub struct HotStuffSynchronizationProtocol {
@@ -254,32 +245,41 @@ impl HotStuffSynchronizationProtocol {
         }
     }
 
+    // Keep session validation and admission atomic with peer replacement.
+    // The caller handles any discarded payloads after the read guard drops.
+    pub(super) fn with_current_peer<T>(
+        &self, hash: &H256, session: &SessionId,
+        admit: impl FnOnce(NodeId, AccountAddress) -> T,
+    ) -> Result<Option<T>, Error> {
+        let peers = self.peers.0.read();
+        let Some(peer) = peers.get(hash) else {
+            return Ok(None);
+        };
+        let (id, account) = {
+            let state = peer.read();
+            if &state.session_id != session {
+                return Ok(None);
+            }
+            (state.id, state.account_address()?)
+        };
+        Ok(Some(admit(id, account)))
+    }
+
     fn enqueue_remote(
         &self, hash: &H256, session_id: &SessionId, encoded_len: usize,
         msg: ConsensusMsg,
     ) -> Result<(), Error> {
-        // Keep the session check and admission atomic with unregister/replace.
-        // Ownership of unused payloads leaves this scope before they drop.
-        let result = {
-            let peers = self.peers.0.read();
-            let Some(peer) = peers.get(hash) else {
-                return Ok(());
-            };
-            let (id, account) = {
-                let state = peer.read();
-                if &state.session_id != session_id {
-                    return Ok(());
-                }
-                (state.id, state.account_address()?)
-            };
+        self.with_current_peer(hash, session_id, |id, account| {
             self.consensus_network_task.consensus_inbox.enqueue_remote(
                 id,
                 encoded_len,
                 account,
                 msg,
             )
-        };
-        result.map(drop).map_err(|(err, _msg)| err)
+        })?
+        .transpose()
+        .map(drop)
+        .map_err(|(err, _msg)| err)
     }
 
     pub fn new(
@@ -447,8 +447,8 @@ impl HotStuffSynchronizationProtocol {
             );
         }
 
-        if disconnect {
-            io.disconnect_session(peer, op, reason.as_str());
+        if let Some(session) = io.session_id().filter(|_| disconnect) {
+            io.disconnect_session(peer, session, op, reason.as_str());
         }
     }
 
@@ -492,11 +492,7 @@ impl HotStuffSynchronizationProtocol {
             warn!("Unknown message: peer={:?} msgid={:?}", peer, msg_id);
             let reason =
                 format!("unknown sync protocol message id {:?}", msg_id);
-            io.disconnect_session(
-                peer,
-                Some(UpdateNodeOperation::Remove),
-                reason.as_str(),
-            );
+            return Err(Error::UnexpectedMessage(reason));
         }
 
         Ok(())
@@ -636,19 +632,28 @@ impl From<anyhow::Error> for Error {
 }
 
 #[cfg(test)]
-mod consensus_queue_tests {
+pub(super) mod consensus_queue_tests {
     use super::*;
     use diem_types::validator_signer::ValidatorSigner;
     use futures::{FutureExt, StreamExt};
 
     #[derive(Default)]
-    struct TestSession {
-        id: SessionId,
+    pub(in crate::pos::protocol) struct TestSession {
+        id: Option<SessionId>,
         disconnects: std::cell::Cell<usize>,
     }
 
+    impl TestSession {
+        fn connected() -> Self {
+            Self {
+                id: Some(SessionId::default()),
+                ..Default::default()
+            }
+        }
+    }
+
     impl NetworkContext for TestSession {
-        fn session_id(&self) -> Option<&SessionId> { Some(&self.id) }
+        fn session_id(&self) -> Option<&SessionId> { self.id.as_ref() }
 
         fn get_peer_connection_origin(&self, _: &NodeId) -> Option<bool> {
             Some(false)
@@ -667,8 +672,10 @@ mod consensus_queue_tests {
         }
 
         fn disconnect_session(
-            &self, _: &NodeId, _: Option<UpdateNodeOperation>, _: &str,
+            &self, _: &NodeId, session: &SessionId,
+            _: Option<UpdateNodeOperation>, _: &str,
         ) {
+            assert_eq!(Some(session), self.session_id());
             self.disconnects.set(self.disconnects.get() + 1);
         }
 
@@ -692,9 +699,24 @@ mod consensus_queue_tests {
         }
     }
 
+    pub(in crate::pos::protocol) fn block_request(
+        request_id: u64,
+    ) -> BlockRetrievalRpcRequest {
+        use consensus_types::block_retrieval::BlockRetrievalRequest;
+        BlockRetrievalRpcRequest {
+            request_id,
+            request: BlockRetrievalRequest::new(
+                diem_crypto::HashValue::zero(),
+                1,
+            ),
+            is_empty: false,
+            response_tx: None,
+            timeout: std::time::Duration::from_secs(30),
+        }
+    }
+
     #[test]
     fn only_current_callbacks_handle_errors_and_complete_requests() {
-        use consensus_types::block_retrieval::BlockRetrievalRequest;
         let (task, _rx) = ConsensusNetworkTask::new();
         let (mempool, _events) = MempoolNetworkTask::new();
         let protocol = HotStuffSynchronizationProtocol::new(
@@ -707,23 +729,13 @@ mod consensus_queue_tests {
             },
         );
         let id = NodeId::from([1; 64]);
-        let old = TestSession::default();
-        let current = TestSession::default();
+        let old = TestSession::connected();
+        let current = TestSession::connected();
         for io in [&old, &current] {
             protocol.on_peer_connected(io, &id, HSB_PROTOCOL_VERSION, None);
-            let req = BlockRetrievalRpcRequest {
-                request_id: 0,
-                request: BlockRetrievalRequest::new(
-                    diem_crypto::HashValue::zero(),
-                    1,
-                ),
-                is_empty: false,
-                response_tx: None,
-                timeout: std::time::Duration::from_secs(30),
-            };
             protocol.request_manager.request_with_delay(
                 io,
-                Box::new(req),
+                Box::new(block_request(0)),
                 Some(id),
                 None,
             );
@@ -751,11 +763,16 @@ mod consensus_queue_tests {
         );
         let id = NodeId::from([1; 64]);
         let hash = keccak(id);
-        let connect = |session, seed| {
+        let connect = |io: &TestSession, seed| {
             let signer = ValidatorSigner::random([seed; 32]);
             let keys = (signer.public_key(), signer.vrf_public_key().unwrap());
             let address = from_consensus_public_key(&keys.0, &keys.1);
-            protocol.update_peer(id, session, PeerChange::Connect(Some(keys)));
+            protocol.on_peer_connected(
+                io,
+                &id,
+                HSB_PROTOCOL_VERSION,
+                Some(keys),
+            );
             address
         };
         let request = |end_epoch| {
@@ -766,20 +783,21 @@ mod consensus_queue_tests {
                 },
             ))
         };
-        let enqueue = |session, end_epoch| {
+        let context = |io, encoded_len| Context {
+            io,
+            peer: id,
+            peer_hash: hash,
+            manager: &protocol,
+            encoded_len,
+        };
+        let enqueue = |io, end_epoch| {
             let msg = request(end_epoch);
-            protocol
-                .enqueue_remote(
-                    &hash,
-                    session,
-                    bcs::to_bytes(&msg).unwrap().len(),
-                    msg,
-                )
+            context(io, bcs::to_bytes(&msg).unwrap().len())
+                .enqueue_consensus(msg)
                 .unwrap();
         };
-
-        let old = SessionId::default();
-        let current = SessionId::default();
+        let old = TestSession::connected();
+        let current = TestSession::connected();
         let first = connect(&old, 1);
         enqueue(&old, 1);
         let second = connect(&current, 2);
@@ -788,7 +806,18 @@ mod consensus_queue_tests {
 
         enqueue(&current, 2);
         enqueue(&old, 3);
-        protocol.update_peer(id, &old, PeerChange::Disconnect);
+        // A retrieval already decoding on the old connection must not
+        // displace the new connection's pending request.
+        for (io, request_id) in [(&current, 2), (&old, 1)] {
+            let req = block_request(request_id);
+            let len = bcs::to_bytes(&req).unwrap().len();
+            req.handle(&context(io, len)).unwrap();
+        }
+        let retrieval =
+            rx.block_retrieval.next().now_or_never().flatten().unwrap();
+        assert_eq!(retrieval.request_id, 2);
+        assert!(rx.block_retrieval.next().now_or_never().is_none());
+        protocol.on_peer_disconnected(&old, &id);
         assert_eq!(
             *protocol.pos_peer_mapping.read(),
             HashMap::from([(second, hash)])
@@ -810,7 +839,7 @@ mod consensus_queue_tests {
         assert_eq!(req.end_epoch, 2);
 
         enqueue(&current, 4);
-        protocol.update_peer(id, &current, PeerChange::Disconnect);
+        protocol.on_peer_disconnected(&current, &id);
         enqueue(&current, 5);
         assert!(protocol.peers.is_empty());
         assert!(protocol.pos_peer_mapping.read().is_empty());

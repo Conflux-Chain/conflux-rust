@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use std::{
     any::Any,
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BinaryHeap, HashMap, VecDeque},
     fmt::Debug,
     mem,
     sync::{
@@ -68,17 +68,16 @@ impl RequestHandler {
         &self, io: &dyn NetworkContext, peer_id: &NodeId, request_id: u64,
     ) -> Result<RequestMessage, Error> {
         let mut peers = self.peers.lock();
-        let mut requests_queue = self.requests_queue.lock();
-        if let Some(peer) = peers.get_mut(peer_id) {
-            peer.match_request(
-                io,
-                request_id,
-                &mut *requests_queue,
-                &self.protocol_config,
-            )
-        } else {
-            bail!(Error::UnknownPeer);
+        let peer = peers.get_mut(peer_id).ok_or(Error::UnknownPeer)?;
+        if Some(&peer.session_id) != io.session_id() {
+            return Err(Error::RequestNotFound);
         }
+        peer.match_request(
+            io,
+            request_id,
+            &mut self.requests_queue.lock(),
+            &self.protocol_config,
+        )
     }
 
     /// Send request to the specified peer. If peer is `None` or send request
@@ -162,29 +161,42 @@ impl RequestHandler {
         timeout_requests
     }
 
+    fn match_timeout(
+        &self, io: &dyn NetworkContext, expired: &Arc<TimedSyncRequests>,
+    ) -> Option<(RequestMessage, Option<SessionId>)> {
+        let mut peers = self.peers.lock();
+        let peer = peers.get_mut(&expired.peer_id)?;
+        // Request IDs can be reused after the timer leaves the heap. Match
+        // the actual timer and record the timeout under the same peer lock.
+        let request = peer.inflight_requests.get(&expired.request_id)?;
+        if !Arc::ptr_eq(&request.timed_req, expired) {
+            return None;
+        }
+        let request = peer
+            .match_request(
+                io,
+                expired.request_id,
+                &mut self.requests_queue.lock(),
+                &self.protocol_config,
+            )
+            .ok()?;
+        let disconnect = peer
+            .on_timeout_should_disconnect(&self.protocol_config)
+            .then(|| peer.session_id.clone());
+        Some((request, disconnect))
+    }
+
     pub fn get_timeout_requests(
         &self, io: &dyn NetworkContext,
     ) -> Vec<RequestMessage> {
-        // Check if in-flight requests timeout
         let mut timeout_requests = Vec::new();
-        let mut peers_to_disconnect = HashSet::new();
-        for sync_req in self.get_timeout_sync_requests() {
-            if let Ok(req) =
-                self.match_request(io, &sync_req.peer_id, sync_req.request_id)
-            {
-                let peer_id = &sync_req.peer_id;
-                if let Some(request_container) =
-                    self.peers.lock().get_mut(peer_id)
-                {
-                    if request_container
-                        .on_timeout_should_disconnect(&self.protocol_config)
-                    {
-                        peers_to_disconnect.insert(*peer_id);
-                    }
+        let mut peers_to_disconnect = HashMap::new();
+        for expired in self.get_timeout_sync_requests() {
+            if let Some((req, disconnect)) = self.match_timeout(io, &expired) {
+                if let Some(session) = disconnect {
+                    peers_to_disconnect.insert(expired.peer_id, session);
                 }
                 timeout_requests.push(req);
-            } else {
-                debug!("Timeout a removed request {:?}", sync_req);
             }
         }
         let op = if self.protocol_config.demote_peer_for_timeout {
@@ -192,13 +204,13 @@ impl RequestHandler {
         } else {
             Some(UpdateNodeOperation::Failure)
         };
-        for peer_id in peers_to_disconnect {
-            // Note `self.peers` will be used in `disconnect_peer`, so we must
-            // call it without locking `self.peers`.
-            io.disconnect_peer(
+        // Disconnection takes the peer lock again and can race a reconnect.
+        for (peer_id, session) in peers_to_disconnect {
+            io.disconnect_session(
                 &peer_id,
+                &session,
                 op,
-                "too many timeout requests", /* reason */
+                "too many timeout requests",
             );
         }
 
@@ -294,13 +306,8 @@ impl RequestContainer {
     }
 
     pub fn remove_inflight_request(
-        &mut self, request_id: u64, session: Option<&SessionId>,
+        &mut self, request_id: u64,
     ) -> Option<SynchronizationPeerRequest> {
-        // A response can outlive the connection that assigned this request
-        // ID. The local timeout path has no originating socket.
-        if session.is_some_and(|id| id != &self.session_id) {
-            return None;
-        }
         if let Some(save_req) = self.inflight_requests.remove(&request_id) {
             Some(save_req)
         } else {
@@ -323,8 +330,7 @@ impl RequestContainer {
         requests_queue: &mut BinaryHeap<Arc<TimedSyncRequests>>,
         protocol_config: &ProtocolConfiguration,
     ) -> Result<RequestMessage, Error> {
-        let removed_req =
-            self.remove_inflight_request(request_id, io.session_id());
+        let removed_req = self.remove_inflight_request(request_id);
         if let Some(removed_req) = removed_req {
             removed_req
                 .timed_req
@@ -491,4 +497,31 @@ impl PartialEq for TimedSyncRequests {
     fn eq(&self, other: &Self) -> bool {
         self.timeout_time == other.timeout_time
     }
+}
+
+#[test]
+fn a_collected_timeout_cannot_expire_a_reused_request_id() {
+    use crate::pos::protocol::sync_protocol::consensus_queue_tests::{
+        block_request, TestSession,
+    };
+    let handler = RequestHandler::new(&ProtocolConfiguration {
+        max_inflight_request_count: 1,
+        ..Default::default()
+    });
+    let peer = NodeId::from([1; 64]);
+    let io = TestSession::default();
+    let start = || {
+        handler.add_peer(peer, SessionId::default());
+        handler
+            .send_request(&io, Some(peer), Box::new(block_request(0)), None)
+            .unwrap();
+        handler.requests_queue.lock().pop().unwrap()
+    };
+    let old = start();
+    handler.remove_peer(&peer);
+    let current = start();
+    assert_eq!(old.request_id, current.request_id);
+    assert!(handler.match_timeout(&io, &old).is_none());
+    assert!(handler.peers.lock()[&peer].timeout_statistics.is_empty());
+    assert!(handler.match_timeout(&io, &current).is_some());
 }
