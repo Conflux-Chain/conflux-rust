@@ -55,7 +55,7 @@ use crate::{
     session_manager::SessionManager,
     Error, HandlerWorkType, IpFilter, NatType, NetworkConfiguration,
     NetworkContext as NetworkContextTrait, NetworkIoMessage,
-    NetworkProtocolHandler, PeerInfo, ProtocolId, ProtocolInfo,
+    NetworkProtocolHandler, PeerInfo, ProtocolId, ProtocolInfo, SessionId,
     UpdateNodeOperation, NODE_TAG_ARCHIVE, NODE_TAG_NODE_TYPE,
 };
 
@@ -1058,7 +1058,10 @@ impl NetworkServiceInner {
 
         // We check dropped_nodes first to make sure we stop processing
         // communications from any dropped peers
-        let mut session_node_id = session.read().id().copied();
+        let (mut session_node_id, session_id) = {
+            let sess = session.read();
+            (sess.id().copied(), sess.session_id.clone())
+        };
         let mut pos_public_key_opt = None;
         if let Some(node_id) = session_node_id {
             let to_drop = self.dropped_nodes.read().contains(&node_id);
@@ -1158,7 +1161,8 @@ impl NetworkServiceInner {
                         handler,
                         protocol.protocol,
                         self,
-                    );
+                    )
+                    .with_session(&session_id);
                     network_context.protocol_handler().on_peer_connected(
                         &network_context,
                         session_node_id.as_ref().unwrap(),
@@ -1177,7 +1181,7 @@ impl NetworkServiceInner {
                     * so the handler_id is always 0 */
                 NetworkIoMessage::HandleProtocolMessage {
                     protocol,
-                    peer: stream,
+                    session_id: session_id.clone(),
                     node_id: *session_node_id.as_ref().unwrap(),
                     data,
                 },
@@ -1238,7 +1242,7 @@ impl NetworkServiceInner {
         &self, token: StreamToken, io: &IoContext<NetworkIoMessage>,
         remote: bool, op: Option<UpdateNodeOperation>, reason: &str,
     ) {
-        let mut to_disconnect: Vec<ProtocolId> = Vec::new();
+        let mut to_disconnect = Vec::new();
         let mut failure_id = None;
         let mut deregister = false;
 
@@ -1254,7 +1258,8 @@ impl NetworkServiceInner {
                     if sess.is_ready() {
                         for (p, _) in self.handlers.read().iter() {
                             if sess.have_capability(*p) {
-                                to_disconnect.push(*p);
+                                to_disconnect
+                                    .push((*p, sess.session_id.clone()));
                                 sess.send_disconnect(DisconnectReason::Custom(
                                     reason.into(),
                                 ));
@@ -1296,9 +1301,10 @@ impl NetworkServiceInner {
                 }
             }
 
-            for p in to_disconnect {
+            for (p, session_id) in to_disconnect {
                 if let Some(h) = self.handlers.read().get(&p).cloned() {
-                    let network_context = NetworkContext::new(io, h, p, self);
+                    let network_context = NetworkContext::new(io, h, p, self)
+                        .with_session(&session_id);
                     network_context
                         .protocol_handler()
                         .on_peer_disconnected(&network_context, &id);
@@ -1317,7 +1323,7 @@ impl NetworkServiceInner {
         &self, node_id: &NodeId, io: &IoContext<NetworkIoMessage>,
         remote: bool, op: Option<UpdateNodeOperation>, reason: &str,
     ) -> bool {
-        let mut to_disconnect: Vec<ProtocolId> = Vec::new();
+        let mut to_disconnect = Vec::new();
         let mut deregister = false;
         let mut token = 0;
 
@@ -1330,7 +1336,7 @@ impl NetworkServiceInner {
                 if sess.is_ready() {
                     for (p, _) in self.handlers.read().iter() {
                         if sess.have_capability(*p) {
-                            to_disconnect.push(*p);
+                            to_disconnect.push((*p, sess.session_id.clone()));
                             sess.send_disconnect(DisconnectReason::Custom(
                                 reason.into(),
                             ));
@@ -1371,9 +1377,10 @@ impl NetworkServiceInner {
             }
         }
 
-        for p in to_disconnect {
+        for (p, session_id) in to_disconnect {
             if let Some(h) = self.handlers.read().get(&p).cloned() {
-                let network_context = NetworkContext::new(io, h, p, self);
+                let network_context = NetworkContext::new(io, h, p, self)
+                    .with_session(&session_id);
                 network_context
                     .protocol_handler()
                     .on_peer_disconnected(&network_context, node_id);
@@ -1750,7 +1757,7 @@ impl IoHandler<NetworkIoMessage> for NetworkServiceInner {
             }
             NetworkIoMessage::HandleProtocolMessage {
                 ref protocol,
-                peer: _,
+                ref session_id,
                 ref node_id,
                 ref data,
             } => {
@@ -1759,7 +1766,8 @@ impl IoHandler<NetworkIoMessage> for NetworkServiceInner {
                     self.handlers.read().get(protocol).cloned()
                 {
                     let network_context =
-                        NetworkContext::new(io, handler, *protocol, self);
+                        NetworkContext::new(io, handler, *protocol, self)
+                            .with_session(session_id);
                     network_context.protocol_handler().on_message(
                         &network_context,
                         node_id,
@@ -1912,6 +1920,7 @@ impl PartialEq for DelayMessageContext {
 
 /// Wrapper around network service.
 pub struct NetworkContext<'a> {
+    session_id: Option<&'a SessionId>,
     io: &'a IoContext<NetworkIoMessage>,
     handler: Arc<dyn NetworkProtocolHandler + Sync>,
     protocol: ProtocolId,
@@ -1927,12 +1936,18 @@ impl<'a> NetworkContext<'a> {
     ) -> NetworkContext<'a> {
         let min_supported_version = handler.minimum_supported_version();
         NetworkContext {
+            session_id: None,
             io,
             handler,
             protocol,
             min_supported_version,
             network_service,
         }
+    }
+
+    fn with_session(mut self, session_id: &'a SessionId) -> Self {
+        self.session_id = Some(session_id);
+        self
     }
 
     pub fn protocol_handler(&self) -> &dyn NetworkProtocolHandler {
@@ -1942,6 +1957,8 @@ impl<'a> NetworkContext<'a> {
 
 impl<'a> NetworkContextTrait for NetworkContext<'a> {
     fn get_protocol(&self) -> ProtocolId { self.protocol }
+
+    fn session_id(&self) -> Option<&SessionId> { self.session_id }
 
     fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool> {
         self.network_service.get_peer_connection_origin(node_id)

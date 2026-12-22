@@ -206,6 +206,17 @@ pub enum NatType {
     NatPMP,
 }
 
+/// Local identity of one transport connection. Stream tokens can be reused
+/// while work from an earlier connection is still in a socket worker's queue.
+#[derive(Clone, Debug, Default)]
+pub struct SessionId(Arc<()>);
+
+impl PartialEq for SessionId {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
+impl Eq for SessionId {}
+
 #[derive(Clone)]
 pub enum NetworkIoMessage {
     Start,
@@ -232,7 +243,7 @@ pub enum NetworkIoMessage {
     },
     HandleProtocolMessage {
         protocol: ProtocolId,
-        peer: PeerId,
+        session_id: SessionId,
         node_id: NodeId,
         data: Vec<u8>,
     },
@@ -273,6 +284,9 @@ pub enum UpdateNodeOperation {
 
 pub trait NetworkContext {
     fn get_protocol(&self) -> ProtocolId;
+
+    /// Connection that originated this callback, if it is session-bound.
+    fn session_id(&self) -> Option<&SessionId> { None }
 
     fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool>;
 

@@ -20,7 +20,7 @@ use diem_types::{
 };
 use network::{
     node_table::NodeId, service::ProtocolVersion, NetworkContext,
-    NetworkProtocolHandler, NetworkService, UpdateNodeOperation,
+    NetworkProtocolHandler, NetworkService, SessionId, UpdateNodeOperation,
 };
 
 use crate::{
@@ -51,16 +51,21 @@ type TimerToken = usize;
 #[derive(Default)]
 pub struct PeerState {
     id: NodeId,
+    session_id: SessionId,
     // TODO(lpl): Only keep AccountAddress?
     pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
 }
 
 impl PeerState {
     pub fn new(
-        id: NodeId,
+        id: NodeId, session_id: SessionId,
         pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
     ) -> Self {
-        Self { id, pos_public_key }
+        Self {
+            id,
+            session_id,
+            pos_public_key,
+        }
     }
 
     pub fn set_pos_public_key(
@@ -123,7 +128,6 @@ pub struct Context<'a> {
     pub peer: NodeId,
     pub peer_hash: H256,
     pub manager: &'a HotStuffSynchronizationProtocol,
-    session: Option<Arc<RwLock<PeerState>>>,
     encoded_len: usize,
 }
 
@@ -133,7 +137,7 @@ impl<'a> Context<'a> {
     ) -> Result<(), Error> {
         self.manager.enqueue_remote(
             &self.peer_hash,
-            self.session.as_ref().ok_or(Error::UnknownPeer)?,
+            self.io.session_id().ok_or(Error::UnknownPeer)?,
             self.encoded_len,
             msg,
         )
@@ -172,52 +176,100 @@ pub struct HotStuffSynchronizationProtocol {
     pub pos_peer_mapping: RwLock<HashMap<AccountAddress, H256>>,
 }
 
-impl HotStuffSynchronizationProtocol {
-    fn register_peer(
-        &self, hash: H256, id: NodeId,
-        keys: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
-    ) {
-        let state = Arc::new(RwLock::new(PeerState::new(id, keys)));
-        let retired = {
-            let mut peers = self.peers.0.write();
-            peers.insert(hash, state).and_then(|_| {
-                self.consensus_network_task.consensus_inbox.take_peer(id)
-            })
-        };
-        drop(retired);
-    }
+enum PeerChange {
+    Connect(Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>),
+    Disconnect,
+}
 
-    fn unregister_peer(
-        &self, hash: &H256, id: NodeId,
-    ) -> Option<Arc<RwLock<PeerState>>> {
-        let (state, retired) = {
-            let mut peers = self.peers.0.write();
-            let state = peers.remove(hash)?;
-            (
-                state,
-                self.consensus_network_task.consensus_inbox.take_peer(id),
-            )
+impl HotStuffSynchronizationProtocol {
+    fn update_peer(&self, id: NodeId, session: &SessionId, change: PeerChange) {
+        let hash = keccak(id);
+        // Serialize lifecycle changes in the same order as send_to: routes
+        // before peers. A late disconnect must leave the new session alone.
+        let mut routes = self.pos_peer_mapping.write();
+        let mut peers = self.peers.0.write();
+        let (old, current) = match change {
+            PeerChange::Connect(keys) => {
+                let state = Arc::new(RwLock::new(PeerState::new(
+                    id,
+                    session.clone(),
+                    keys,
+                )));
+                (peers.insert(hash, state.clone()), Some(state))
+            }
+            PeerChange::Disconnect => {
+                if !peers
+                    .get(&hash)
+                    .is_some_and(|p| &p.read().session_id == session)
+                {
+                    return;
+                }
+                (peers.remove(&hash), None)
+            }
         };
+        let retired = old.as_ref().and_then(|_| {
+            self.consensus_network_task.consensus_inbox.take_peer(id)
+        });
+        drop(peers);
+
+        // Replacement must retire the old route and requests even if the
+        // previous connection's disconnect callback has not run yet.
+        let previous =
+            old.as_ref().and_then(|p| p.read().account_address().ok());
+        if let Some(address) = previous {
+            if routes.get(&address) == Some(&hash) {
+                routes.remove(&address);
+            }
+        }
+        let requests =
+            old.and_then(|_| self.request_manager.take_peer_requests(&id));
+        if current.is_some() {
+            self.request_manager.on_peer_connected(&id);
+        }
+        let account = current.and_then(|p| p.read().account_address().ok());
+        if let Some(address) = account {
+            routes.insert(address, hash);
+        }
+        // Mempool tracks PoS connectivity by NodeId across replacements.
+        if previous.is_some() != account.is_some() {
+            let event = if account.is_some() {
+                NetworkEvent::PeerConnected
+            } else {
+                NetworkEvent::PeerDisconnected
+            };
+            if let Err(e) = self
+                .mempool_network_task
+                .network_events_tx
+                .push((id, discriminant(&event)), (id, event))
+            {
+                warn!("error sending peer event: e={:?}", e);
+            }
+        }
+        drop(routes);
         drop(retired);
-        Some(state)
+        if let Some(requests) = requests {
+            for mut msg in requests {
+                msg.request.notify_error(Error::RpcCancelledByDisconnection);
+            }
+        }
     }
 
     fn enqueue_remote(
-        &self, hash: &H256, original: &Arc<RwLock<PeerState>>,
-        encoded_len: usize, msg: ConsensusMsg,
+        &self, hash: &H256, session_id: &SessionId, encoded_len: usize,
+        msg: ConsensusMsg,
     ) -> Result<(), Error> {
         // Keep the session check and admission atomic with unregister/replace.
         // Ownership of unused payloads leaves this scope before they drop.
         let result = {
             let peers = self.peers.0.read();
-            if !peers
-                .get(hash)
-                .is_some_and(|peer| Arc::ptr_eq(peer, original))
-            {
+            let Some(peer) = peers.get(hash) else {
                 return Ok(());
-            }
+            };
             let (id, account) = {
-                let state = original.read();
+                let state = peer.read();
+                if &state.session_id != session_id {
+                    return Ok(());
+                }
                 (state.id, state.account_address()?)
             };
             self.consensus_network_task.consensus_inbox.enqueue_remote(
@@ -405,14 +457,21 @@ impl HotStuffSynchronizationProtocol {
         msg: &[u8],
     ) -> Result<(), Error> {
         trace!("Dispatching message: peer={:?}, msg_id={:?}", peer, msg_id);
-        let (peer_hash, session) = if !io.is_peer_self(peer) {
+        let peer_hash = if !io.is_peer_self(peer) {
             if *peer == NodeId::default() {
                 return Err(Error::UnknownPeer);
             }
             let hash = keccak(peer);
-            (hash, Some(self.peers.get(&hash).ok_or(Error::UnknownPeer)?))
+            // Work queued on the socket worker may outlive its connection.
+            // Ignore stale frames without disconnecting the replacement.
+            if !self.peers.get(&hash).is_some_and(|state| {
+                Some(&state.read().session_id) == io.session_id()
+            }) {
+                return Ok(());
+            }
+            hash
         } else {
-            (self.own_node_hash, self.peers.get(&self.own_node_hash))
+            self.own_node_hash
         };
 
         let ctx = Context {
@@ -420,7 +479,6 @@ impl HotStuffSynchronizationProtocol {
             peer: *peer,
             io,
             manager: self,
-            session,
             encoded_len: msg.len(),
         };
 
@@ -531,72 +589,19 @@ impl NetworkProtocolHandler for HotStuffSynchronizationProtocol {
             debug!("Peer does not exist when just connected");
             return;
         }
-        let peer_hash = keccak(node_id);
-
-        // Unconditionally replace any existing entry. The network layer
-        // already serializes session conflicts via update_ingress_node_id
-        // and calls on_peer_disconnected before on_peer_connected; any
-        // entry observed here is a stale leftover from a thread race
-        // between simultaneous connections to the same peer.
-        self.register_peer(peer_hash, *node_id, pos_public_key.clone());
-        self.request_manager.on_peer_connected(node_id);
-
-        if let Some(public_key) = pos_public_key {
-            self.pos_peer_mapping.write().insert(
-                from_consensus_public_key(&public_key.0, &public_key.1),
-                peer_hash,
-            );
-            let event = NetworkEvent::PeerConnected;
-            if let Err(e) = self
-                .mempool_network_task
-                .network_events_tx
-                .push((*node_id, discriminant(&event)), (*node_id, event))
-            {
-                warn!("error sending PeerConnected: e={:?}", e);
-            }
-        } else {
-            info!(
-                "pos public key is not provided for peer peer_hash={:?}",
-                peer_hash
+        if let Some(session) = io.session_id() {
+            self.update_peer(
+                *node_id,
+                session,
+                PeerChange::Connect(pos_public_key),
             );
         }
-
-        debug!(
-            "hsb on_peer_connected: peer {:?}, peer_hash {:?}, peer count {}",
-            node_id,
-            peer_hash,
-            self.peers.len()
-        );
     }
 
     fn on_peer_disconnected(&self, io: &dyn NetworkContext, peer: &NodeId) {
-        let peer_hash = keccak(*peer);
-        if let Some(peer_state) = self.unregister_peer(&peer_hash, *peer) {
-            if let Some(pos_public_key) = &peer_state.read().pos_public_key {
-                self.pos_peer_mapping.write().remove(
-                    &from_consensus_public_key(
-                        &pos_public_key.0,
-                        &pos_public_key.1,
-                    ),
-                );
-            }
+        if let Some(session) = io.session_id() {
+            self.update_peer(*peer, session, PeerChange::Disconnect);
         }
-        // notify pos mempool
-        let event = NetworkEvent::PeerDisconnected;
-        if let Err(e) = self
-            .mempool_network_task
-            .network_events_tx
-            .push((*peer, discriminant(&event)), (*peer, event))
-        {
-            warn!("error sending PeerDisconnected: e={:?}", e);
-        }
-
-        self.request_manager.on_peer_disconnected(io, peer);
-        debug!(
-            "hsb on_peer_disconnected: peer={}, peer count {}",
-            peer,
-            self.peers.len()
-        );
     }
 
     fn on_timeout(&self, io: &dyn NetworkContext, timer: TimerToken) {
@@ -641,20 +646,24 @@ mod consensus_queue_tests {
     use futures::{FutureExt, StreamExt};
 
     #[test]
-    fn disconnect_and_replacement_release_pending_messages_and_reject_stale_decodes(
-    ) {
+    fn reconnect_ignores_old_frames_and_late_disconnects() {
         let (task, mut rx) = ConsensusNetworkTask::new();
+        let (mempool, mut events) = MempoolNetworkTask::new();
         let protocol = HotStuffSynchronizationProtocol::new(
             H256::zero(),
             task,
-            MempoolNetworkTask::new().0,
+            mempool,
             ProtocolConfiguration::default(),
         );
         let id = NodeId::from([1; 64]);
         let hash = keccak(id);
-        let signer = ValidatorSigner::from_int(1);
-        let keys =
-            Some((signer.public_key(), signer.vrf_public_key().unwrap()));
+        let connect = |session, seed| {
+            let signer = ValidatorSigner::random([seed; 32]);
+            let keys = (signer.public_key(), signer.vrf_public_key().unwrap());
+            let address = from_consensus_public_key(&keys.0, &keys.1);
+            protocol.update_peer(id, session, PeerChange::Connect(Some(keys)));
+            address
+        };
         let request = |end_epoch| {
             ConsensusMsg::EpochRetrievalRequest(Box::new(
                 EpochRetrievalRequest {
@@ -675,22 +684,26 @@ mod consensus_queue_tests {
                 .unwrap();
         };
 
-        protocol.register_peer(hash, id, keys.clone());
-        let first = protocol.peers.get(&hash).unwrap();
-        enqueue(&first, 1);
-        protocol.unregister_peer(&hash, id);
-        enqueue(&first, 2);
+        let old = SessionId::default();
+        let current = SessionId::default();
+        let first = connect(&old, 1);
+        enqueue(&old, 1);
+        let second = connect(&current, 2);
+        assert_ne!(first, second);
         assert!(rx.consensus_messages.next().now_or_never().is_none());
 
-        protocol.register_peer(hash, id, keys.clone());
-        let second = protocol.peers.get(&hash).unwrap();
-        enqueue(&second, 3);
-        protocol.register_peer(hash, id, keys);
-        assert!(rx.consensus_messages.next().now_or_never().is_none());
-        let current = protocol.peers.get(&hash).unwrap();
-        enqueue(&current, 4);
-        enqueue(&first, 5);
-        enqueue(&second, 6);
+        enqueue(&current, 2);
+        enqueue(&old, 3);
+        protocol.update_peer(id, &old, PeerChange::Disconnect);
+        assert_eq!(
+            *protocol.pos_peer_mapping.read(),
+            HashMap::from([(second, hash)])
+        );
+        assert!(matches!(
+            events.network_events.next().now_or_never(),
+            Some(Some((_, NetworkEvent::PeerConnected)))
+        ));
+        assert!(events.network_events.next().now_or_never().is_none());
         let (_, msg) = rx
             .consensus_messages
             .next()
@@ -700,7 +713,13 @@ mod consensus_queue_tests {
         let ConsensusMsg::EpochRetrievalRequest(req) = msg else {
             panic!("expected epoch request")
         };
-        assert_eq!(req.end_epoch, 4);
+        assert_eq!(req.end_epoch, 2);
+
+        enqueue(&current, 4);
+        protocol.update_peer(id, &current, PeerChange::Disconnect);
+        enqueue(&current, 5);
+        assert!(protocol.peers.is_empty());
+        assert!(protocol.pos_peer_mapping.read().is_empty());
         assert!(rx.consensus_messages.next().now_or_never().is_none());
     }
 }

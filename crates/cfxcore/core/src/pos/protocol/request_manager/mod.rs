@@ -153,19 +153,12 @@ impl RequestManager {
         self.request_handler.add_peer(*peer);
     }
 
-    pub fn on_peer_disconnected(
-        &self, _io: &dyn NetworkContext, peer: &NodeId,
-    ) {
-        if let Some(unfinished_requests) =
-            self.request_handler.remove_peer(peer)
-        {
-            for mut msg in unfinished_requests {
-                msg.request
-                    .notify_error(Error::RpcCancelledByDisconnection.into());
-            }
-        } else {
-            debug!("Peer already removed form request manager when disconnected peer={}", peer);
-        }
+    /// Detach outstanding requests so the protocol can notify their callers
+    /// after releasing the peer registry locks.
+    pub(super) fn take_peer_requests(
+        &self, peer: &NodeId,
+    ) -> Option<Vec<RequestMessage>> {
+        self.request_handler.remove_peer(peer)
     }
 }
 
