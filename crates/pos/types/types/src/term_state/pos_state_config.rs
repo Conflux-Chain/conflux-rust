@@ -197,8 +197,10 @@ impl PosStateConfigTrait for OnceCell<PosStateConfig> {
 
     fn out_queue_locked_views(&self, view: u64) -> u64 {
         let conf = self.get().unwrap();
-        // Replay the original priority until the fix, even after CIP-136.
-        if self.out_queue_fix_active(view) {
+        // Preserve the original priority until both transitions are active.
+        if view >= conf.cip136_transition_view
+            && self.out_queue_fix_active(view)
+        {
             conf.cip136_out_queue_locked_views
         } else if view >= conf.fix_cip99_transition_view {
             conf.fix_cip99_out_queue_locked_views
@@ -313,6 +315,32 @@ impl Default for PosStateConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn out_queue_fix_does_not_activate_cip136_early() {
+        for (cip136_transition_view, delay) in [(30, 2880), (u64::MAX, 1440)] {
+            let config = OnceCell::with_value(PosStateConfig {
+                out_queue_fix_transition_view: 0,
+                cip99_transition_view: 10,
+                cip99_out_queue_locked_views: 18720,
+                fix_cip99_transition_view: 20,
+                fix_cip99_out_queue_locked_views: 1440,
+                cip136_transition_view,
+                cip136_out_queue_locked_views: 2880,
+                ..Default::default()
+            });
+            assert!(config.out_queue_fix_active(0));
+            for (view, expected) in [
+                (0, OUT_QUEUE_LOCKED_VIEWS),
+                (10, 18720),
+                (29, 1440),
+                (30, delay),
+            ] {
+                assert_eq!(config.out_queue_locked_views(view), expected);
+                assert_eq!(config.force_retired_locked_views(view), expected);
+            }
+        }
+    }
 
     fn with_cip173_at(view: u64) -> PosStateConfig {
         PosStateConfig {
