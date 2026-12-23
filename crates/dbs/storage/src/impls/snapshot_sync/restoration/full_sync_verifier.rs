@@ -180,7 +180,7 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
             maybe_right_proof,
             maybe_key_range_right_excl.as_ref().map(|v| &**v),
             self.merkle_root.clone(),
-        );
+        )?;
 
         let chunk_rebuilder = chunk_verifier.restore(keys, &values)?;
         if chunk_rebuilder.is_valid {
