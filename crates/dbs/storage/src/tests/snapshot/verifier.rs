@@ -591,6 +591,27 @@ impl SnapshotDbManagerTrait for FakeSnapshotDbManager {
 }
 
 #[test]
+fn test_full_sync_rejects_deletion_marker() {
+    let db = FakeSnapshotDbManager::default();
+    let mut verifier = FullSyncVerifier::new(
+        1,
+        vec![],
+        vec![],
+        MERKLE_NULL_NODE,
+        &db,
+        &NULL_EPOCH,
+        0,
+    )
+    .unwrap();
+
+    assert!(!verifier
+        .restore_chunk(&None, &vec![vec![1]], vec![vec![]])
+        .unwrap());
+    assert!(!verifier.is_completed());
+    assert!(db.temp_snapshot.lock().kv.is_empty());
+}
+
+#[test]
 fn test_full_sync_verifier_one_chunk() {
     let mut rng = get_rng_for_test();
     let mut keys: Vec<Vec<u8>> = generate_keys(TEST_NUMBER_OF_KEYS);
