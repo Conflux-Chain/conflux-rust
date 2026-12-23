@@ -27,7 +27,7 @@ use std::{
     cmp::{max, min},
     collections::HashSet,
     fmt::Display,
-    ops::{Mul, Shl},
+    ops::Shl,
 };
 
 enum SponsoredType {
@@ -397,7 +397,9 @@ impl<'a> EstimationContext<'a> {
         if !request.has_gas_limit {
             executed.gas_used = estimated_gas_limit;
             executed.gas_charged = estimated_gas_limit;
-            executed.fee = estimated_gas_limit.mul(tx.gas_price());
+            // Gas was not charged, so the supplied price may exceed what
+            // any balance can afford. Match the fee checks below.
+            executed.fee = estimated_gas_limit.saturating_mul(*tx.gas_price());
         }
 
         // If we don't charge gas, recheck the current gas_fee is ok for
@@ -492,9 +494,14 @@ fn estimated_gas_limit(executed: &Executed, tx: &SignedTransaction) -> U256 {
             .iter()
             .map(|&x| if x == 0 { 10 } else { 40 })
             .sum::<u64>();
-    let estimated =
-        executed.ext_result.get::<GasLimitEstimationKey>().unwrap() * 7 / 6
-            + executed.base_gas;
+    let estimated = {
+        let raw = executed.ext_result.get::<GasLimitEstimationKey>().unwrap();
+        let scaled = raw
+            .checked_mul(U256::from(7))
+            .map(|v| v / U256::from(6))
+            .unwrap_or(U256::MAX);
+        scaled.saturating_add(executed.base_gas.into())
+    };
     U256::max(
         eip7623_gas_limit.into(),
         U256::max(estimated, cip130_min_gas_limit),

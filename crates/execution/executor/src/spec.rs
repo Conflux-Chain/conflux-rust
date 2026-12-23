@@ -158,6 +158,8 @@ pub struct TransitionsEpochHeight {
     pub eip2935: BlockHeight,
     /// EIP-2537: Precompile for BLS12-381 curve operations
     pub eip2537: BlockHeight,
+    /// Local BLS12-381 independent curve-validation repair gate.
+    pub bls12_curve_check: BlockHeight,
     /// EIP-7623: Increase calldata cost
     pub eip7623: BlockHeight,
     pub cip_c2_fix: BlockHeight,
@@ -177,12 +179,20 @@ pub struct TransitionsEpochHeight {
     /// CIP-176: Merge Storage Keys of Repeated Addresses in an Access List
     pub cip176: BlockHeight,
     pub cip_hn_fix: BlockHeight,
+    /// Count the standard block-item size of each transaction from this
+    /// height. None until a network schedules the change.
+    pub tx_rlp_size: Option<BlockHeight>,
+    pub warm_skipped_call_delegation: Option<BlockHeight>,
+    /// Correct CIP-107 storage collateral refunds at an explicit epoch.
+    pub cip107_refund_fix: Option<BlockHeight>,
 }
 
 impl Default for CommonParams {
     fn default() -> Self {
         let mut base_block_rewards = BTreeMap::new();
         base_block_rewards.insert(0, INITIAL_BASE_MINING_REWARD_IN_UCFX.into());
+        let mut transition_heights = TransitionsEpochHeight::default();
+        transition_heights.bls12_curve_check = u64::MAX;
         CommonParams {
             maximum_extra_data_size: 0x20,
             network_id: 0x1,
@@ -198,7 +208,7 @@ impl Default for CommonParams {
             params_dao_vote_period: DAO_PARAMETER_VOTE_PERIOD,
             early_set_internal_contracts_states: false,
             transition_numbers: Default::default(),
-            transition_heights: Default::default(),
+            transition_heights,
             min_base_price: SpaceMap::default(),
             max_difficulty_guard: None,
             max_finalize_confirmation_guard: None,
@@ -226,6 +236,11 @@ impl CommonParams {
         spec.cip_sigma_fix = number >= self.transition_numbers.cip_sigma_fix;
         spec.params_dao_vote_period = self.params_dao_vote_period;
         spec.cip107 = number >= self.transition_numbers.cip107;
+        spec.cip107_refund_fix = spec.cip107
+            && self
+                .transition_heights
+                .cip107_refund_fix
+                .is_some_and(|transition| height >= transition);
         spec.cip118 = number >= self.transition_numbers.cip118;
         spec.cip119 = number >= self.transition_numbers.cip119;
         spec.cip131 = number >= self.transition_numbers.cip131;
@@ -254,6 +269,12 @@ impl CommonParams {
         spec.cip174 = height >= self.transition_heights.cip174;
         spec.cip175 = height >= self.transition_heights.cip175;
         spec.cip176 = height >= self.transition_heights.cip176;
+        spec.warm_skipped_call_delegation = spec.cip7702
+            && spec.cip645.eip_cold_warm_access
+            && self
+                .transition_heights
+                .warm_skipped_call_delegation
+                .is_some_and(|activation| height >= activation);
 
         spec.overwrite_gas_plan_by_cip();
 

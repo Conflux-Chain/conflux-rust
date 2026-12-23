@@ -14,7 +14,9 @@ use crate::{
             GetBlocks, GetCompactBlocks, GetTransactions,
             GetTransactionsFromTxHashes, Key, KeyContainer, TransactionDigests,
         },
-        request_manager::request_batcher::RequestBatcher,
+        request_manager::request_batcher::{
+            submit_initial_batch, RequestBatcher,
+        },
         synchronization_protocol_handler::{AsyncTaskQueue, RecoverPublicTask},
         synchronization_state::PeerFilter,
         Error,
@@ -246,22 +248,18 @@ impl RequestManager {
             return;
         }
 
-        if let Err(e) = self.request_handler.send_request(
-            io,
-            peer,
-            request,
-            Some(next_delay),
-        ) {
-            debug!("request_with_delay: send_request fails, peer={:?}, request={:?}", peer, e);
-            // These requests are not actually sent,
-            // and they will not be inserted into requests_queue,
-            // so remove them from net_inflight_blocks.
-            if let Some(hashes) = try_get_block_hashes(&e) {
-                self.remove_net_inflight_blocks(hashes.iter())
+        // Only immediate requests need a first batch. The waiting queue
+        // will split any remainder when it selects peers.
+        if let Some(unsent) = submit_initial_batch(request, |batch| {
+            self.request_handler
+                .send_request(io, peer, batch, Some(next_delay))
+        }) {
+            if let Some(hashes) = try_get_block_hashes(&unsent) {
+                self.remove_net_inflight_blocks(hashes.iter());
             }
             self.waiting_requests.lock().push(TimedWaitingRequest::new(
                 Instant::now() + cur_delay,
-                WaitingRequest(e, next_delay),
+                WaitingRequest(unsent, next_delay),
                 None,
             ));
         }

@@ -2,9 +2,10 @@ pub mod nth_root;
 
 pub use nth_root::{nth_inv_root, nth_root};
 
-use cfx_types::U256;
+use cfx_types::{U256, U512};
 use num::integer::Roots;
 
+/// Returns the square root of `input` rounded down to an integer.
 pub fn sqrt_u256(input: U256) -> U256 {
     let bits = input.bits();
     if bits <= 64 {
@@ -28,8 +29,9 @@ pub fn sqrt_u256(input: U256) -> U256 {
     * Step 2: use the Newton's method to estimate the accurate value.
     =================================================================*/
     let mut root = init_root;
-    // Will iterate for at most 4 rounds.
-    while root * root > input {
+    let wide_input = U512::from(input);
+    // The initial estimate can be 2^128, so its square needs 257 bits.
+    while root.full_mul(root) > wide_input {
         root = (input / root + root) / 2;
     }
 
@@ -57,4 +59,14 @@ pub fn power_two_fractional(ratio: u64, increase: bool, precision: u8) -> U256 {
     base >>= (254 - precision) as usize;
     // Computing error < 5.2 * 2 ^ -127
     base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sqrt_u256, U256};
+
+    #[test]
+    fn sqrt_u256_handles_max_input() {
+        assert_eq!(sqrt_u256(U256::MAX), U256::from(u128::MAX));
+    }
 }

@@ -727,7 +727,7 @@ impl BlockExecutor for Executor {
         let mut committed_blocks = Vec::new();
         let mut signatures_vec = Vec::new();
         if ledger_info_with_sigs.ledger_info().epoch() != 0 {
-            for (i, b) in blocks.iter().enumerate() {
+            for b in &blocks {
                 let ledger_block = self
                     .consensus_db
                     .get_ledger_block(&b.id())
@@ -751,14 +751,18 @@ impl BlockExecutor for Executor {
                         .pos_state()
                         .skipped(),
                 });
-                // The signatures of each block is in the qc of the next block.
-                if i != 0 {
+                // The committed child's QC is the vote record used for rewards.
+                // The first child also corrects the previous batch's last
+                // block. Skip the unsigned QC for the epoch's virtual genesis.
+                let qc = ledger_block.quorum_cert();
+                if !qc.ledger_info().signatures().is_empty() {
                     signatures_vec.push((
-                        ledger_block.quorum_cert().certified_block().id(),
-                        ledger_block.quorum_cert().ledger_info().clone(),
+                        qc.certified_block().id(),
+                        qc.ledger_info().clone(),
                     ));
                 }
             }
+            // Keep signatures available to RPC until a child commits.
             let last_block = blocks.last().expect("not empty").id();
             if let Some(qc) = self.consensus_db.get_qc_for_block(&last_block)? {
                 signatures_vec.push((last_block, qc.ledger_info().clone()));

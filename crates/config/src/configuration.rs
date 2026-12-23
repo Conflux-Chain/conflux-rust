@@ -124,6 +124,7 @@ build_config! {
         (log_conf, (Option<String>), None)
         (log_file, (Option<String>), None)
         (max_block_size_in_bytes, (usize), MAX_BLOCK_SIZE_IN_BYTES)
+        (tx_rlp_size_transition_height, (Option<u64>), None)
         (evm_transaction_block_ratio,(u64),EVM_TRANSACTION_BLOCK_RATIO)
         (evm_transaction_gas_ratio,(u64),EVM_TRANSACTION_GAS_RATIO)
         (metrics_enabled, (bool), false)
@@ -198,6 +199,7 @@ build_config! {
         (c2_fix_transition_height, (Option<u64>), Some(118580000))
         // V3.0
         (eoa_code_transition_height, (Option<u64>), Some(129680000))
+        (bls12_curve_check_transition_height, (Option<u64>), None)
         (cip151_transition_height, (Option<u64>), None)
         (cip645_transition_height, (Option<u64>), None)
         (cip145_fix_transition_height, (Option<u64>), None)
@@ -219,6 +221,10 @@ build_config! {
         (nonce64_transition_height, (Option<u64>), Some(162_236_200))
         (max_difficulty_guard, (Option<U256>), Some(U256::from(30_000_000_000_000u64)))
         (max_finalize_confirmation_guard, (Option<u64>), Some(600))
+
+        // Unscheduled consensus upgrades.
+        (warm_skipped_call_delegation_transition_height, (Option<u64>), None)
+        (cip107_refund_fix_transition_height, (Option<u64>), None)
 
         // Mining section.
         (mining_author, (Option<String>), None)
@@ -1539,6 +1545,10 @@ impl Configuration {
             self.raw_conf.eoa_code_transition_height.unwrap_or(default_transition_time);
             params.transition_heights => { cip150, cip151, cip152, cip154, cip7702, cip645, eip2537, eip2935, eip7623, cip145_fix }
         );
+        params.transition_heights.bls12_curve_check = self
+            .raw_conf
+            .bls12_curve_check_transition_height
+            .unwrap_or(u64::MAX);
         if let Some(x) = self.raw_conf.cip151_transition_height {
             params.transition_heights.cip151 = x;
         }
@@ -1577,10 +1587,17 @@ impl Configuration {
         if let Some(x) = self.raw_conf.hn_fix_transition_height {
             params.transition_heights.cip_hn_fix = x;
         }
+        params.transition_heights.tx_rlp_size =
+            self.raw_conf.tx_rlp_size_transition_height;
 
         params.max_difficulty_guard = self.raw_conf.max_difficulty_guard;
         params.max_finalize_confirmation_guard =
             self.raw_conf.max_finalize_confirmation_guard;
+
+        params.transition_heights.warm_skipped_call_delegation =
+            self.raw_conf.warm_skipped_call_delegation_transition_height;
+        params.transition_heights.cip107_refund_fix =
+            self.raw_conf.cip107_refund_fix_transition_height;
     }
 }
 
@@ -1688,6 +1705,20 @@ mod tests {
         for h in [height, height + 1] {
             assert!(!pow.accepts_nonce_width(&wide, h));
             assert!(pow.accepts_nonce_width(&U256::from(u64::MAX), h));
+        }
+    }
+
+    #[test]
+    fn tx_rlp_size_transition_requires_an_explicit_height() {
+        let mut config = super::Configuration::default();
+        super::CIP112_TRANSITION_HEIGHT.get_or_init(|| u64::MAX);
+        config.raw_conf.default_transition_time = Some(0);
+        config.raw_conf.cip172_transition_height = Some(1);
+        for height in [None, Some(0), Some(42)] {
+            config.raw_conf.tx_rlp_size_transition_height = height;
+            let mut params = cfx_executor::spec::CommonParams::default();
+            config.set_cips(&mut params);
+            assert_eq!(params.transition_heights.tx_rlp_size, height);
         }
     }
 

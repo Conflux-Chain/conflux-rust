@@ -1,0 +1,32 @@
+# TokHive PR review: https://tokhive.ai
+# Reviews each pull request with the model and settings chosen in the
+# TokHive console. The pull request's code is only read, never run.
+name: TokHive PR review
+# Quoted: unquoted, YAML reads " #" and what follows as a comment.
+run-name: "TokHive PR review #${{ inputs.pull_request }} ${{ inputs.title }}"
+
+on:
+  # TokHive starts this workflow for each change to a pull request, and again
+  # for a /tokhive review comment, with the pull request's number.
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: Pull request number
+        required: true
+      title:
+        description: Pull request title, which only names the run
+        required: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: tokhive-review-${{ inputs.pull_request }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    uses: tokhive/review-action/.github/workflows/review.yml@v1
+    with:
+      hive-url: https://console.tokhive.ai

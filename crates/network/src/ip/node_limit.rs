@@ -239,17 +239,28 @@ impl NodeIpLimit {
         false
     }
 
-    /// Demote `id` from trusted to untrusted
+    /// Transfer an existing quota slot without changing either IP index.
+    pub fn promote(&mut self, id: &NodeId) -> bool {
+        let Some(subnet) = self.subnet(id) else {
+            return false;
+        };
+        if !Self::remove_with_buckets(&mut self.untrusted_buckets, subnet, id) {
+            return false;
+        }
+        self.trusted_buckets
+            .get_mut_or_insert_with(subnet, NodeBucket::default)
+            .add(*id)
+    }
+
+    /// Demote `id` from trusted to untrusted.
     pub fn demote(&mut self, id: &NodeId) {
-        if let Some(ip) = self.node_index.get(id) {
-            let subnet = self.subnet_type.subnet(ip);
-            if let Some(b) = self.trusted_buckets.get_mut(&subnet) {
-                if b.remove(id) {
-                    if let Some(b) = self.untrusted_buckets.get_mut(&subnet) {
-                        b.add(*id);
-                    }
-                }
-            }
+        let Some(subnet) = self.subnet(id) else {
+            return;
+        };
+        if Self::remove_with_buckets(&mut self.trusted_buckets, subnet, id) {
+            self.untrusted_buckets
+                .get_mut_or_insert_with(subnet, NodeBucket::default)
+                .add(*id);
         }
     }
 
@@ -313,6 +324,24 @@ mod tests {
     use std::{net::IpAddr, str::FromStr};
 
     fn new_ip(ip: &'static str) -> IpAddr { IpAddr::from_str(ip).unwrap() }
+
+    #[test]
+    fn test_demote_keeps_subnet_quota() {
+        let mut limit = NodeIpLimit::new(1);
+        let id = NodeId::random();
+        let ip = new_ip("127.0.0.1");
+        assert!(limit.insert(id, ip, true, None));
+
+        limit.demote(&id);
+        assert!(!limit.is_quota_allowed(&ip));
+        assert!(limit.trusted_buckets.is_empty());
+        assert_eq!(limit.ip_index.get(&ip), Some(&id));
+        assert_eq!(limit.node_index.get(&id), Some(&ip));
+
+        assert!(limit.remove(&id));
+        assert!(limit.untrusted_buckets.is_empty());
+        assert!(limit.is_quota_allowed(&ip));
+    }
 
     #[test]
     fn test_remove() {

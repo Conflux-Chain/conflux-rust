@@ -30,19 +30,21 @@ pub struct GetBlockHeaders {
 }
 
 impl GetBlockHeaders {
-    /// Only call after reserving these keys. Dropped hashes will never get a
-    /// response to release their reservations.
+    /// Release only keys reserved by this request. Never hold the cache
+    /// and in-flight locks together.
     pub(crate) fn remove_invalid(
         &mut self, data_man: &BlockDataManager, inflight_keys: &KeyContainer,
     ) {
-        let msg_id = self.msg_id();
-        self.hashes.retain(|hash| {
-            if !data_man.is_invalid_block_cached(hash) {
-                return true;
+        if self.hashes.is_empty() {
+            return;
+        }
+        let removed = data_man.take_cached_invalid_hashes(&mut self.hashes);
+        if !removed.is_empty() {
+            let mut keys = inflight_keys.write(self.msg_id());
+            for hash in removed {
+                keys.remove(&Key::Hash(hash));
             }
-            inflight_keys.write(msg_id).remove(&Key::Hash(*hash));
-            false
-        });
+        }
     }
 }
 
@@ -111,104 +113,105 @@ impl Handleable for GetBlockHeaders {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn only_cached_invalid_headers_are_removed_from_requests_and_retries() {
     use crate::{
         block_data_manager::{BlockStatus, DbType, LocalBlockInfo, NULLU64},
-        sync::utils::{
-            create_simple_block_impl, initialize_synchronization_graph,
-        },
+        sync::utils::initialize_data_manager,
     };
+    use cfx_executor::machine::VmFactory;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (data, _) = initialize_data_manager(
+        dir.path().to_str().unwrap(),
+        DbType::Rocksdb,
+        Arc::new(PowComputer::new(true)),
+        VmFactory::new(1024 * 32),
+    );
+    let keys = KeyContainer::default();
+    let bad = H256::from_low_u64_be(1);
+    let pending = H256::from_low_u64_be(2);
+    let other = H256::from_low_u64_be(3);
+    let mut request = GetBlockHeaders {
+        request_id: 0,
+        hashes: vec![bad, pending, pending, other],
+    };
+    let id = request.msg_id();
+    // Another request owns this key, even though its hash is now invalid.
+    keys.write(id).insert(Key::Hash(other));
+    data.invalidate_block(other);
+    // A persisted marker is invisible to the request path until cached.
+    data.db_manager.insert_local_block_info_to_db(
+        &bad,
+        &LocalBlockInfo::new(BlockStatus::Invalid, NULLU64, NULLU64),
+    );
+    request.with_inflight(&keys);
+    request.remove_invalid(&data, &keys);
+    assert_eq!(request.hashes, [bad, pending]);
+
+    assert!(data.verified_invalid(&bad).0);
+    request.remove_invalid(&data, &keys);
+    assert_eq!(request.hashes, [pending]);
+    assert!(!keys.read(id).contains(&Key::Hash(bad)));
+    assert!(keys.read(id).contains(&Key::Hash(pending)));
+
+    // The last hash becomes invalid while the request is waiting.
+    data.invalidate_block(pending);
+    request.remove_invalid(&data, &keys);
+    assert!(request.is_empty());
+    assert_eq!(keys.read(id).len(), 1);
+    assert!(keys.read(id).contains(&Key::Hash(other)));
+}
+
+#[test]
+fn serving_stored_headers_respects_transition_height() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{create_simple_block_impl, initialize_data_manager},
+    };
+    use cfx_executor::machine::VmFactory;
     use cfx_types::U256;
     use std::sync::Arc;
 
-    #[test]
-    fn only_cached_invalid_headers_are_removed_from_requests_and_retries() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_sync, _, data, genesis) = initialize_synchronization_graph(
-            dir.path().to_str().unwrap(),
+    let dir = tempfile::tempdir().unwrap();
+    let pow =
+        Arc::new(PowComputer::new(false).with_nonce64_transition(Some(2)));
+    let (data, genesis) = initialize_data_manager(
+        dir.path().to_str().unwrap(),
+        DbType::Rocksdb,
+        pow.clone(),
+        VmFactory::new(1024 * 32),
+    );
+    let store = |height, nonce| {
+        let (hash, block) = create_simple_block_impl(
+            genesis.hash(),
+            vec![],
+            height,
+            nonce,
+            10.into(),
             1,
-            1,
-            1,
-            1,
-            50000,
-            DbType::Rocksdb,
+            false,
         );
-        let keys = KeyContainer::default();
-        let bad = H256::from_low_u64_be(1);
-        let pending = H256::from_low_u64_be(2);
-        let other = genesis.hash();
-        let mut request = GetBlockHeaders {
-            request_id: 0,
-            hashes: vec![bad, pending, pending, other],
-        };
-        let id = request.msg_id();
-        keys.write(id).insert(Key::Hash(other));
-        // Simulate a persisted marker after restart with a cold cache.
-        data.db_manager.insert_local_block_info_to_db(
-            &bad,
-            &LocalBlockInfo::new(BlockStatus::Invalid, NULLU64, NULLU64),
-        );
-        request.with_inflight(&keys);
-        request.remove_invalid(&data, &keys);
-        assert_eq!(request.hashes, vec![bad, pending]);
-        assert!(keys.read(id).contains(&Key::Hash(bad)));
-
-        // Full header validation loads the persisted marker into the cache.
-        assert!(data.verified_invalid(&bad).0);
-        request.remove_invalid(&data, &keys);
-        assert_eq!(request.hashes, vec![pending]);
-        assert!(!keys.read(id).contains(&Key::Hash(bad)));
-        assert!(keys.read(id).contains(&Key::Hash(pending)));
-
-        // Invalidation while the request is waiting for another peer.
-        data.invalidate_block(pending);
-        request.remove_invalid(&data, &keys);
-        assert!(request.is_empty());
-        assert_eq!(keys.read(id).len(), 1);
-        assert!(keys.read(id).contains(&Key::Hash(other)));
-    }
-
-    #[test]
-    fn serving_stored_headers_respects_transition_height() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_sync, _, data, genesis) = initialize_synchronization_graph(
-            dir.path().to_str().unwrap(),
-            1,
-            1,
-            1,
-            1,
-            50000,
-            DbType::Rocksdb,
-        );
-        let store = |height, nonce| {
-            let (hash, block) = create_simple_block_impl(
-                genesis.hash(),
-                vec![],
-                height,
-                nonce,
-                10.into(),
-                1,
-                false,
-            );
-            data.insert_block_header(hash, Arc::new(block.block_header), true);
-            data.remove_block_header(&hash, false);
-            hash
-        };
-        let wide = U256::one() << 64;
-        let before = store(1, wide);
-        let at = store(2, wide);
-        let good = store(2, u64::MAX.into());
-        let request = GetBlockHeaders {
-            request_id: 1,
-            hashes: vec![before, at, good],
-        };
-        let pow = PowComputer::new(false);
-        assert_eq!(request.headers_to_send(&data, &pow).len(), 3);
-        let pow = pow.with_nonce64_transition(Some(2));
-        let headers = request.headers_to_send(&data, &pow);
-        let hashes: Vec<_> = headers.iter().map(|h| h.hash()).collect();
-        assert_eq!(hashes, vec![before, good]);
-    }
+        data.insert_block_header(hash, Arc::new(block.block_header), true);
+        data.remove_block_header(&hash, false);
+        hash
+    };
+    let wide = U256::one() << 64;
+    let before = store(1, wide);
+    let at = store(2, wide);
+    let good = store(2, u64::MAX.into());
+    let request = GetBlockHeaders {
+        request_id: 1,
+        hashes: vec![before, at, good],
+    };
+    let returned_hashes = |pow: &PowComputer| {
+        request
+            .headers_to_send(&data, pow)
+            .iter()
+            .map(|h| h.hash())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(returned_hashes(&pow), [before, good]);
+    assert_eq!(returned_hashes(&PowComputer::new(false)), request.hashes);
 }
