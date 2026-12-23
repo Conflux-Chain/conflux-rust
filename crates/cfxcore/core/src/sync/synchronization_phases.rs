@@ -249,7 +249,9 @@ impl SynchronizationPhaseTrait for CatchUpSyncBlockHeaderPhase {
     ) -> SyncPhaseType {
         let median_epoch = match self.syn.median_epoch_from_normal_peers() {
             None => {
-                return if self.syn.allow_phase_change_without_peer() {
+                return if self.syn.allow_phase_change_without_peer()
+                    && self.graph.can_start_checkpoint()
+                {
                     SyncPhaseType::CatchUpCheckpoint
                 } else {
                     self.phase_type()
@@ -264,7 +266,9 @@ impl SynchronizationPhaseTrait for CatchUpSyncBlockHeaderPhase {
         );
         // FIXME: OK, what if the chain height is close, or even local height is
         // FIXME: larger, but the chain forked earlier very far away?
-        if self.graph.consensus.catch_up_completed(median_epoch) {
+        if self.graph.consensus.catch_up_completed(median_epoch)
+            && self.graph.can_start_checkpoint()
+        {
             return SyncPhaseType::CatchUpCheckpoint;
         }
 
@@ -281,7 +285,8 @@ impl SynchronizationPhaseTrait for CatchUpSyncBlockHeaderPhase {
         *sync_handler.latest_epoch_requested.lock() =
             (cur_era_genesis_height, Instant::now(), 0, 0);
 
-        // sync block headers from peers
+        // Resume header sync if queued headers changed the pivot.
+        self.graph.inner.write().locked_for_catchup = false;
         sync_handler.request_epochs(io);
     }
 }
@@ -315,7 +320,20 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
         if self.has_state.load(AtomicOrdering::SeqCst) {
             return SyncPhaseType::CatchUpFillBlockBodyPhase;
         }
-        let epoch_to_sync = sync_handler.graph.consensus.get_to_sync_epoch_id();
+        let graph = &sync_handler.graph;
+        let Some(epoch_to_sync) = graph.consensus.get_to_sync_epoch_id() else {
+            return SyncPhaseType::CatchUpSyncBlockHeader;
+        };
+        // Queued headers may have changed the pivot before the lock took
+        // effect.
+        if self.state_sync.status() == Status::Inactive
+            && graph
+                .consensus
+                .get_trusted_blame_block_for_snapshot(&epoch_to_sync)
+                .is_none()
+        {
+            return SyncPhaseType::CatchUpSyncBlockHeader;
+        }
         let current_era_genesis = sync_handler
             .graph
             .data_man
@@ -327,7 +345,6 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
             sync_handler,
         );
         if self.state_sync.status() == Status::Completed {
-            self.state_sync.restore_execution_state(sync_handler);
             *sync_handler.synced_epoch_id.lock() = Some(epoch_to_sync);
             SyncPhaseType::CatchUpFillBlockBodyPhase
         } else {
@@ -336,7 +353,7 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
     }
 
     fn start(
-        &self, io: &dyn NetworkContext,
+        &self, _io: &dyn NetworkContext,
         sync_handler: &SynchronizationProtocolHandler,
     ) {
         info!("start phase {:?}", self.name());
@@ -344,19 +361,11 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
         while sync_handler.graph.is_consensus_worker_busy() {
             thread::sleep(time::Duration::from_millis(100));
         }
-        let current_era_genesis = sync_handler
-            .graph
-            .data_man
-            .get_cur_consensus_era_genesis_hash();
-        let epoch_to_sync = sync_handler.graph.consensus.get_to_sync_epoch_id();
-
-        // FIXME: what happens if the snapshot before epoch_to_sync is
-        // corrupted?
-        if let Some(commitment) = sync_handler
-            .graph
-            .data_man
-            .load_epoch_execution_commitment_from_db(&epoch_to_sync)
-        {
+        let graph = &sync_handler.graph;
+        let Some(epoch_to_sync) = graph.consensus.get_to_sync_epoch_id() else {
+            return;
+        };
+        if let Some(commitment) = graph.local_checkpoint(&epoch_to_sync) {
             info!("CatchUpCheckpointPhase: commitment for epoch {:?} exists, skip state sync. \
                 commitment={:?}", epoch_to_sync, commitment);
             self.has_state.store(true, AtomicOrdering::SeqCst);
@@ -370,15 +379,7 @@ impl SynchronizationPhaseTrait for CatchUpCheckpointPhase {
             {
                 *sync_handler.synced_epoch_id.lock() = Some(epoch_to_sync);
             }
-            return;
         }
-
-        self.state_sync.update_status(
-            current_era_genesis,
-            epoch_to_sync,
-            io,
-            sync_handler,
-        );
     }
 }
 
@@ -404,12 +405,21 @@ impl SynchronizationPhaseTrait for CatchUpFillBlockBodyPhase {
         sync_handler: &SynchronizationProtocolHandler,
     ) -> SyncPhaseType {
         if self.graph.is_fill_block_completed() {
-            if self.graph.complete_filling_block_bodies() {
-                return SyncPhaseType::CatchUpSyncBlock;
-            } else {
-                // consensus graph is reconstructed and we need to request more
-                // bodies
-                sync_handler.request_block_bodies(io)
+            match self
+                .graph
+                .complete_filling_block_bodies(&sync_handler.state_sync)
+            {
+                Ok(true) => return SyncPhaseType::CatchUpSyncBlock,
+                Ok(false) => sync_handler.request_block_bodies(io),
+                Err(err) => {
+                    let checkpoint =
+                        self.graph.data_man.get_cur_consensus_era_stable_hash();
+                    sync_handler.shutdown_with_error(format!(
+                        "Checkpoint recovery failed at {checkpoint:?}: {err}. \
+                     Shutting down. Restart the node to retry. If the error \
+                     persists, restore a known-good database or resync."
+                    ));
+                }
             }
         }
         self.phase_type()

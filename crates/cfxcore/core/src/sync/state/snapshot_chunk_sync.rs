@@ -26,7 +26,7 @@ use cfx_storage::Result as StorageResult;
 use cfx_types::H256;
 use network::{node_table::NodeId, NetworkContext};
 use parking_lot::RwLock;
-use primitives::EpochId;
+use primitives::{EpochId, EpochNumber};
 use std::{
     collections::HashSet,
     fmt::{Debug, Formatter},
@@ -209,17 +209,45 @@ impl SnapshotChunkSync {
         &self, ctx: &Context, response: SnapshotManifestResponse,
         request: &SnapshotManifestRequest,
     ) -> Result<(), Error> {
-        let inner = &mut *self.inner.write();
-
-        // status mismatch
-        if !matches!(inner.status, Status::DownloadingManifest(_)) {
-            info!("Snapshot manifest received, but mismatch with current status {:?}", inner.status);
+        let download = self.status();
+        if !matches!(download, Status::DownloadingManifest(_)) {
             return Ok(());
+        }
+
+        // Only the final page can start chunk sync. Probe the requested
+        // snapshot without holding the lock across a potentially blocking open.
+        let reusable = if response.manifest.next.is_none() {
+            let id = request.snapshot_to_sync.get_snapshot_epoch_id();
+            ctx.manager
+                .graph
+                .data_man
+                .storage_manager
+                .get_storage_manager()
+                .wait_for_snapshot(id, false, false)
+                .map(|db| db.is_some())
+        } else {
+            Ok(false)
         };
+
+        let inner = &mut *self.inner.write();
+        // The status includes the start time of this download. The manager
+        // also checks the candidate and page before we use the probe result.
+        if inner.status != download {
+            return Ok(());
+        }
         if let Some(manifest_manager) = &mut inner.manifest_manager {
             let r = manifest_manager
                 .handle_snapshot_manifest_response(ctx, response, request)?;
             if let Some(related_data) = r {
+                if reusable? {
+                    let id = related_data.snapshot_info.get_snapshot_epoch_id();
+                    info!("Reusing downloaded snapshot {:?}", id);
+                    inner.chunk_manager = None;
+                    inner.related_data = Some(related_data);
+                    inner.manifest_manager = None;
+                    inner.status = Status::Completed;
+                    return Ok(());
+                }
                 // Build into a local first: if `new_and_start` fails, setting
                 // status to `DownloadingChunks` before it would leave
                 // `chunk_manager == None` and panic the next `update_status`.
@@ -268,14 +296,8 @@ impl SnapshotChunkSync {
 
         if let Some(chunk_manager) = &mut inner.chunk_manager {
             if chunk_manager.add_chunk(ctx, chunk_key, chunk)? {
-                // Once the status becomes Completed, it will never be changed
-                // to another status, and all the related fields
-                // (snapshot_id, trust_blame_block, receipts, e.t.c.)
-                // of Inner will not be modified, because we return early in
-                // `update_status`
-                // and `handle_snapshot_manifest_response`. Thus, we can rely on
-                // the phase changing thread
-                // to call `restore_execution_state` later safely.
+                // Only the phase changing thread consumes the manifest after
+                // completion.
                 inner.status = Status::Completed;
             }
         } else {
@@ -288,52 +310,109 @@ impl SnapshotChunkSync {
         Ok(())
     }
 
-    pub fn restore_execution_state(
-        &self, sync_handler: &SynchronizationProtocolHandler,
-    ) {
-        let inner = self.inner.read();
-        let related_data = inner
+    /// Called under the catch-up lock after body checks may have rebuilt the
+    /// pivot.
+    pub(crate) fn restore_execution_state(
+        &self, graph: &crate::sync::SynchronizationGraph,
+    ) -> Result<Vec<H256>, String> {
+        let checkpoint = graph
+            .consensus
+            .get_to_sync_epoch_id()
+            .ok_or("Stable checkpoint missing from rebuilt pivot")?;
+        if self.status() == Status::Inactive {
+            // Body checks can also change the last replay epoch.
+            graph
+                .local_checkpoint(&checkpoint)
+                .ok_or("Local checkpoint no longer complete")?;
+            return Ok(Vec::new());
+        }
+        let data = self
+            .inner
+            .write()
             .related_data
-            .as_ref()
-            .expect("Set after receving manifest");
-        let mut deferred_block_hash =
-            related_data.snapshot_info.get_snapshot_epoch_id().clone();
-        // FIXME: Because state_root_aux_info can't be computed for state block
-        // FIXME: before snapshot, for the reward epoch count, maybe
-        // FIXME: save it to a dedicated place for reward computation.
-        for i in related_data.blame_vec_offset
-            ..(related_data.blame_vec_offset + REWARD_EPOCH_COUNT as usize)
+            .take()
+            .ok_or("Missing snapshot manifest")?;
+        let mut epoch = *data.snapshot_info.get_snapshot_epoch_id();
+        if checkpoint != epoch
+            || graph.consensus.get_trusted_blame_block_for_snapshot(&epoch)
+                != Some(data.trusted_blame_block)
         {
-            info!(
-                "insert_epoch_execution_commitment for block hash {:?}",
-                &deferred_block_hash
+            return Err("Snapshot checkpoint or trusted blame block changed \
+                        after body validation"
+                .into());
+        }
+        let db = &graph.data_man;
+        let storage = db.storage_manager.get_storage_manager();
+        // The first replayed epoch also needs the parent snapshot's root.
+        for expected in std::iter::once(&data.snapshot_info)
+            .chain(&data.parent_snapshot_info)
+        {
+            let id = expected.get_snapshot_epoch_id();
+            if !storage.get_snapshot_info_at_epoch(id).is_some_and(|saved| {
+                saved.height == expected.height
+                    && saved.merkle_root == expected.merkle_root
+                    && saved.parent_snapshot_epoch_id
+                        == expected.parent_snapshot_epoch_id
+            }) {
+                return Err(format!(
+                    "Missing or inconsistent snapshot metadata for {id:?}"
+                ));
+            }
+        }
+
+        // Check the whole window before changing any execution records.
+        // Receipts at S pay out at S+12, S-1 at S+11, and so on.
+        let mut epochs = Vec::with_capacity(data.expected_state_roots.len());
+        let mut keep_receipts = HashSet::new();
+        for expected in data.expected_state_roots.iter().rev() {
+            let header = db
+                .block_header_by_hash(&epoch)
+                .ok_or_else(|| format!("Missing local header {epoch:?}"))?;
+            let height = header
+                .height()
+                .checked_add(REWARD_EPOCH_COUNT)
+                .ok_or("Replay height overflow")?;
+            let replay_epoch = graph
+                .consensus
+                .get_hash_from_epoch_number(EpochNumber::Number(height))
+                .map_err(|_| {
+                    format!("Missing pivot block at height {height}")
+                })?;
+            if let Some(committed) = db
+                .db_manager
+                .epoch_execution_commitment_from_db(&replay_epoch)
+            {
+                if committed.state_root_with_aux_info.aux_info.state_root_hash
+                    != *expected
+                {
+                    return Err(format!("Conflicting local state at height {height} ({replay_epoch:?})"));
+                }
+                keep_receipts.insert(epoch);
+            }
+            epochs.push(epoch);
+            epoch = *header.parent_hash();
+        }
+
+        *storage.intermediate_trie_root_merkle.write() =
+            Some(data.true_state_root_by_blame_info.state_root.delta_root);
+        for (i, epoch) in (data.blame_vec_offset..).zip(epochs) {
+            // Only the snapshot epoch has usable state aux info.
+            db.insert_epoch_execution_commitment(
+                epoch,
+                data.true_state_root_by_blame_info.clone(),
+                data.receipt_blame_vec[i],
+                data.bloom_blame_vec[i],
             );
-            sync_handler
-                .graph
-                .data_man
-                .insert_epoch_execution_commitment(
-                    deferred_block_hash,
-                    // FIXME: the state root is wrong for epochs before sync
-                    // FIXME: point. but these information won't be used.
-                    related_data.true_state_root_by_blame_info.clone(),
-                    related_data.receipt_blame_vec[i],
-                    related_data.bloom_blame_vec[i],
+        }
+        for (block_hash, epoch_hash, receipts) in data.epoch_receipts {
+            if !keep_receipts.contains(&epoch_hash) {
+                db.remove_block_result(&block_hash, true);
+                db.insert_block_execution_result(
+                    block_hash, epoch_hash, receipts, true,
                 );
-            let block = sync_handler
-                .graph
-                .data_man
-                .block_header_by_hash(&deferred_block_hash)
-                .unwrap();
-            deferred_block_hash = *block.parent_hash();
+            }
         }
-        for (block_hash, epoch_hash, receipts) in &related_data.epoch_receipts {
-            sync_handler.graph.data_man.insert_block_execution_result(
-                *block_hash,
-                *epoch_hash,
-                receipts.clone(),
-                true, /* persistent */
-            );
-        }
+        Ok(data.expected_state_roots)
     }
 
     /// TODO Handling manifest requesting separately
@@ -531,6 +610,7 @@ impl SnapshotChunkSync {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct StateSyncConfiguration {
     pub max_downloading_chunks: usize,
     pub candidate_request_timeout: Duration,

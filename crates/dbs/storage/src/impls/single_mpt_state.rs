@@ -55,7 +55,7 @@ impl SingleMptState {
             trie,
             trie_root,
             owned_node_set: Some(owned_node_set),
-            dirty: false,
+            dirty: true,
             children_merkle_map: Default::default(),
         }
     }
@@ -150,18 +150,15 @@ impl SingleMptState {
         if maybe_existing_merkle_root.is_some() {
             // TODO This may happen for genesis when we restart
             info!(
-                "Overwriting computed state for epoch {:?}, \
+                "Found committed state for epoch {:?}, \
                  committed merkle root {:?}, new merkle root {:?}",
                 epoch_id,
                 maybe_existing_merkle_root.unwrap(),
                 merkle_root
             );
-            assert_eq!(
-                maybe_existing_merkle_root,
-                Some(*merkle_root),
-                "Overwriting computed state with a different merkle root."
-            );
-            self.revert();
+            if maybe_existing_merkle_root != Some(*merkle_root) {
+                return Err(Error::StateRootConflict(epoch_id));
+            }
             return Ok(());
         }
 
@@ -348,6 +345,15 @@ impl SingleMptState {
     }
 }
 
+impl Drop for SingleMptState {
+    fn drop(&mut self) {
+        // The primary may reject the state after replica writes.
+        if self.dirty {
+            self.revert();
+        }
+    }
+}
+
 impl StateTrait for SingleMptState {
     fn get(
         &self, access_key: StorageKeyWithSpace,
@@ -443,7 +449,6 @@ impl StateTrait for SingleMptState {
         // the dirty node is removed from cache.
         let commit_result = self.do_db_commit(epoch_id, &merkle_root);
         if commit_result.is_err() {
-            self.revert();
             debug!("State commitment failed.");
 
             commit_result?;

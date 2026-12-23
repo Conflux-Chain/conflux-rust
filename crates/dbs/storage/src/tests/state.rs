@@ -3,6 +3,162 @@
 // See http://www.gnu.org/licenses/
 
 #[test]
+fn verified_commit_rejects_before_writing() {
+    check_verified_commit(new_state_manager_for_unit_test());
+}
+
+#[test]
+fn verified_commit_preserves_replica_on_snapshot_error() {
+    use crate::impls::{
+        replicated_state::ReplicatedState,
+        storage_manager::single_mpt_storage_manager::SingleMptStorageManager,
+    };
+    let db = new_state_manager_for_unit_test();
+    let parent = H256::repeat_byte(1);
+    let mut genesis = db.get_state_for_genesis_write();
+    genesis.compute_state_root().unwrap();
+    genesis.commit(parent).unwrap();
+    let index = StateIndex::new_for_test_only_delta_mpt(&parent);
+    let mut trees = db.get_state_trees(&index, false, true).unwrap().unwrap();
+    let primary = trees.delta_trie.clone();
+    // Missing ancestry fails snapshot scheduling after the primary commit.
+    trees.maybe_intermediate_trie = Some(trees.delta_trie.clone());
+    trees.intermediate_epoch_id = H256::repeat_byte(9);
+    trees.maybe_height = Some(14);
+    trees.maybe_delta_trie_height = Some(4);
+    let dir = std::path::Path::new(&db.data_dir).join("single_mpt");
+    let replica =
+        SingleMptStorageManager::new_arc(dir, None, 0, 1000, 20000, 1000);
+    let mut state = ReplicatedState::new(
+        State::new(Arc::clone(&db), trees, false),
+        replica.get_state_for_genesis().unwrap(),
+        None,
+    );
+    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
+    state.set(key, vec![1].into()).unwrap();
+    state.compute_state_root().unwrap();
+    let epoch = H256::repeat_byte(2);
+    assert!(matches!(
+        state.commit(epoch),
+        Err(crate::Error::SnapshotAfterCommit(_))
+    ));
+    assert!(primary
+        .get_root_node_ref_by_epoch(&epoch)
+        .unwrap()
+        .is_some());
+    let saved = replica.get_state_by_epoch(epoch).unwrap().unwrap();
+    assert_eq!(saved.get(key).unwrap().as_deref(), Some(&[1][..]));
+}
+
+#[test]
+fn verified_commit_rejects_before_replication() {
+    let dir = format!("./conflux_unit_test_data_dir{}", rand::random::<u64>());
+    let mut config = crate::StorageConfiguration::new_default(&dir, 10, 20000);
+    config.enable_single_mpt_storage = true;
+    check_verified_commit(FakeStateManager {
+        state_manager: Some(Arc::new(StateManager::new(config).unwrap())),
+        data_dir: dir,
+    });
+}
+
+#[test]
+fn dropping_state_after_subtree_deletion_releases_remaining_nodes() {
+    let db = new_state_manager_for_unit_test();
+    let trie = db
+        .get_storage_manager_arc()
+        .get_delta_mpt(&primitives::NULL_EPOCH)
+        .unwrap();
+    let allocated = || trie.get_node_memory_manager().get_allocator().len();
+    let before = allocated();
+    let mut state = db.get_state_for_genesis_write();
+    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
+    state.set(key, vec![1].into()).unwrap();
+    state
+        .set(
+            StorageKey::AccountKey(&[2; 20]).with_native_space(),
+            vec![2].into(),
+        )
+        .unwrap();
+    assert!(state.delete_all(key).unwrap().is_some());
+    drop(state);
+    assert_eq!(allocated(), before);
+}
+
+fn check_verified_commit(db: FakeStateManager) {
+    use std::sync::atomic::Ordering;
+    let key = StorageKey::AccountKey(&[1; 20]).with_native_space();
+    let epoch = H256::repeat_byte(1);
+    let trie = db
+        .get_storage_manager_arc()
+        .get_delta_mpt(&primitives::NULL_EPOCH)
+        .unwrap();
+    let written = || db.number_committed_nodes.load(Ordering::Relaxed);
+    let allocated = || trie.get_node_memory_manager().get_allocator().len();
+    let before = written();
+    let initial_nodes = allocated();
+    for value in 0..8u8 {
+        let mut state = db.get_state_for_genesis_write();
+        if value != 0 {
+            state.set(key, vec![value].into()).unwrap();
+        }
+        let root = state.compute_state_root().unwrap();
+        // The delta root alone must not pass the full state root check.
+        state
+            .set_expected_state_root(root.state_root.delta_root)
+            .unwrap();
+        assert!(matches!(
+            state.commit(epoch),
+            Err(crate::Error::StateRootMismatch)
+        ));
+        // The candidate remains readable until its owner releases it.
+        assert_eq!(state.get_state_root().unwrap(), root);
+        if value != 0 {
+            assert_eq!(state.get(key).unwrap().as_deref(), Some(&[value][..]));
+        }
+        assert!(state.commit(epoch).is_err());
+        drop(state);
+        assert!(trie.get_root_node_ref_by_epoch(&epoch).unwrap().is_none());
+        assert!(trie
+            .get_root_node_ref(&root.state_root.delta_root)
+            .unwrap()
+            .is_none());
+        assert!(trie.get_parent_epoch(&epoch).unwrap().is_none());
+        // Includes the SingleMpt fallback when replication is enabled.
+        let index = StateIndex::new_for_test_only_delta_mpt(&epoch);
+        assert!(db
+            .get_state_no_commit(index, false, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(written(), before);
+        assert_eq!(allocated(), initial_nodes);
+    }
+
+    // Retry with a different trie. A restart after an accepted trie commit
+    // must be idempotent, and an older conflicting version must survive.
+    let commit = |value: u8| {
+        let mut state = db.get_state_for_genesis_write();
+        state.set(key, vec![value].into()).unwrap();
+        let root = state.compute_state_root().unwrap();
+        state
+            .set_expected_state_root(root.aux_info.state_root_hash)
+            .unwrap();
+        let result = state.commit(epoch);
+        assert_eq!(state.get_state_root().unwrap(), root);
+        result
+    };
+    let saved = commit(10).unwrap();
+    let after = written();
+    let saved_nodes = allocated();
+    assert!(after > before);
+    assert!(
+        matches!(commit(11), Err(crate::Error::StateRootConflict(id)) if id == epoch)
+    );
+    assert_eq!(commit(10).unwrap(), saved);
+    assert_eq!(written(), after);
+    assert_eq!(allocated(), saved_nodes);
+}
+
+#[test]
 fn test_empty_genesis_block() {
     let state_manager = new_state_manager_for_unit_test();
 

@@ -51,6 +51,12 @@ pub trait StateTrait: Sync + Send {
     /// state root once before committing.
     fn compute_state_root(&mut self) -> Result<StateRootWithAuxInfo>;
     fn get_state_root(&self) -> Result<StateRootWithAuxInfo>;
+    /// Require a full state root match before persisting this version.
+    fn set_expected_state_root(
+        &mut self, _root: primitives::MerkleHash,
+    ) -> Result<()> {
+        Err(Error::Msg("State root verification unsupported".into()))
+    }
     fn commit(&mut self, epoch: EpochId) -> Result<StateRootWithAuxInfo>;
 }
 

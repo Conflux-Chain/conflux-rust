@@ -43,6 +43,20 @@ pub fn get_state_for_genesis_write() -> State {
 fn u256_to_vec(val: &U256) -> Vec<u8> { val.to_big_endian().to_vec() }
 
 #[test]
+fn pos_interest_checks_issuance_after_block_rewards() {
+    let mut state = get_state_for_genesis_write();
+    let mut author = Address::zero();
+    author.set_user_account_type_bits();
+    let one = U256::one();
+    let remaining = U256::max_value() - state.total_issued_tokens();
+    state.checked_add_total_issued(remaining - one).unwrap();
+    state.add_pos_interest(&author, &one).unwrap();
+    assert!(state.add_pos_interest(&author, &one).is_err());
+    assert_eq!(state.total_issued_tokens(), U256::max_value());
+    assert_eq!(state.balance(&author.with_native_space()).unwrap(), one);
+}
+
+#[test]
 fn checkpoint_basic() {
     let mut state = get_state_for_genesis_write();
     let mut address = Address::zero();

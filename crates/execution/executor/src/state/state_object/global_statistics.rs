@@ -12,7 +12,14 @@ impl State {
 
     /// Maintain `total_issued_tokens`.
     pub fn add_total_issued(&mut self, v: U256) {
-        *self.global_stat.val::<TotalIssued>() += v;
+        self.checked_add_total_issued(v)
+            .expect("Total issuance overflow");
+    }
+
+    pub fn checked_add_total_issued(&mut self, v: U256) -> Option<()> {
+        let total = self.global_stat.val::<TotalIssued>();
+        *total = total.checked_add(v)?;
+        Some(())
     }
 
     /// Maintain `total_issued_tokens`. This is only used in the extremely

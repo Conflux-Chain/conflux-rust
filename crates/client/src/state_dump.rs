@@ -87,11 +87,14 @@ fn prepare_state_db(
     let (data_man, _, _, consensus, sync_service, _, _, _, _, _, _, _) =
         initialize_not_light_node_modules(
             conf,
-            exit_cond_var,
+            exit_cond_var.clone(),
             NodeType::Archive,
         )?;
 
     while sync_service.catch_up_mode() {
+        if *exit_cond_var.0.lock() {
+            return Err("Sync stopped before state dump could start".into());
+        }
         thread::sleep(Duration::from_secs(1));
     }
 

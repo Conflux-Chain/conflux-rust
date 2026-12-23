@@ -55,6 +55,8 @@ pub struct RelatedData {
     pub true_state_root_by_blame_info: StateRootWithAuxInfo,
     /// Point to the corresponding entry to the snapshot in the blame vectors.
     pub blame_vec_offset: usize,
+    pub trusted_blame_block: H256,
+    pub expected_state_roots: Vec<H256>,
     pub receipt_blame_vec: Vec<H256>,
     pub bloom_blame_vec: Vec<H256>,
     pub epoch_receipts: Vec<(H256, H256, Arc<BlockReceipts>)>,
@@ -175,7 +177,19 @@ impl SnapshotManifestManager {
                     "invalid chunk proofs in manifest".into(),
                 ));
             }
+            // validate_blame_states authenticated each group of blame + 1
+            // roots. The vector still has one entry per epoch, newest first.
+            // Replay S+1 through S+12 to check rewards from imported receipts.
+            let expected_state_roots = response.state_root_vec
+                [..blame_vec_offset]
+                .iter()
+                .rev()
+                .take(REWARD_EPOCH_COUNT as usize)
+                .map(StateRoot::compute_state_root_hash)
+                .collect();
             self.related_data = Some(RelatedData {
+                trusted_blame_block: self.trusted_blame_block,
+                expected_state_roots,
                 true_state_root_by_blame_info: state_root_with_aux_info,
                 blame_vec_offset,
                 receipt_blame_vec: response.receipt_blame_vec,
@@ -309,7 +323,9 @@ impl SnapshotManifestManager {
         let offset = (trusted_blame_block.height()
             - (snapshot_block_header.height() + DEFERRED_STATE_EPOCH_COUNT))
             as usize;
-        if offset >= state_root_vec.len() {
+        if offset < REWARD_EPOCH_COUNT as usize
+            || offset >= state_root_vec.len()
+        {
             warn!("validate_blame_states: not enough state_root");
             return None;
         }

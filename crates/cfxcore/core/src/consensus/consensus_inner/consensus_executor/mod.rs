@@ -615,14 +615,16 @@ impl ConsensusExecutor {
         &self, task: EpochExecutionTask,
         debug_record: Option<&mut ComputeEpochDebugRecord>,
         recover_mpt_during_construct_pivot_state: bool,
-    ) {
+        expected_state_root: Option<&H256>,
+    ) -> DbResult<()> {
         if self.consensus_graph_bench_mode {
-            return;
+            return Ok(());
         }
         self.handler.handle_epoch_execution(
             task,
             debug_record,
             recover_mpt_during_construct_pivot_state,
+            expected_state_root,
         )
     }
 
@@ -876,7 +878,8 @@ impl ConsensusExecutionHandler {
         debug!("Receive execution task: {:?}", task);
         match task {
             ExecutionTask::ExecuteEpoch(task) => {
-                self.handle_epoch_execution(task, None, false)
+                self.handle_epoch_execution(task, None, false, None)
+                    .expect("local epoch execution failed");
             }
             ExecutionTask::GetResult(task) => self.handle_get_result_task(task),
             ExecutionTask::Stop => return false,
@@ -884,11 +887,14 @@ impl ConsensusExecutionHandler {
         true
     }
 
+    /// During snapshot recovery, check the expected root before persisting the
+    /// trie.
     fn handle_epoch_execution(
         &self, task: EpochExecutionTask,
         debug_record: Option<&mut ComputeEpochDebugRecord>,
         recover_mpt_during_construct_pivot_state: bool,
-    ) {
+        expected_state_root: Option<&H256>,
+    ) -> DbResult<()> {
         let _timer = MeterTimer::time_func(CONSENSIS_EXECUTION_TIMER.as_ref());
         self.compute_epoch(
             &task.epoch_hash,
@@ -899,7 +905,8 @@ impl ConsensusExecutionHandler {
             debug_record,
             task.force_recompute,
             recover_mpt_during_construct_pivot_state,
-        );
+            expected_state_root,
+        )
     }
 
     fn handle_get_result_task(&self, task: GetExecutionResultTask) {
@@ -923,14 +930,14 @@ impl ConsensusExecutionHandler {
     fn new_state(
         &self, pivot_block: &Block,
         recover_mpt_during_construct_pivot_state: bool,
+        expected_state_root: Option<&H256>,
     ) -> DbResult<State> {
         let state_root_with_aux_info = &self
             .data_man
             .get_epoch_execution_commitment(
                 pivot_block.block_header.parent_hash(),
             )
-            // Unwrapping is safe because the state exists.
-            .unwrap()
+            .ok_or("Missing parent execution commitment")?
             .state_root_with_aux_info;
 
         let state_index = StateIndex::new_for_next_epoch(
@@ -940,17 +947,18 @@ impl ConsensusExecutionHandler {
             self.data_man.get_snapshot_epoch_count(),
         );
 
-        let storage = self
+        let mut storage = self
             .data_man
             .storage_manager
             .get_state_for_next_epoch(
                 state_index,
                 recover_mpt_during_construct_pivot_state,
-            )
-            .expect("No db error")
-            // Unwrapping is safe because the state exists.
-            .expect("State exists");
+            )?
+            .ok_or("Parent state unavailable for epoch execution")?;
 
+        if let Some(root) = expected_state_root {
+            storage.set_expected_state_root(*root)?;
+        }
         let state_db = StateDb::new(storage);
         State::new(state_db)
     }
@@ -980,15 +988,14 @@ impl ConsensusExecutionHandler {
         )
     }
 
-    /// Compute the epoch `epoch_hash`, and skip it if already computed.
-    /// After the function is called, it's assured that the state, the receipt
-    /// root, and the receipts of blocks executed by this epoch exist.
+    /// Reuse a previous execution when allowed. A newly computed state
+    /// must match the supplied root before publication.
     ///
     /// TODO Not sure if this difference is important.
     /// One different between skipped execution in pivot chain is that the
     /// transactions packed in the skipped epoch will be checked if they can
     /// be recycled.
-    pub fn compute_epoch(
+    fn compute_epoch(
         &self,
         epoch_hash: &H256,
         epoch_block_hashes: &Vec<H256>,
@@ -999,7 +1006,8 @@ impl ConsensusExecutionHandler {
         mut debug_record: Option<&mut ComputeEpochDebugRecord>,
         force_recompute: bool,
         recover_mpt_during_construct_pivot_state: bool,
-    ) {
+        expected_state_root: Option<&H256>,
+    ) -> DbResult<()> {
         // FIXME: Question: where to calculate if we should make a snapshot?
         // FIXME: Currently we make the snapshotting decision when committing
         // FIXME: a new state.
@@ -1043,7 +1051,7 @@ impl ConsensusExecutionHandler {
                 &pivot_block_header,
                 on_local_pivot,
             );
-            return;
+            return Ok(());
         }
 
         // Get blocks in this epoch after skip checking
@@ -1062,23 +1070,21 @@ impl ConsensusExecutionHandler {
             epoch_blocks.len(),
         );
 
-        let mut state = self
-            .new_state(pivot_block, recover_mpt_during_construct_pivot_state)
-            .expect("Cannot init state");
+        let mut state = self.new_state(
+            pivot_block,
+            recover_mpt_during_construct_pivot_state,
+            expected_state_root,
+        )?;
 
-        let epoch_receipts = self
-            .process_epoch_transactions(
-                &mut state,
-                &epoch_blocks,
-                start_block_number,
-                on_local_pivot,
-                /* virtual_call */ None,
-            )
-            // TODO: maybe propagate the error all the way up so that the
-            // program may restart by itself.
-            .expect("Can not handle db error in consensus, crashing.");
+        let epoch_receipts = self.process_epoch_transactions(
+            &mut state,
+            &epoch_blocks,
+            start_block_number,
+            on_local_pivot,
+            /* virtual_call */ None,
+        )?;
 
-        if let Some(reward_execution_info) = reward_execution_info {
+        if let Some(info) = reward_execution_info {
             let spec = self
                 .machine
                 .spec(end_block_number, pivot_block.block_header.height());
@@ -1086,25 +1092,25 @@ impl ConsensusExecutionHandler {
             // All transaction fees are shared among blocks inside one epoch
             self.process_rewards_and_fees(
                 &mut state,
-                &reward_execution_info,
+                info,
                 epoch_hash,
                 on_local_pivot,
                 debug_record.as_deref_mut(),
                 spec,
-            );
+            )
+            .ok_or("Block reward overflow")?;
         }
 
         self.process_pos_interest(
             &mut state,
             &pivot_block.block_header,
             end_block_number,
-        )
-        .expect("db error");
+        )?;
 
-        let commit_result = state
-            .commit(*epoch_hash, debug_record.as_deref_mut())
-            .expect(&concat!(file!(), ":", line!(), ":", column!()));
-
+        // TODO: PoW and PoS reward records precede the state root check.
+        // After a failed replay, RPC may return stale rewards until
+        // re-execution or, for PoW, full-node GC.
+        let commit_result = state.commit(*epoch_hash, debug_record)?;
         if on_local_pivot {
             self.notify_txpool(&commit_result, epoch_hash);
         };
@@ -1128,6 +1134,7 @@ impl ConsensusExecutionHandler {
             .state_availability_boundary
             .write()
             .adjust_upper_bound(&pivot_block.block_header);
+        Ok(())
     }
 
     fn update_on_skipped_execution(
@@ -1259,7 +1266,7 @@ impl ConsensusExecutionHandler {
         &self, state: &mut State, reward_info: &RewardExecutionInfo,
         epoch_later: &H256, on_local_pivot: bool,
         mut debug_record: Option<&mut ComputeEpochDebugRecord>, spec: Spec,
-    ) {
+    ) -> Option<()> {
         /// (Fee, SetOfPackingBlockHash)
         struct TxExecutionInfo(U256, BTreeSet<H256>);
 
@@ -1359,9 +1366,7 @@ impl ConsensusExecutionHandler {
                 debug_assert!(reward <= U512::from(U256::max_value()));
                 let reward = U256::try_from(reward).unwrap();
                 epoch_block_total_rewards.push(reward);
-                if !reward.is_zero() {
-                    total_base_reward += reward;
-                }
+                total_base_reward = total_base_reward.checked_add(reward)?;
             }
         }
 
@@ -1410,7 +1415,9 @@ impl ConsensusExecutionHandler {
                 }
             };
 
-            secondary_reward += block_receipts.secondary_reward;
+            // Imported secondary rewards are not covered by the receipts root.
+            secondary_reward = secondary_reward
+                .checked_add(block_receipts.secondary_reward)?;
             debug_assert!(
                 block_receipts.receipts.len() == block.transactions.len()
             );
@@ -1468,8 +1475,8 @@ impl ConsensusExecutionHandler {
         }
 
         let mut merged_rewards = BTreeMap::new();
-        // Here is the exact secondary reward allocated in total
-        let mut allocated_secondary_reward = U256::from(0);
+        // Count only the secondary rewards actually allocated after rounding.
+        let mut new_mint = total_base_reward;
 
         for (enum_idx, block) in epoch_blocks.iter().enumerate() {
             let base_reward = epoch_block_total_rewards[enum_idx];
@@ -1490,9 +1497,11 @@ impl ConsensusExecutionHandler {
             };
 
             // Distribute the secondary reward according to primary reward.
-            let total_reward = if base_reward > U256::from(0) {
-                let block_secondary_reward =
-                    base_reward * secondary_reward / total_base_reward;
+            let mut total_reward = base_reward.checked_add(tx_fee)?;
+            if !base_reward.is_zero() {
+                let block_secondary_reward = base_reward
+                    .checked_mul(secondary_reward)?
+                    / total_base_reward;
                 if let Some(debug_out) = &mut debug_record {
                     debug_out.secondary_rewards.push(BlockHashAuthorValue(
                         block_hash,
@@ -1500,15 +1509,15 @@ impl ConsensusExecutionHandler {
                         block_secondary_reward,
                     ));
                 }
-                allocated_secondary_reward += block_secondary_reward;
-                base_reward + tx_fee + block_secondary_reward
-            } else {
-                base_reward + tx_fee
-            };
+                new_mint = new_mint.checked_add(block_secondary_reward)?;
+                total_reward =
+                    total_reward.checked_add(block_secondary_reward)?;
+            }
 
-            *merged_rewards
+            let merged = merged_rewards
                 .entry(*block.block_header.author())
-                .or_insert(U256::from(0)) += total_reward;
+                .or_insert(U256::zero());
+            *merged = merged.checked_add(total_reward)?;
 
             if let Some(debug_out) = &mut debug_record {
                 debug_out.block_final_rewards.push(BlockHashAuthorValue(
@@ -1556,14 +1565,12 @@ impl ConsensusExecutionHandler {
                 });
             }
         }
-        let new_mint = total_base_reward + allocated_secondary_reward;
         if new_mint >= burnt_fee {
-            // The very likely case
-            state.add_total_issued(new_mint - burnt_fee);
+            state.checked_add_total_issued(new_mint - burnt_fee)?;
         } else {
-            // The very unlikely case
             state.sub_total_issued(burnt_fee - new_mint);
         }
+        Some(())
     }
 
     fn recompute_states(
@@ -1576,7 +1583,7 @@ impl ConsensusExecutionHandler {
             epoch_blocks.len(),
         );
         let pivot_block = epoch_blocks.last().expect("Not empty");
-        let mut state = self.new_state(&pivot_block, false)?;
+        let mut state = self.new_state(&pivot_block, false, None)?;
         self.process_epoch_transactions(
             &mut state,
             &epoch_blocks,

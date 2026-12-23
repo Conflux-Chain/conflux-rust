@@ -1910,9 +1910,10 @@ impl ConsensusNewBlockHandler {
     /// It also recovers receipts_root and logs_bloom_hash in pivot chain.
     /// This function is only invoked from recover_graph_from_db with
     /// header_only being false.
-    pub fn construct_pivot_state(
+    pub(crate) fn construct_pivot_state(
         &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
-    ) {
+        expected_state_roots: &[H256],
+    ) -> Result<(), String> {
         // FIXME: this line doesn't exactly match its purpose.
         // FIXME: Is it the checkpoint or synced snapshot or could it be
         // anything else?
@@ -1926,10 +1927,20 @@ impl ConsensusNewBlockHandler {
             inner.pivot_chain.len(),
             state_boundary_height
         );
+        // Imported receipts require the entire reward window to be executable.
+        if !expected_state_roots.is_empty()
+            && (self.conf.bench_mode
+                || expected_state_roots.len() != REWARD_EPOCH_COUNT as usize
+                || inner.pivot_chain.len().saturating_sub(start_pivot_index)
+                    < expected_state_roots.len()
+                        + DEFERRED_STATE_EPOCH_COUNT as usize)
+        {
+            return Err("Cannot execute the full snapshot replay window".into());
+        }
         if start_pivot_index >= inner.pivot_chain.len() {
             // The pivot chain of recovered blocks is before state lower_bound,
             // so we do not need to construct any pivot state.
-            return;
+            return Ok(());
         }
         let start_hash = inner.arena[inner.pivot_chain[start_pivot_index]].hash;
         // Here, we should ensure the epoch_execution_commitment for stable hash
@@ -1961,7 +1972,7 @@ impl ConsensusNewBlockHandler {
         }
 
         if inner.pivot_chain.len() < DEFERRED_STATE_EPOCH_COUNT as usize {
-            return;
+            return Ok(());
         }
 
         let end_index =
@@ -2069,7 +2080,7 @@ impl ConsensusNewBlockHandler {
                     "compute epoch recovery flag {}",
                     recover_mpt_during_construct_pivot_state
                 );
-                self.executor.compute_epoch(
+                let result = self.executor.compute_epoch(
                     EpochExecutionTask::new(
                         pivot_arena_index,
                         inner,
@@ -2079,7 +2090,12 @@ impl ConsensusNewBlockHandler {
                     ),
                     None,
                     recover_mpt_during_construct_pivot_state,
+                    expected_state_roots
+                        .get(pivot_index - start_pivot_index - 1),
                 );
+                result.map_err(|err| {
+                    format!("Epoch {height} ({pivot_hash:?}): {err}")
+                })?;
 
                 // Remove old-pivot state during start up to save disk,
                 // otherwise, all state will be keep till normal phase, this
@@ -2124,6 +2140,8 @@ impl ConsensusNewBlockHandler {
             .get_snapshot_manager()
             .get_snapshot_db_manager()
             .clean_snapshot_epoch_id_before_recovered();
+
+        Ok(())
     }
 
     fn get_force_compute_index(

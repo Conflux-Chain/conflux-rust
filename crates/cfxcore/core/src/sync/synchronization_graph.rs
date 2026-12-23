@@ -14,7 +14,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use cfx_parameters::consensus_internal::ELASTICITY_MULTIPLIER;
+use cfx_internal_common::EpochExecutionCommitment;
+use cfx_parameters::consensus_internal::{
+    ELASTICITY_MULTIPLIER, REWARD_EPOCH_COUNT,
+};
 use parking_lot::{Mutex, RwLock};
 use slab::Slab;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -1985,6 +1988,43 @@ impl SynchronizationGraph {
         self.consensus_unprocessed_count.load(Ordering::SeqCst) != 0
     }
 
+    /// Freezing headers without a usable checkpoint or trust anchor would
+    /// prevent a shortened pivot from ever acquiring the missing headers.
+    pub(crate) fn can_start_checkpoint(&self) -> bool {
+        let Some(checkpoint) = self.consensus.get_to_sync_epoch_id() else {
+            return false;
+        };
+        self.consensus
+            .get_trusted_blame_block_for_snapshot(&checkpoint)
+            .is_some()
+            || self.local_checkpoint(&checkpoint).is_some()
+    }
+
+    /// The last reward epoch's commitment marks a completed import.
+    /// We trust completed imports even from clients without replay checks.
+    pub(crate) fn local_checkpoint(
+        &self, checkpoint: &H256,
+    ) -> Option<EpochExecutionCommitment> {
+        let db = &self.data_man.db_manager;
+        let record = db.epoch_execution_commitment_from_db(checkpoint)?;
+        // Only an imported snapshot points to itself, except for genesis.
+        if *checkpoint != self.data_man.true_genesis.hash()
+            && record.state_root_with_aux_info.aux_info.snapshot_epoch_id
+                == *checkpoint
+        {
+            let height = self
+                .data_man
+                .block_height_by_hash(checkpoint)?
+                .checked_add(REWARD_EPOCH_COUNT)?;
+            let last = self
+                .consensus
+                .get_hash_from_epoch_number(EpochNumber::Number(height))
+                .ok()?;
+            db.epoch_execution_commitment_from_db(&last)?;
+        }
+        Some(record)
+    }
+
     pub fn is_fill_block_completed(&self) -> bool {
         self.inner.read().block_to_fill_set.is_empty()
     }
@@ -1998,8 +2038,11 @@ impl SynchronizationGraph {
     /// remove them and reconstruct the consensus graph. Return `false` if
     /// there are blocks in the new consensus graph whose bodies are missing.
     /// Return `true` if we do not need to reconstruct consensus, or all blocks
-    /// in the new consensus graph already have bodies.
-    pub fn complete_filling_block_bodies(&self) -> bool {
+    /// in the new consensus graph already have bodies. A replay error keeps
+    /// the graph locked until shutdown.
+    pub(crate) fn complete_filling_block_bodies(
+        &self, state_sync: &super::state::SnapshotChunkSync,
+    ) -> Result<bool, String> {
         {
             let inner = &mut *self.inner.write();
 
@@ -2078,6 +2121,11 @@ impl SynchronizationGraph {
                     self.consensus
                         .on_new_block(&inner.arena[i].block_header.hash());
                 }
+                if self.consensus.get_to_sync_epoch_id().is_none() {
+                    return Err(
+                        "Stable checkpoint missing from rebuilt pivot".into()
+                    );
+                }
                 let new_to_fill_blocks: HashSet<_> =
                     self.consensus.get_blocks_needing_bodies();
                 if !new_to_fill_blocks.is_empty() {
@@ -2089,13 +2137,16 @@ impl SynchronizationGraph {
                         new_to_fill_blocks.len()
                     );
                     inner.block_to_fill_set = new_to_fill_blocks;
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        self.consensus.construct_pivot_state();
+        // Body checks may have changed the pivot. Validate the manifest
+        // against the rebuilt chain before installing receipts.
+        let roots = state_sync.restore_execution_state(self)?;
+        self.consensus.construct_pivot_state(&roots)?;
         self.inner.write().locked_for_catchup = false;
-        true
+        Ok(true)
     }
 
     /// TODO(lpl): Only triggered when pos commits new blocks?

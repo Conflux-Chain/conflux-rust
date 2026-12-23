@@ -42,7 +42,10 @@ use log4rs::{
 };
 use network::throttling::THROTTLING_SERVICE;
 use parking_lot::{Condvar, Mutex};
-use std::sync::{Arc, OnceLock};
+use std::{
+    process::ExitCode,
+    sync::{atomic::Ordering, Arc, OnceLock},
+};
 
 static VERSION: OnceLock<String> = OnceLock::new();
 
@@ -50,7 +53,7 @@ fn get_version() -> &'static str {
     VERSION.get_or_init(|| parity_version::version(crate_version!()))
 }
 
-fn main() -> Result<(), String> {
+fn main() -> Result<ExitCode, String> {
     #[cfg(feature = "deadlock-detection")]
     {
         // only for #[cfg]
@@ -80,7 +83,7 @@ fn main() -> Result<(), String> {
 
     if let Some(output) = handle_sub_command(&matches)? {
         println!("{}", output);
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let conf = Configuration::parse(&matches)?;
@@ -111,16 +114,21 @@ Current Version: {}
         get_version()
     );
 
+    let mut sync_failed = None;
     let client_handle: Box<dyn ClientTrait> = match conf.node_type() {
         NodeType::Archive => {
             info!("Starting archive client...");
-            ArchiveClient::start(conf, exit.clone())
-                .map_err(|e| format!("failed to start archive client: {}", e))?
+            let client = ArchiveClient::start(conf, exit.clone())
+                .map_err(|e| format!("failed to start archive client: {e}"))?;
+            sync_failed = Some(client.other_components.sync.failure_flag());
+            client
         }
         NodeType::Full => {
             info!("Starting full client...");
-            FullClient::start(conf, exit.clone())
-                .map_err(|e| format!("failed to start full client: {}", e))?
+            let client = FullClient::start(conf, exit.clone())
+                .map_err(|e| format!("failed to start full client: {e}"))?;
+            sync_failed = Some(client.other_components.sync.failure_flag());
+            client
         }
         NodeType::Light => {
             info!("Starting light client...");
@@ -142,7 +150,10 @@ Current Version: {}
         }
     }
 
-    Ok(())
+    if sync_failed.is_some_and(|failed| failed.load(Ordering::Acquire)) {
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn handle_sub_command(matches: &ArgMatches) -> Result<Option<String>, String> {

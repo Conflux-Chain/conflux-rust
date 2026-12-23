@@ -240,7 +240,7 @@ impl CowNodeRef {
     /// The deletion is always successful. When return value is Error, the
     /// failing part is iteration.
     pub fn delete_subtree(
-        mut self, trie: &DeltaMpt, owned_node_set: &OwnedNodeSet,
+        self, trie: &DeltaMpt, owned_node_set: &mut OwnedNodeSet,
         guarded_trie_node: GuardedMaybeOwnedTrieNodeAsCowCallParam,
         key_prefix: CompressedPathRaw, values: &mut Vec<MptKeyValue>,
         db: &mut DeltaDbOwnedReadTraitObj,
@@ -288,9 +288,7 @@ impl CowNodeRef {
                 )?;
             }
 
-            node_memory_manager
-                .free_owned_node(&mut self.node_ref, self.mpt_id);
-            self.owned = false;
+            self.delete_node(node_memory_manager, owned_node_set);
             Ok(())
         } else {
             self.iterate_internal(

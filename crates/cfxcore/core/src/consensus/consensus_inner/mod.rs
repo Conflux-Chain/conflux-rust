@@ -3408,18 +3408,18 @@ impl ConsensusGraphInner {
     ) -> Option<H256> {
         self.get_trusted_blame_block(
             snapshot_epoch_id,
-            self.data_man.get_snapshot_blame_plus_depth(),
+            // Short snapshot intervals must still cover the reward delay.
+            self.data_man
+                .get_snapshot_blame_plus_depth()
+                .max(REWARD_EPOCH_COUNT as usize),
         )
     }
 
     /// Return the epoch that we are going to sync the state
-    pub fn get_to_sync_epoch_id(&self) -> EpochId {
-        let height_to_sync = self.latest_snapshot_height();
-        // The height_to_sync is within the range of `self.pivit_chain`.
-        let epoch_to_sync = self.arena
-            [self.pivot_chain[self.height_to_pivot_index(height_to_sync)]]
-        .hash;
-        epoch_to_sync
+    pub fn get_to_sync_epoch_id(&self) -> Option<EpochId> {
+        // A rebuilt pivot may be shorter or follow a different branch.
+        self.epoch_hash(self.latest_snapshot_height())
+            .filter(|hash| *hash == self.cur_era_stable_block_hash)
     }
 
     /// FIXME Use snapshot-related information when we can sync snapshot states.

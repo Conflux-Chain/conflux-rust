@@ -560,7 +560,7 @@ impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
         let mut old_values = vec![];
         node_cow.delete_subtree(
             self.get_trie_ref(),
-            self.owned_node_set.get_ref(),
+            self.owned_node_set.get_mut(),
             trie_node,
             key_prefix,
             &mut old_values,

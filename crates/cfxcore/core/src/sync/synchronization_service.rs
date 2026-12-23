@@ -17,8 +17,9 @@ use crate::{
 use cfx_types::H256;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
 use network::{NetworkService, ProtocolId};
+use parking_lot::{Condvar, Mutex};
 use primitives::{transaction::SignedTransaction, Block};
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 #[derive(DeriveMallocSizeOf)]
 pub struct SynchronizationService {
@@ -36,7 +37,7 @@ impl SynchronizationService {
         protocol_config: ProtocolConfiguration,
         state_sync_config: StateSyncConfiguration,
         initial_sync_phase: SyncPhaseType, light_provider: Arc<LightProvider>,
-        consensus: Arc<ConsensusGraph>,
+        consensus: Arc<ConsensusGraph>, exit: Arc<(Mutex<bool>, Condvar)>,
     ) -> Self {
         let sync_handler = Arc::new(SynchronizationProtocolHandler::new(
             node_type,
@@ -46,6 +47,7 @@ impl SynchronizationService {
             sync_graph.clone(),
             light_provider,
             consensus,
+            exit,
         ));
 
         assert_eq!(sync_handler.is_consortium(), sync_graph.is_consortium());
@@ -59,6 +61,12 @@ impl SynchronizationService {
 
     pub fn catch_up_mode(&self) -> bool {
         self.protocol_handler.catch_up_mode()
+    }
+
+    /// Retain the failure flag without keeping the service alive during
+    /// shutdown.
+    pub fn failure_flag(&self) -> Arc<AtomicBool> {
+        self.protocol_handler.sync_failed.clone()
     }
 
     pub fn get_synchronization_graph(&self) -> SharedSynchronizationGraph {
