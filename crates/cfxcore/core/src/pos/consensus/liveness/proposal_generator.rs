@@ -26,6 +26,7 @@ use diem_types::{
 use parking_lot::Mutex;
 use pow_types::PowInterface;
 
+use super::round_state::NewRoundEvent;
 use crate::pos::consensus::{
     block_storage::BlockReader, state_replication::TxnManager,
     util::time_service::TimeService,
@@ -100,8 +101,9 @@ impl ProposalGenerator {
     /// the caller. 3. In case a given round is not greater than the
     /// calculated parent, return an OldRound error.
     pub async fn generate_proposal(
-        &mut self, round: Round, validators: ValidatorVerifier,
+        &mut self, event: NewRoundEvent, validators: ValidatorVerifier,
     ) -> anyhow::Result<BlockData> {
+        let round = event.round;
         {
             let mut last_round_generated = self.last_round_generated.lock();
             if *last_round_generated < round {
@@ -222,6 +224,7 @@ impl ProposalGenerator {
                         "generate_proposal: staking_events={:?} parent={:?} me={:?}",
                         staking_events, parent_block.block_info().pivot_decision(), payload.last()
                     );
+                    let pool_len = payload.len();
                     for event in staking_events {
                         match RawTransaction::from_staking_event(
                             &event,
@@ -241,6 +244,12 @@ impl ProposalGenerator {
                             ),
                         }
                     }
+                    if payload.len() > pool_len {
+                        trim_disputes(
+                            &mut payload,
+                            crate::pos::mempool::MAX_BATCH_BYTES,
+                        )?;
+                    }
                 }
                 None => {
                     warn!("pos progress without new pivot decision");
@@ -256,7 +265,7 @@ impl ProposalGenerator {
             self.author,
             round,
             timestamp,
-            hqc.as_ref().clone(),
+            event.proposal_quorum_cert(&hqc),
         ))
     }
 
@@ -277,6 +286,36 @@ impl ProposalGenerator {
 
         Ok(hqc)
     }
+}
+
+// Staking events arrive after selection. Keep the pivot and its events
+// together and defer only disputes that no longer fit, in payload order.
+fn trim_disputes(
+    payload: &mut Vec<SignedTransaction>, mut remaining: usize,
+) -> bcs::Result<()> {
+    let is_dispute = |tx: &SignedTransaction| {
+        matches!(tx.payload(), TransactionPayload::Dispute(_))
+    };
+    if !payload.iter().any(is_dispute) {
+        return Ok(());
+    }
+    for tx in payload.iter().filter(|tx| !is_dispute(tx)) {
+        remaining = remaining.saturating_sub(bcs::serialized_size(tx)?);
+    }
+    payload.retain(|tx| {
+        if !is_dispute(tx) {
+            return true;
+        }
+        let Ok(size) = bcs::serialized_size(tx) else {
+            return false;
+        };
+        let Some(left) = remaining.checked_sub(size) else {
+            return false;
+        };
+        remaining = left;
+        true
+    });
+    Ok(())
 }
 
 /// The functions used in tests to construct attack cases
@@ -306,4 +345,33 @@ impl ProposalGenerator {
             parent_qc.as_ref().clone(),
         ))
     }
+}
+
+#[test]
+fn staking_events_only_displace_disputes_that_do_not_fit() {
+    use diem_types::{
+        block_info::PivotBlockDecision, chain_id::ChainId,
+        transaction::RetirePayload, validator_signer::ValidatorSigner,
+    };
+    let (_, [small, large]) = crate::pos::mempool::test_disputes();
+    let signer = ValidatorSigner::from_int(3);
+    let node_id = signer.author();
+    let sign = |tx: RawTransaction| {
+        tx.sign(signer.private_key()).unwrap().into_inner()
+    };
+    let pivot = sign(RawTransaction::new_pivot_decision(
+        node_id,
+        PivotBlockDecision::default(),
+        ChainId::test(),
+    ));
+    let event = sign(RawTransaction::new_retire(
+        node_id,
+        RetirePayload { node_id, votes: 1 },
+    ));
+    let expected = [small, pivot, event];
+    let limit = bcs::to_bytes(&expected).unwrap().len();
+    let mut payload = vec![large];
+    payload.extend_from_slice(&expected);
+    trim_disputes(&mut payload, limit).unwrap();
+    assert_eq!(payload, expected);
 }

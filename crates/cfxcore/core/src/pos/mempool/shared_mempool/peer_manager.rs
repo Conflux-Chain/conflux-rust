@@ -165,21 +165,20 @@ impl PeerManager {
         let batch_id: BatchId;
         let transactions: Vec<SignedTransaction>;
         {
-            let mut mempool = smp.mempool.lock();
+            let mempool = smp.mempool.lock();
 
             // Sync peer's pending broadcasts with latest mempool state.
             // A pending broadcast might become empty if the corresponding txns
             // were committed through another peer, so don't track
             // broadcasts for committed txns.
-            state.broadcast_info.sent_batches = state
+            let has_txns = |id: &BatchId| {
+                mempool.timeline_range(id.0, id.1).next().is_some()
+            };
+            state
                 .broadcast_info
                 .sent_batches
-                .clone()
-                .into_iter()
-                .filter(|(id, _batch)| {
-                    !mempool.timeline_range(id.0, id.1).is_empty()
-                })
-                .collect::<BTreeMap<BatchId, SystemTime>>();
+                .retain(|id, _| has_txns(id));
+            state.broadcast_info.retry_batches.retain(has_txns);
 
             // Check for batch to rebroadcast:
             // 1. Batch that did not receive ACK in configured window of time
@@ -221,7 +220,10 @@ impl PeerManager {
             let (new_batch_id, new_transactions) =
                 match std::cmp::max(expired, retry) {
                     Some(id) => {
-                        let txns = mempool.timeline_range(id.0, id.1);
+                        let txns = mempool
+                            .timeline_range(id.0, id.1)
+                            .cloned()
+                            .collect();
                         (*id, txns)
                     }
                     None => {

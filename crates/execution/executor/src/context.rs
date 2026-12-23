@@ -603,6 +603,23 @@ impl<'a> ContextTrait for Context<'a> {
         self.state.is_warm_account(&address_with_space)
     }
 
+    fn warm_skipped_call_delegation(
+        &self, authority: &Address,
+    ) -> vm::Result<()> {
+        if !self.spec.warm_skipped_call_delegation
+            || self.space != Space::Ethereum
+        {
+            return Ok(());
+        }
+        if let Some(target) = self
+            .extcode(authority)?
+            .and_then(|code| primitives::extract_7702_payload(&code))
+        {
+            self.state.touch(&target.with_evm_space())?;
+        }
+        Ok(())
+    }
+
     fn is_warm_storage_entry(&self, key: &H256) -> vm::Result<bool> {
         let receiver = AddressWithSpace {
             address: self.origin.address,
@@ -740,6 +757,44 @@ mod tests {
                 .ok();
 
             setup
+        }
+    }
+
+    #[test]
+    fn warm_skipped_call_delegation_at_activation() {
+        let mut setup = TestSetup::new();
+        let authority = Address::from_low_u64_be(0x10000);
+        let target = Address::from_low_u64_be(0x20000);
+        setup
+            .state
+            .set_authorization(&authority.with_evm_space(), &target)
+            .unwrap();
+
+        let mut params = crate::spec::CommonParams::default();
+        assert!(!params.spec(0, 10).warm_skipped_call_delegation);
+        params.transition_heights.warm_skipped_call_delegation = Some(10);
+        for (height, space, expected_warm) in [
+            (9, Space::Ethereum, false),
+            (10, Space::Native, false),
+            (10, Space::Ethereum, true),
+        ] {
+            let spec = params.spec(0, height);
+            let mut frame = FrameLocal::new(
+                space,
+                &setup.env,
+                &setup.machine,
+                &spec,
+                0,
+                get_test_origin(),
+                Substate::new(),
+                None,
+                false,
+            );
+            let mut owned_res = OwnedRuntimeRes::from(&mut setup.state);
+            let mut resources = owned_res.as_res();
+            let ctx = frame.make_vm_context(&mut resources);
+            ctx.warm_skipped_call_delegation(&authority).unwrap();
+            assert_eq!(ctx.is_warm_account(target), expected_warm);
         }
     }
 

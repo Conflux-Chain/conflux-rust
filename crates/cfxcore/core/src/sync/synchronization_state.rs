@@ -36,6 +36,8 @@ pub struct SynchronizationPeerState {
     pub genesis_hash: H256,
     pub best_epoch: u64,
     pub latest_block_hashes: HashSet<H256>,
+    /// Warn only once per connection about unsolicited legacy blocks.
+    pub warned_about_new_block: bool,
 
     /// The following fields are used to control how to handle
     /// transaction propagation for nodes in catch-up mode.

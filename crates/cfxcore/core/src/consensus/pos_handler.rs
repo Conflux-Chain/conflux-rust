@@ -263,35 +263,32 @@ impl PosHandler {
 
     /// Check if `me` is equal to or extends `preds` (parent and referees).
     ///
-    /// Since committed PoS blocks form a chain, and no pos block should be
-    /// skipped, we only need to check if the round of `me` is equal to or plus
-    /// one compared with the predecessors' rounds.
-    ///
-    /// Return `false` if `me` or `preds` contains non-existent PoS blocks.
+    /// Committed PoS blocks form a chain ordered by epoch and round.
+    /// Return `false` if any of the referenced blocks is unavailable.
     pub fn verify_against_predecessors(
         &self, me: &PosBlockId, preds: &Vec<PosBlockId>,
     ) -> bool {
-        let me_round = match self.pos().get_committed_block(me) {
-            None => {
-                warn!("No pos block for me={:?}", me);
-                return false;
-            }
-            Some(b) => (b.epoch, b.round),
-        };
+        self.try_verify_against_predecessors(me, preds)
+            .unwrap_or(false)
+    }
+
+    /// Return `None` if the committed data needed for comparison is
+    /// unavailable.
+    pub(crate) fn try_verify_against_predecessors(
+        &self, me: &PosBlockId, preds: &[PosBlockId],
+    ) -> Option<bool> {
+        let pos = self.pos.get()?;
+        let block = pos.get_committed_block(me)?;
+        let me_round = (block.epoch, block.round);
         for p in preds {
-            let p_round = match self.pos().get_committed_block(p) {
-                None => {
-                    warn!("No pos block for pred={:?}", p);
-                    return false;
-                }
-                Some(b) => (b.epoch, b.round),
-            };
+            let pred = pos.get_committed_block(p)?;
+            let p_round = (pred.epoch, pred.round);
             if me_round < p_round {
                 warn!("Incorrect round: me={:?}, pred={:?}", me_round, p_round);
-                return false;
+                return Some(false);
             }
         }
-        true
+        Some(true)
     }
 
     pub fn get_pivot_decision(&self, h: &PosBlockId) -> Option<H256> {

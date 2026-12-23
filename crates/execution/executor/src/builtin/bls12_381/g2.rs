@@ -60,7 +60,7 @@ pub(super) fn check_canonical_fp2(
 /// **Note**: This function will perform a G2 subgroup check if `subgroup_check`
 /// is set to `true`.
 pub(super) fn extract_g2_input(
-    input: &[u8], subgroup_check: bool,
+    input: &[u8], subgroup_check: bool, curve_check: bool,
 ) -> Result<blst_p2_affine, String> {
     if input.len() != G2_INPUT_ITEM_LENGTH {
         return Err(format!(
@@ -83,6 +83,18 @@ pub(super) fn extract_g2_input(
         input_fps[3],
     )?;
 
+    // Check curve membership independently before the subgroup predicate so
+    // subgroup-enabled callers reject malformed off-curve encodings too.
+    // The infinity encoding remains valid and is accepted by this predicate.
+    // SAFETY: `out` is a fully initialized affine value built from canonical
+    // field elements, and blst only reads the value for this predicate.
+    if curve_check && unsafe { !blst_p2_affine_on_curve(&out) } {
+        return Err("Element not on G2 curve".to_string());
+    }
+
+    // `curve_check = false` is the legacy MSM/pairing mode. Callers must only
+    // use it before the coordinated repair transition. Addition callers always
+    // pass `curve_check = true`.
     if subgroup_check {
         // NB: Subgroup checks
         //
@@ -98,27 +110,15 @@ pub(super) fn extract_g2_input(
         //
         // As endomorphism acceleration requires input on the correct subgroup,
         // implementers MAY use endomorphism acceleration.
+        // SAFETY: `out` is initialized from canonical field elements and blst
+        // only reads it for the subgroup predicate.
         if unsafe { !blst_p2_affine_in_g2(&out) } {
             return Err("Element not in G2".to_string());
         }
-    } else {
-        // From EIP-2537:
-        //
-        // Error cases:
-        //
-        // * An input is neither a point on the G2 elliptic curve nor the
-        //   infinity point
-        //
-        // NB: There is no subgroup check for the G2 addition precompile.
-        //
-        // We use blst_p2_affine_on_curve instead of blst_p2_affine_in_g2
-        // because the latter performs the subgroup check.
-        //
-        // SAFETY: Out is a blst value.
-        if unsafe { !blst_p2_affine_on_curve(&out) } {
-            return Err("Element not on G2 curve".to_string());
-        }
     }
+
+    // EIP-2537 addition accepts on-curve points without requiring subgroup
+    // membership; callers select this mode with `subgroup_check = false`.
 
     Ok(out)
 }

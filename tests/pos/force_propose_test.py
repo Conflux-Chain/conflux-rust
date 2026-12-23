@@ -16,6 +16,9 @@ from test_framework.util import *
 
 
 class PosForceProposeTest(DefaultConfluxTestFramework):
+    # Avoid timer-driven bursts of header announcements while building the forks.
+    latency_max = 0
+
     def set_test_params(self):
         self.num_nodes = 4
         self.conf_parameters["vrf_proposal_threshold"] = '"{}"'.format(int_to_hex(int(2 ** 256 - 1)))

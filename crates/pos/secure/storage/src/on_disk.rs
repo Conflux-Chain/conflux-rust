@@ -54,11 +54,20 @@ impl OnDiskStorage {
 
     fn write(&self, data: &HashMap<String, Value>) -> Result<(), Error> {
         let contents = serde_json::to_vec(data)?;
-        let dir = self.file_path.parent().unwrap_or_else(|| Path::new("."));
+        let dir = self
+            .file_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let mut temp = tempfile::Builder::new().tempfile_in(dir)?;
         temp.write_all(&contents)?;
+        // Flush the new signing state before replacing the previous file.
+        temp.as_file().sync_all()?;
         temp.persist(&self.file_path)
             .map_err(|e| Error::from(e.error))?;
+        // On Unix the rename itself needs a separate directory sync.
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
         Ok(())
     }
 }

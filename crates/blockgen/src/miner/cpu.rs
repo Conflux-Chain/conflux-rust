@@ -101,11 +101,10 @@ impl CpuMiner {
             let block_hash = problem.block_hash;
             let block_height = problem.block_height;
 
-            let start_nonce: u128 = rand::random();
+            let start_nonce: u64 = rand::random();
             let maybe_solution = (0..NONCES_PER_ATTEMPT)
                 .filter_map(|offset| {
-                    let nonce: U256 =
-                        start_nonce.overflowing_add(offset as u128).0.into();
+                    let nonce: U256 = start_nonce.wrapping_add(offset).into();
                     let hash =
                         bg_pow.compute(&nonce, &block_hash, block_height);
                     ProofOfWorkProblem::validate_hash_against_boundary(
