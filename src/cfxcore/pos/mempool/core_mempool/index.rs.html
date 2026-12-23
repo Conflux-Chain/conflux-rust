@@ -149,68 +149,40 @@
 <a href=#149 id=149 data-nosnippet>149</a>    }
 <a href=#150 id=150 data-nosnippet>150</a>}
 <a href=#151 id=151 data-nosnippet>151</a>
-<a href=#152 id=152 data-nosnippet>152</a><span class="doccomment">/// TimelineIndex is an ordered log of all transactions that are "ready" for
-<a href=#153 id=153 data-nosnippet>153</a>/// broadcast. We only add a transaction to the index if it has a chance to be
-<a href=#154 id=154 data-nosnippet>154</a>/// included in the next consensus block (which means its status is != NotReady
-<a href=#155 id=155 data-nosnippet>155</a>/// or its sequential to another "ready" transaction).
-<a href=#156 id=156 data-nosnippet>156</a>///
-<a href=#157 id=157 data-nosnippet>157</a>/// It's represented as Map &lt;timeline_id, (Address, hash)&gt;, where
-<a href=#158 id=158 data-nosnippet>158</a>/// timeline_id is auto increment unique id of "ready" transaction in local
-<a href=#159 id=159 data-nosnippet>159</a>/// Mempool. (Address, hash) is a logical reference to transaction
-<a href=#160 id=160 data-nosnippet>160</a>/// content in main storage.
-<a href=#161 id=161 data-nosnippet>161</a></span><span class="kw">pub struct </span>TimelineIndex {
-<a href=#162 id=162 data-nosnippet>162</a>    timeline_id: u64,
-<a href=#163 id=163 data-nosnippet>163</a>    timeline: BTreeMap&lt;u64, (AccountAddress, HashValue)&gt;,
-<a href=#164 id=164 data-nosnippet>164</a>}
-<a href=#165 id=165 data-nosnippet>165</a>
-<a href=#166 id=166 data-nosnippet>166</a><span class="kw">impl </span>TimelineIndex {
-<a href=#167 id=167 data-nosnippet>167</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>new() -&gt; <span class="self">Self </span>{
-<a href=#168 id=168 data-nosnippet>168</a>        <span class="self">Self </span>{
-<a href=#169 id=169 data-nosnippet>169</a>            timeline_id: <span class="number">1</span>,
-<a href=#170 id=170 data-nosnippet>170</a>            timeline: BTreeMap::new(),
-<a href=#171 id=171 data-nosnippet>171</a>        }
-<a href=#172 id=172 data-nosnippet>172</a>    }
-<a href=#173 id=173 data-nosnippet>173</a>
-<a href=#174 id=174 data-nosnippet>174</a>    <span class="doccomment">/// Read all transactions from the timeline since &lt;timeline_id&gt;.
-<a href=#175 id=175 data-nosnippet>175</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>read_timeline(
-<a href=#176 id=176 data-nosnippet>176</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>, timeline_id: u64, count: usize,
-<a href=#177 id=177 data-nosnippet>177</a>    ) -&gt; Vec&lt;(AccountAddress, HashValue)&gt; {
-<a href=#178 id=178 data-nosnippet>178</a>        <span class="kw">let </span><span class="kw-2">mut </span>batch = <span class="macro">vec!</span>[];
-<a href=#179 id=179 data-nosnippet>179</a>        <span class="kw">for </span>(_id, <span class="kw-2">&amp;</span>(address, hash)) <span class="kw">in </span><span class="self">self
-<a href=#180 id=180 data-nosnippet>180</a>            </span>.timeline
-<a href=#181 id=181 data-nosnippet>181</a>            .range((Bound::Excluded(timeline_id), Bound::Unbounded))
-<a href=#182 id=182 data-nosnippet>182</a>        {
-<a href=#183 id=183 data-nosnippet>183</a>            batch.push((address, hash));
-<a href=#184 id=184 data-nosnippet>184</a>            <span class="kw">if </span>batch.len() == count {
-<a href=#185 id=185 data-nosnippet>185</a>                <span class="kw">break</span>;
-<a href=#186 id=186 data-nosnippet>186</a>            }
-<a href=#187 id=187 data-nosnippet>187</a>        }
-<a href=#188 id=188 data-nosnippet>188</a>        batch
-<a href=#189 id=189 data-nosnippet>189</a>    }
-<a href=#190 id=190 data-nosnippet>190</a>
-<a href=#191 id=191 data-nosnippet>191</a>    <span class="doccomment">/// Read transactions from the timeline from `start_id` (exclusive) to
-<a href=#192 id=192 data-nosnippet>192</a>    /// `end_id` (inclusive).
-<a href=#193 id=193 data-nosnippet>193</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>timeline_range(
-<a href=#194 id=194 data-nosnippet>194</a>        <span class="kw-2">&amp;mut </span><span class="self">self</span>, start_id: u64, end_id: u64,
-<a href=#195 id=195 data-nosnippet>195</a>    ) -&gt; Vec&lt;(AccountAddress, HashValue)&gt; {
-<a href=#196 id=196 data-nosnippet>196</a>        <span class="self">self</span>.timeline
-<a href=#197 id=197 data-nosnippet>197</a>            .range((Bound::Excluded(start_id), Bound::Included(end_id)))
-<a href=#198 id=198 data-nosnippet>198</a>            .map(|(_idx, txn)| txn)
-<a href=#199 id=199 data-nosnippet>199</a>            .cloned()
-<a href=#200 id=200 data-nosnippet>200</a>            .collect()
-<a href=#201 id=201 data-nosnippet>201</a>    }
-<a href=#202 id=202 data-nosnippet>202</a>
-<a href=#203 id=203 data-nosnippet>203</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>insert(<span class="kw-2">&amp;mut </span><span class="self">self</span>, txn: <span class="kw-2">&amp;mut </span>MempoolTransaction) {
-<a href=#204 id=204 data-nosnippet>204</a>        <span class="self">self</span>.timeline
-<a href=#205 id=205 data-nosnippet>205</a>            .insert(<span class="self">self</span>.timeline_id, (txn.get_sender(), txn.get_hash()));
-<a href=#206 id=206 data-nosnippet>206</a>        txn.timeline_state = TimelineState::Ready(<span class="self">self</span>.timeline_id);
-<a href=#207 id=207 data-nosnippet>207</a>        <span class="self">self</span>.timeline_id += <span class="number">1</span>;
-<a href=#208 id=208 data-nosnippet>208</a>    }
-<a href=#209 id=209 data-nosnippet>209</a>
-<a href=#210 id=210 data-nosnippet>210</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>remove(<span class="kw-2">&amp;mut </span><span class="self">self</span>, txn: <span class="kw-2">&amp;</span>MempoolTransaction) {
-<a href=#211 id=211 data-nosnippet>211</a>        <span class="kw">if let </span>TimelineState::Ready(timeline_id) = txn.timeline_state {
-<a href=#212 id=212 data-nosnippet>212</a>            <span class="self">self</span>.timeline.remove(<span class="kw-2">&amp;</span>timeline_id);
-<a href=#213 id=213 data-nosnippet>213</a>        }
-<a href=#214 id=214 data-nosnippet>214</a>    }
-<a href=#215 id=215 data-nosnippet>215</a>}
+<a href=#152 id=152 data-nosnippet>152</a><span class="doccomment">/// A broadcast cursor refers to monotonically increasing local IDs.
+<a href=#153 id=153 data-nosnippet>153</a>/// Removing a transaction leaves a gap and never changes a retry range.
+<a href=#154 id=154 data-nosnippet>154</a></span><span class="kw">pub struct </span>TimelineIndex {
+<a href=#155 id=155 data-nosnippet>155</a>    timeline_id: u64,
+<a href=#156 id=156 data-nosnippet>156</a>    timeline: BTreeMap&lt;u64, HashValue&gt;,
+<a href=#157 id=157 data-nosnippet>157</a>}
+<a href=#158 id=158 data-nosnippet>158</a>
+<a href=#159 id=159 data-nosnippet>159</a><span class="kw">impl </span>TimelineIndex {
+<a href=#160 id=160 data-nosnippet>160</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>new() -&gt; <span class="self">Self </span>{
+<a href=#161 id=161 data-nosnippet>161</a>        <span class="self">Self </span>{
+<a href=#162 id=162 data-nosnippet>162</a>            timeline_id: <span class="number">1</span>,
+<a href=#163 id=163 data-nosnippet>163</a>            timeline: BTreeMap::new(),
+<a href=#164 id=164 data-nosnippet>164</a>        }
+<a href=#165 id=165 data-nosnippet>165</a>    }
+<a href=#166 id=166 data-nosnippet>166</a>
+<a href=#167 id=167 data-nosnippet>167</a>    <span class="doccomment">/// Timeline IDs and transaction hashes in (start_id, end_id].
+<a href=#168 id=168 data-nosnippet>168</a>    </span><span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>timeline_range(
+<a href=#169 id=169 data-nosnippet>169</a>        <span class="kw-2">&amp;</span><span class="self">self</span>, start_id: u64, end_id: u64,
+<a href=#170 id=170 data-nosnippet>170</a>    ) -&gt; <span class="kw">impl </span>Iterator&lt;Item = (u64, <span class="kw-2">&amp;</span>HashValue)&gt; {
+<a href=#171 id=171 data-nosnippet>171</a>        <span class="self">self</span>.timeline
+<a href=#172 id=172 data-nosnippet>172</a>            .range((Bound::Excluded(start_id), Bound::Included(end_id)))
+<a href=#173 id=173 data-nosnippet>173</a>            .map(|(<span class="kw-2">&amp;</span>id, hash)| (id, hash))
+<a href=#174 id=174 data-nosnippet>174</a>    }
+<a href=#175 id=175 data-nosnippet>175</a>
+<a href=#176 id=176 data-nosnippet>176</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>insert(<span class="kw-2">&amp;mut </span><span class="self">self</span>, txn: <span class="kw-2">&amp;mut </span>MempoolTransaction) {
+<a href=#177 id=177 data-nosnippet>177</a>        <span class="self">self</span>.timeline.insert(<span class="self">self</span>.timeline_id, txn.get_hash());
+<a href=#178 id=178 data-nosnippet>178</a>        txn.timeline_state = TimelineState::Ready(<span class="self">self</span>.timeline_id);
+<a href=#179 id=179 data-nosnippet>179</a>        <span class="self">self</span>.timeline_id += <span class="number">1</span>;
+<a href=#180 id=180 data-nosnippet>180</a>    }
+<a href=#181 id=181 data-nosnippet>181</a>
+<a href=#182 id=182 data-nosnippet>182</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>remove(<span class="kw-2">&amp;mut </span><span class="self">self</span>, txn: <span class="kw-2">&amp;</span>MempoolTransaction) {
+<a href=#183 id=183 data-nosnippet>183</a>        <span class="kw">if let </span>TimelineState::Ready(timeline_id) = txn.timeline_state {
+<a href=#184 id=184 data-nosnippet>184</a>            <span class="self">self</span>.timeline.remove(<span class="kw-2">&amp;</span>timeline_id);
+<a href=#185 id=185 data-nosnippet>185</a>        }
+<a href=#186 id=186 data-nosnippet>186</a>    }
+<a href=#187 id=187 data-nosnippet>187</a>}
 </code></pre></div></section></main></body></html>
