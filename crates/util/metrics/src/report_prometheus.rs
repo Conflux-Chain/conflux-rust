@@ -159,6 +159,23 @@ impl PrometheusReporter {
         Ok(buffer)
     }
 }
+/// Joins group and name, and replaces every character that Prometheus does not
+/// allow in a metric name. A single invalid name fails the whole scrape, and
+/// names can come from outside, e.g. the method of a RPC request.
+fn prometheus_name(name: &str, group: Option<&str>) -> String {
+    let full_name =
+        group.map_or_else(|| name.to_string(), |g| format!("{}_{}", g, name));
+    let mut result = String::with_capacity(full_name.len() + 1);
+    if full_name.starts_with(|c: char| c.is_ascii_digit()) {
+        result.push('_');
+    }
+    result.extend(full_name.chars().map(|c| match c {
+        'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | ':' => c,
+        _ => '_',
+    }));
+    result
+}
+
 pub trait PrometheusReportable {
     fn write_prometheus(
         &self, name: &str, group: Option<&str>, buffer: &mut dyn Write,
@@ -168,8 +185,7 @@ impl PrometheusReportable for CounterUsize {
     fn write_prometheus(
         &self, name: &str, group: Option<&str>, buffer: &mut dyn Write,
     ) -> std::fmt::Result {
-        let full_name = group
-            .map_or_else(|| name.to_string(), |g| format!("{}_{}", g, name));
+        let full_name = prometheus_name(name, group);
         writeln!(buffer, "# HELP {} {}", full_name, full_name)?;
         writeln!(buffer, "# TYPE {} counter", full_name)?;
         writeln!(buffer, "{} {}", full_name, self.count())?;
@@ -180,8 +196,7 @@ impl PrometheusReportable for GaugeUsize {
     fn write_prometheus(
         &self, name: &str, group: Option<&str>, buffer: &mut dyn Write,
     ) -> std::fmt::Result {
-        let full_name = group
-            .map_or_else(|| name.to_string(), |g| format!("{}_{}", g, name));
+        let full_name = prometheus_name(name, group);
 
         writeln!(buffer, "# HELP {} {}", full_name, full_name)?;
         writeln!(buffer, "# TYPE {} gauge", full_name)?;
@@ -193,8 +208,7 @@ impl PrometheusReportable for StandardMeter {
     fn write_prometheus(
         &self, name: &str, group: Option<&str>, buffer: &mut dyn Write,
     ) -> std::fmt::Result {
-        let base_name = group
-            .map_or_else(|| name.to_string(), |g| format!("{}_{}", g, name));
+        let base_name = prometheus_name(name, group);
         let snapshot = self.snapshot();
         // count (counter)
         let count_name = format!("{}_total", base_name);
@@ -246,8 +260,7 @@ impl<T: Histogram> PrometheusReportable for T {
     fn write_prometheus(
         &self, name: &str, group: Option<&str>, buffer: &mut dyn Write,
     ) -> std::fmt::Result {
-        let base_name = group
-            .map_or_else(|| name.to_string(), |g| format!("{}_{}", g, name));
+        let base_name = prometheus_name(name, group);
         let snapshot = self.snapshot();
 
         writeln!(buffer, "# HELP {} {}", base_name, base_name)?;
@@ -371,6 +384,31 @@ mod tests {
         assert!(body.contains("# HELP api_test_gauge api_test_gauge"));
         assert!(body.contains("# TYPE api_test_gauge gauge"));
         assert!(body.contains("api_test_gauge 1029"));
+    }
+
+    #[test]
+    fn test_invalid_characters_in_name() {
+        assert_eq!(
+            prometheus_name("cfx_getStatus", Some("async_rpc")),
+            "async_rpc_cfx_getStatus"
+        );
+        assert_eq!(
+            prometheus_name("totally.made up\n\u{e9}", Some("async_rpc")),
+            "async_rpc_totally_made_up__"
+        );
+        assert_eq!(prometheus_name("1st:name", None), "_1st:name");
+
+        let counter = CounterUsize::default();
+        let mut buffer = String::new();
+        counter
+            .write_prometheus("a.b", Some("async_rpc"), &mut buffer)
+            .unwrap();
+        assert_eq!(
+            buffer,
+            "# HELP async_rpc_a_b async_rpc_a_b\n\
+             # TYPE async_rpc_a_b counter\n\
+             async_rpc_a_b 0\n"
+        );
     }
 
     #[test]
