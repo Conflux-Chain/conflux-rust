@@ -2578,3 +2578,49 @@ impl ConsensusNewBlockHandler {
         }
     }
 }
+
+#[test]
+fn out_of_era_child_waits_for_parent_activation() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::initialize_synchronization_graph,
+    };
+    use primitives::BlockHeaderBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_sync, consensus, _, genesis) = initialize_synchronization_graph(
+        dir.path().to_str().unwrap(),
+        1,
+        1,
+        1,
+        1,
+        50_000,
+        DbType::Rocksdb,
+    );
+    let mut inner = consensus.inner.write();
+
+    // A known referee keeps the out-of-era parent in the graph.
+    let parent = BlockHeaderBuilder::new()
+        .with_height(1)
+        .with_referee_hashes(vec![genesis.hash()])
+        .build();
+    let (_, parent_idx) = inner.insert_out_era_block(&parent, false);
+    let mut child = BlockHeaderBuilder::new();
+    child.with_parent_hash(parent.hash()).with_height(2);
+    let (_, first) = inner.insert_out_era_block(&child.build(), false);
+    assert_eq!(inner.arena[first].data.inactive_dependency_cnt, 1);
+
+    let mut ready = VecDeque::new();
+    consensus.new_block_handler.activate_block(
+        &mut inner,
+        parent_idx,
+        &consensus.confirmation_meter,
+        &mut ready,
+    );
+    assert_eq!(inner.arena[first].data.inactive_dependency_cnt, 0);
+    assert_eq!(ready, [first]);
+
+    let sibling = child.with_nonce(1.into()).build();
+    let (_, second) = inner.insert_out_era_block(&sibling, false);
+    assert_eq!(inner.arena[second].data.inactive_dependency_cnt, 0);
+}

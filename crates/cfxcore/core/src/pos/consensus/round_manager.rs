@@ -52,10 +52,7 @@ use diem_types::{
 };
 use safety_rules::SafetyRules;
 
-use crate::pos::{
-    mempool::SubmissionStatus,
-    protocol::message::block_retrieval_response::BlockRetrievalRpcResponse,
-};
+use crate::pos::mempool::SubmissionStatus;
 
 use super::{
     block_storage::{BlockReader, BlockRetriever, BlockStore},
@@ -385,7 +382,7 @@ impl RoundManager {
             .as_mut()
             .expect("checked by process_new_round_event")
             .generate_proposal(
-                new_round_event.round,
+                new_round_event,
                 self.epoch_state.verifier().clone(),
             )
             .await?;
@@ -1116,14 +1113,10 @@ impl RoundManager {
             status = BlockRetrievalStatus::IdNotFound;
         }
 
-        let response = BlockRetrievalRpcResponse {
-            request_id: request.request_id,
-            response: BlockRetrievalResponse::new(status, blocks),
-        };
-        self.network
-            .network_sender()
-            .send_message_with_peer_id(&request.peer_id, &response)?;
-        Ok(())
+        self.network.network_sender().reply_to_retrieval(
+            &request,
+            BlockRetrievalResponse::new(status, blocks),
+        )
     }
 
     /// To jump start new round with the current certificates we have.

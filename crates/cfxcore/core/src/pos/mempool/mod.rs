@@ -65,3 +65,51 @@ pub use shared_mempool::{
 mod core_mempool;
 mod logging;
 mod shared_mempool;
+
+// Leave 7.5 MiB of the packet budget for staking events, certificates and
+// framing beyond the signed transactions selected from the pool.
+pub(super) const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+pub(super) fn test_disputes() -> (
+    diem_types::term_state::NodeID,
+    [diem_types::transaction::SignedTransaction; 2],
+) {
+    use consensus_types::block::{
+        block_test_utils::{certificate_for_genesis, random_payload},
+        Block,
+    };
+    use diem_types::{
+        term_state::NodeID,
+        transaction::{ConflictSignature, DisputePayload, RawTransaction},
+        validator_signer::ValidatorSigner,
+    };
+
+    let keys = ValidatorSigner::from_int(1);
+    let node = NodeID::new(keys.public_key(), keys.vrf_public_key().unwrap());
+    let signer =
+        ValidatorSigner::new(node.addr, keys.private_key().clone(), None);
+    let reporter = ValidatorSigner::from_int(2);
+    let qc = certificate_for_genesis();
+    let proposal = |payload, time| {
+        let block = Block::new_proposal(payload, 1, time, qc.clone(), &signer);
+        bcs::to_bytes(&block).unwrap()
+    };
+    let first = proposal(vec![], 1);
+    let disputes = [vec![], random_payload(1)].map(|payload| {
+        let evidence = DisputePayload {
+            address: node.addr,
+            bls_pub_key: node.public_key.clone(),
+            vrf_pub_key: node.vrf_public_key.clone(),
+            conflicting_votes: ConflictSignature::Proposal((
+                first.clone(),
+                proposal(payload, 2),
+            )),
+        };
+        RawTransaction::new_dispute(reporter.author(), evidence)
+            .sign(reporter.private_key())
+            .unwrap()
+            .into_inner()
+    });
+    (node, disputes)
+}

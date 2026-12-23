@@ -114,7 +114,7 @@ impl<'a> Context<'a> {
 
     fn blockhash_from_env(&self, number: &U256) -> H256 {
         if self.space == Space::Ethereum && self.spec.cip98 {
-            return if U256::from(self.env().epoch_height) == number + 1 {
+            return if env_blockhash_matches(number, self.env().epoch_height) {
                 self.env().last_hash.clone()
             } else {
                 H256::default()
@@ -123,7 +123,7 @@ impl<'a> Context<'a> {
 
         // In Conflux, we only maintain the block hash of the previous block.
         // For other block numbers, it always returns zero.
-        if U256::from(self.env().number) == number + 1 {
+        if env_blockhash_matches(number, self.env().number) {
             self.env().last_hash.clone()
         } else {
             H256::default()
@@ -160,6 +160,10 @@ impl<'a> Context<'a> {
 
         Ok(BigEndianHash::from_uint(&state_res))
     }
+}
+
+fn env_blockhash_matches(number: &U256, current: u64) -> bool {
+    number.checked_add(U256::one()) == Some(U256::from(current))
 }
 
 impl<'a> ContextTrait for Context<'a> {
@@ -599,6 +603,23 @@ impl<'a> ContextTrait for Context<'a> {
         self.state.is_warm_account(&address_with_space)
     }
 
+    fn warm_skipped_call_delegation(
+        &self, authority: &Address,
+    ) -> vm::Result<()> {
+        if !self.spec.warm_skipped_call_delegation
+            || self.space != Space::Ethereum
+        {
+            return Ok(());
+        }
+        if let Some(target) = self
+            .extcode(authority)?
+            .and_then(|code| primitives::extract_7702_payload(&code))
+        {
+            self.state.touch(&target.with_evm_space())?;
+        }
+        Ok(())
+    }
+
     fn is_warm_storage_entry(&self, key: &H256) -> vm::Result<bool> {
         let receiver = AddressWithSpace {
             address: self.origin.address,
@@ -686,6 +707,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn env_blockhash_match_boundaries() {
+        assert!(super::env_blockhash_matches(&U256::from(99), 100));
+        assert!(!super::env_blockhash_matches(&U256::from(100), 100));
+        assert!(!super::env_blockhash_matches(&U256::MAX, 100));
+    }
+
     // storage_manager is apparently unused but it must be held to keep the
     // database directory.
     #[allow(unused)]
@@ -729,6 +757,44 @@ mod tests {
                 .ok();
 
             setup
+        }
+    }
+
+    #[test]
+    fn warm_skipped_call_delegation_at_activation() {
+        let mut setup = TestSetup::new();
+        let authority = Address::from_low_u64_be(0x10000);
+        let target = Address::from_low_u64_be(0x20000);
+        setup
+            .state
+            .set_authorization(&authority.with_evm_space(), &target)
+            .unwrap();
+
+        let mut params = crate::spec::CommonParams::default();
+        assert!(!params.spec(0, 10).warm_skipped_call_delegation);
+        params.transition_heights.warm_skipped_call_delegation = Some(10);
+        for (height, space, expected_warm) in [
+            (9, Space::Ethereum, false),
+            (10, Space::Native, false),
+            (10, Space::Ethereum, true),
+        ] {
+            let spec = params.spec(0, height);
+            let mut frame = FrameLocal::new(
+                space,
+                &setup.env,
+                &setup.machine,
+                &spec,
+                0,
+                get_test_origin(),
+                Substate::new(),
+                None,
+                false,
+            );
+            let mut owned_res = OwnedRuntimeRes::from(&mut setup.state);
+            let mut resources = owned_res.as_res();
+            let ctx = frame.make_vm_context(&mut resources);
+            ctx.warm_skipped_call_delegation(&authority).unwrap();
+            assert_eq!(ctx.is_warm_account(target), expected_warm);
         }
     }
 

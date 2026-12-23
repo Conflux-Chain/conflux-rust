@@ -7,13 +7,16 @@ use super::{
     synchronization_state::SynchronizationState,
 };
 use crate::{
+    block_data_manager::BlockDataManager,
     sync::{
         message::{
             msgid, GetBlockHashesByEpoch, GetBlockHeaders, GetBlockTxn,
             GetBlocks, GetCompactBlocks, GetTransactions,
             GetTransactionsFromTxHashes, Key, KeyContainer, TransactionDigests,
         },
-        request_manager::request_batcher::RequestBatcher,
+        request_manager::request_batcher::{
+            submit_initial_batch, RequestBatcher,
+        },
         synchronization_protocol_handler::{AsyncTaskQueue, RecoverPublicTask},
         synchronization_state::PeerFilter,
         Error,
@@ -140,6 +143,9 @@ pub struct RequestManager {
 
     syn: Arc<SynchronizationState>,
 
+    #[ignore_malloc_size_of = "shared with the sync graph"]
+    data_man: Arc<BlockDataManager>,
+
     #[ignore_malloc_size_of = "channels are not handled in MallocSizeOf"]
     recover_public_queue: Arc<AsyncTaskQueue<RecoverPublicTask>>,
 }
@@ -149,6 +155,7 @@ impl RequestManager {
         protocol_config: &ProtocolConfiguration,
         syn: Arc<SynchronizationState>,
         recover_public_queue: Arc<AsyncTaskQueue<RecoverPublicTask>>,
+        data_man: Arc<BlockDataManager>,
     ) -> Self {
         let received_tx_index_maintain_timeout =
             protocol_config.received_tx_index_maintain_timeout;
@@ -178,6 +185,7 @@ impl RequestManager {
             request_handler: Arc::new(RequestHandler::new(protocol_config)),
             syn,
             recover_public_queue,
+            data_man,
         }
     }
 
@@ -208,6 +216,7 @@ impl RequestManager {
     ) {
         // retain the request items that not in flight.
         request.with_inflight(&self.inflight_keys);
+        self.filter_invalid_headers(request.as_mut());
 
         if request.is_empty() {
             request.notify_empty();
@@ -239,24 +248,30 @@ impl RequestManager {
             return;
         }
 
-        if let Err(e) = self.request_handler.send_request(
-            io,
-            peer,
-            request,
-            Some(next_delay),
-        ) {
-            debug!("request_with_delay: send_request fails, peer={:?}, request={:?}", peer, e);
-            // These requests are not actually sent,
-            // and they will not be inserted into requests_queue,
-            // so remove them from net_inflight_blocks.
-            if let Some(hashes) = try_get_block_hashes(&e) {
-                self.remove_net_inflight_blocks(hashes.iter())
+        // Only immediate requests need a first batch. The waiting queue
+        // will split any remainder when it selects peers.
+        if let Some(unsent) = submit_initial_batch(request, |batch| {
+            self.request_handler
+                .send_request(io, peer, batch, Some(next_delay))
+        }) {
+            if let Some(hashes) = try_get_block_hashes(&unsent) {
+                self.remove_net_inflight_blocks(hashes.iter());
             }
             self.waiting_requests.lock().push(TimedWaitingRequest::new(
                 Instant::now() + cur_delay,
-                WaitingRequest(e, next_delay),
+                WaitingRequest(unsent, next_delay),
                 None,
             ));
+        }
+    }
+
+    // Filter cached invalid hashes after deduplication. Leave database
+    // lookups to header validation so retries stay cheap.
+    fn filter_invalid_headers(&self, request: &mut dyn Request) {
+        if let Some(headers) =
+            request.as_any_mut().downcast_mut::<GetBlockHeaders>()
+        {
+            headers.remove_invalid(&self.data_man, &self.inflight_keys);
         }
     }
 
@@ -924,9 +939,17 @@ impl RequestManager {
             batcher.insert(delay, request);
         }
 
-        for (next_delay, request) in
+        // Do not hold the queue lock across block status reads.
+        drop(waiting_requests);
+        for (next_delay, mut request) in
             batcher.get_batched_requests(prefer_archive_node_for_blocks)
         {
+            // An ancestor may have been invalidated during backoff.
+            self.filter_invalid_headers(request.as_mut());
+            if request.is_empty() {
+                request.notify_empty();
+                continue;
+            }
             let mut filter = PeerFilter::new(request.msg_id());
             if let Some(cap) = request.required_capability() {
                 filter = filter.with_cap(cap);
@@ -944,11 +967,13 @@ impl RequestManager {
                     if let Some(hashes) = try_get_block_hashes(&request) {
                         self.remove_net_inflight_blocks(hashes.iter())
                     }
-                    waiting_requests.push(TimedWaitingRequest::new(
-                        Instant::now() + next_delay,
-                        WaitingRequest(request, next_delay),
-                        None,
-                    ));
+                    self.waiting_requests.lock().push(
+                        TimedWaitingRequest::new(
+                            Instant::now() + next_delay,
+                            WaitingRequest(request, next_delay),
+                            None,
+                        ),
+                    );
                     continue;
                 }
             };
@@ -963,7 +988,7 @@ impl RequestManager {
                 request,
                 Some(next_delay),
             ) {
-                waiting_requests.push(TimedWaitingRequest::new(
+                self.waiting_requests.lock().push(TimedWaitingRequest::new(
                     Instant::now() + next_delay,
                     WaitingRequest(request, next_delay),
                     None,

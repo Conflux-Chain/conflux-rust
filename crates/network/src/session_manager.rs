@@ -7,7 +7,7 @@ use crate::{
     node_table::NodeId,
     service::NetworkServiceInner,
     session::{Session, PACKET_HEADER_VERSION},
-    NetworkIoMessage,
+    Error, NetworkIoMessage, SessionId,
 };
 use diem_types::validator_config::{ConsensusPublicKey, ConsensusVRFPublicKey};
 use io::IoContext;
@@ -154,6 +154,17 @@ impl SessionManager {
         let sessions = self.sessions.read();
         let token = self.node_id_index.read().get(node_id)?.token;
         sessions.get(token).cloned()
+    }
+
+    pub fn get_by_session(
+        &self, node_id: &NodeId, expected: &SessionId,
+    ) -> Result<Arc<RwLock<Session>>, Error> {
+        self.get_by_id(node_id)
+            .filter(|session| {
+                let session = session.read();
+                !session.expired() && &session.session_id == expected
+            })
+            .ok_or(Error::Expired)
     }
 
     /// Get all the sessions in `SessionManager`.
@@ -335,15 +346,17 @@ impl SessionManager {
         debug!("SessionManager.remove: leave");
     }
 
-    /// Drop the reverse-index entry for `node_id` if it still points at
-    /// `token`. Called early in a kill, before the session is marked expired.
-    pub fn remove_node_id_entry(&self, node_id: &NodeId, token: usize) {
+    /// Return true if this token still owned the mapping and we removed it.
+    /// Called early in a kill, before the session is marked expired.
+    pub fn remove_node_id_entry(&self, node_id: &NodeId, token: usize) -> bool {
         let mut node_id_index = self.node_id_index.write();
         if let Some(entry) = node_id_index.get(node_id) {
             if entry.token == token {
                 node_id_index.remove(node_id);
+                return true;
             }
         }
+        false
     }
 
     /// Update the node id index for an ingress session whose HELLO has
@@ -497,9 +510,38 @@ mod tests {
     use crate::{
         node_table::NodeId,
         session_manager::{
-            simultaneous_dial_outcome, SessionTagIndex, SimDialOutcome,
+            simultaneous_dial_outcome, IndexEntry, SessionManager,
+            SessionTagIndex, SimDialOutcome,
         },
     };
+
+    #[test]
+    fn disconnect_only_removes_the_current_stream() {
+        let sessions = SessionManager::new(
+            0,
+            2,
+            2,
+            NodeId::zero(),
+            &Default::default(),
+            None,
+        );
+        let id = NodeId::from_low_u64_be(1);
+        sessions.node_id_index.write().insert(
+            id,
+            IndexEntry {
+                token: 1,
+                originated: false,
+            },
+        );
+        assert!(!sessions.remove_node_id_entry(&id, 0));
+        assert_eq!(sessions.get_index_by_id(&id), Some(1));
+        assert!(sessions.remove_node_id_entry(&id, 1));
+        assert_eq!(sessions.get_index_by_id(&id), None);
+        assert!(matches!(
+            sessions.get_by_session(&id, &crate::SessionId::default()),
+            Err(crate::Error::Expired)
+        ));
+    }
 
     #[test]
     fn simdial_two_nodes_converge_on_one_connection() {

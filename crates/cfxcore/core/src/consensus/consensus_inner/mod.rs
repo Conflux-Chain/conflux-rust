@@ -859,6 +859,20 @@ impl ConsensusGraphInner {
             .collect()
     }
 
+    /// Execution order for a specific pivot, independent of local fork choice.
+    /// Checkpoint and legacy blocks may refer to indices outside the arena.
+    pub(crate) fn epoch_block_hashes_by_pivot(
+        &self, pivot: &H256,
+    ) -> Option<Vec<H256>> {
+        let &index = self.hash_to_arena_indices.get(pivot)?;
+        if index == self.cur_era_genesis_block_arena_index
+            || self.is_legacy_block(index)
+        {
+            return None;
+        }
+        Some(self.get_epoch_block_hashes(index))
+    }
+
     #[inline]
     fn get_epoch_start_block_number(&self, epoch_arena_index: usize) -> u64 {
         let parent = self.arena[epoch_arena_index].parent;
@@ -1171,7 +1185,7 @@ impl ConsensusGraphInner {
         let blame_bound = if let Some(bound) = blame_bound {
             bound
         } else {
-            u32::max_value()
+            u32::MAX
         };
         let mut total_blame_count = 0 as u64;
         let mut queue = VecDeque::new();
@@ -1603,6 +1617,18 @@ impl ConsensusGraphInner {
         referees.push(me)
     }
 
+    fn inactive_dependency_count(
+        &self, parent: usize, referees: &[usize],
+    ) -> usize {
+        let inactive_parent =
+            parent != NULL && !self.arena[parent].data.activated;
+        usize::from(inactive_parent)
+            + referees
+                .iter()
+                .filter(|&&index| !self.arena[index].data.activated)
+                .count()
+    }
+
     /// Try to insert an outside era block, return it's sequence number. If both
     /// it's parent and referees are empty, we will not insert it into
     /// `arena`.
@@ -1629,12 +1655,8 @@ impl ConsensusGraphInner {
             return (sn, NULL);
         }
 
-        let mut inactive_dependency_cnt = 0;
-        for referee in &referees {
-            if !self.arena[*referee].data.activated {
-                inactive_dependency_cnt += 1;
-            }
-        }
+        let inactive_dependency_cnt =
+            self.inactive_dependency_count(parent, &referees);
 
         // actually, we only need these fields: `parent`, `referees`,
         // `children`, `referrers`, `era_block`
@@ -1793,17 +1815,8 @@ impl ConsensusGraphInner {
             }
         }
 
-        let mut inactive_dependency_cnt =
-            if parent != NULL && !self.arena[parent].data.activated {
-                1
-            } else {
-                0
-            };
-        for referee in &referees {
-            if !self.arena[*referee].data.activated {
-                inactive_dependency_cnt += 1;
-            }
-        }
+        let inactive_dependency_cnt =
+            self.inactive_dependency_count(parent, &referees);
 
         let my_height = block_header.height();
         let sn = self.get_next_sequence_number();

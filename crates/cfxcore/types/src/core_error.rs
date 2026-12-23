@@ -34,15 +34,21 @@ pub enum BlockError {
     InvalidProofOfWork(OutOfBounds<H256>),
     /// After hn_fix, nonces with non-zero high 128-bit are no longer allowed.
     InvalidNonce,
+    /// The block nonce exceeds 64 bits at or after its transition height.
+    NonceExceeds64Bits,
     /// Gas limit header field is invalid.
     InvalidGasLimit(OutOfBounds<U256>),
     /// Total gas limits of transactions in block is out of bound.
     InvalidPackedGasLimit(OutOfBounds<U256>),
     /// Total rlp sizes of transactions in block is out of bound.
     InvalidBlockSize(OutOfBounds<u64>),
+    /// Removing optional framing would bring the pre-fork size within the
+    /// limit.
+    AmbiguousTransactionSize,
     InvalidBasePrice(Mismatch<SpaceMap<U256>>),
-    /// Timestamp header field is invalid.
-    InvalidTimestamp(OutOfBounds<SystemTime>),
+    BasePriceOverflow,
+    /// Header timestamp in Unix seconds is earlier than its parent's.
+    InvalidTimestamp(OutOfBounds<u64>),
     /// Timestamp header field is too far in future.
     TemporarilyInvalid(OutOfBounds<SystemTime>),
     /// Too many referees in a block
@@ -100,7 +106,9 @@ impl fmt::Display for BlockError {
             InvalidNonce => {
                 format!("The high 128 bits of the block nonce are non-zero.")
             }
+            NonceExceeds64Bits => "The block nonce exceeds 64 bits.".into(),
             InvalidGasLimit(ref oob) => format!("Invalid gas limit: {}", oob),
+            BasePriceOverflow => "Base price exceeds 256 bits.".into(),
             InvalidBasePrice(ref mis) => {
                 format!("Invalid base price: {:?}", mis)
             }
@@ -108,9 +116,11 @@ impl fmt::Display for BlockError {
                 format!("Invalid packed gas limit: {}", oob)
             }
             InvalidBlockSize(ref oob) => format!("Invalid block size: {}", oob),
+            AmbiguousTransactionSize => {
+                "Pre-fork transaction size depends on the received encoding"
+                    .into()
+            }
             InvalidTimestamp(ref oob) => {
-                let oob =
-                    oob.map(|st| st.elapsed().unwrap_or_default().as_secs());
                 format!("Invalid timestamp in header: {}", oob)
             }
             TemporarilyInvalid(ref oob) => {

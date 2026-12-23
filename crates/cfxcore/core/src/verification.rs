@@ -18,7 +18,7 @@ use cfx_executor::{
 use cfx_parameters::{block::*, consensus_internal::ELASTICITY_MULTIPLIER};
 use cfx_storage::{
     into_simple_mpt_key, make_simple_mpt, simple_mpt_merkle_root,
-    simple_mpt_proof, SimpleMpt, TrieProof,
+    simple_mpt_proof, SimpleMpt, TrieProof, TrieProofKey::SimpleMptIndex,
 };
 use cfx_types::{
     address_util::AddressUtil, AllChainID, BigEndianHash, Space, SpaceMap,
@@ -27,7 +27,7 @@ use cfx_types::{
 use cfx_vm_types::{ConsensusGasSpec, Spec};
 use primitives::{
     block::BlockHeight,
-    block_header::compute_next_price_tuple,
+    block_header::compute_next_prices,
     transaction::{
         native_transaction::TypedNativeTransaction, TransactionError,
         EIP1559_TYPE, EIP7702_TYPE, LEGACY_TX_TYPE,
@@ -40,6 +40,10 @@ use rlp_derive::{RlpDecodable, RlpEncodable};
 use serde_derive::{Deserialize, Serialize};
 use std::{collections::HashSet, convert::TryInto, sync::Arc};
 use unexpected::{Mismatch, OutOfBounds};
+
+pub(crate) fn latest_acceptable_timestamp(now: u64) -> u64 {
+    now.saturating_add(ACCEPTABLE_TIME_DRIFT)
+}
 
 #[derive(Clone)]
 pub struct VerificationConfig {
@@ -178,7 +182,10 @@ pub fn is_valid_tx_inclusion_proof(
     block_tx_root: MerkleHash, tx_index_in_block: usize,
     num_txs_in_block: usize, tx_hash: H256, proof: &TrieProof,
 ) -> bool {
-    let key = &into_simple_mpt_key(tx_index_in_block, num_txs_in_block);
+    let key = SimpleMptIndex {
+        index: tx_index_in_block,
+        num_keys: num_txs_in_block,
+    };
     proof.is_valid_kv(key, Some(tx_hash.as_bytes()), &block_tx_root)
 }
 
@@ -196,7 +203,10 @@ pub fn is_valid_receipt_inclusion_proof(
 ) -> bool {
     // get block receipts root from block index trie (proof)
     // traversing along `key` also means we're validating the proof
-    let key = &into_simple_mpt_key(block_index_in_epoch, num_blocks_in_epoch);
+    let key = SimpleMptIndex {
+        index: block_index_in_epoch,
+        num_keys: num_blocks_in_epoch,
+    };
 
     let block_receipts_root_bytes =
         match block_index_proof.get_value(key, &verified_epoch_receipts_root) {
@@ -221,7 +231,10 @@ pub fn is_valid_receipt_inclusion_proof(
     };
 
     // validate receipt in the block receipts trie
-    let key = &into_simple_mpt_key(tx_index_in_block, num_txs_in_block);
+    let key = SimpleMptIndex {
+        index: tx_index_in_block,
+        num_keys: num_txs_in_block,
+    };
 
     block_receipt_proof.is_valid_kv(
         key,
@@ -316,6 +329,9 @@ impl VerificationConfig {
                 return Err(From::from(BlockError::InvalidNonce));
             }
         }
+        if !pow.accepts_nonce_width(&header.nonce(), header.height()) {
+            return Err(BlockError::NonceExceeds64Bits.into());
+        }
         let pow_hash = Self::get_or_fill_header_pow_hash(pow, header);
         let boundary = pow::difficulty_to_boundary(header.difficulty());
         if !ProofOfWorkProblem::validate_hash_against_boundary(
@@ -351,7 +367,7 @@ impl VerificationConfig {
     pub fn validate_header_timestamp(
         &self, header: &BlockHeader, now: u64,
     ) -> Result<(), SyncError> {
-        let invalid_threshold = now + VALID_TIME_DRIFT;
+        let invalid_threshold = now.saturating_add(VALID_TIME_DRIFT);
         if header.timestamp() > invalid_threshold {
             warn!("block {} has incorrect timestamp", header.hash());
             return Err(SyncError::InvalidTimestamp.into());
@@ -494,32 +510,43 @@ impl VerificationConfig {
 
         let block_height = block.block_header.height();
 
-        let mut block_size = 0;
         let transitions = &self.machine.params().transition_heights;
         let consensus_spec =
             &self.machine.params().consensus_spec(block_height);
 
-        for t in &block.transactions {
+        let standard = self.standard_tx_size_active(block_height);
+        let mut size = 0usize;
+        for tx in &block.transactions {
             self.verify_transaction_common(
-                t,
+                tx,
                 chain_id,
                 block_height,
                 transitions,
                 VerifyTxMode::Remote(consensus_spec),
             )?;
-            block_size += t.rlp_size();
+            size = size.saturating_add(Self::tx_size(tx, standard));
         }
 
-        if block_size > self.max_block_size_in_bytes {
-            return Err(From::from(BlockError::InvalidBlockSize(
-                OutOfBounds {
-                    min: None,
-                    max: Some(self.max_block_size_in_bytes as u64),
-                    found: block_size as u64,
-                },
-            )));
+        let limit = self.max_block_size_in_bytes;
+        if size <= limit {
+            return Ok(());
         }
-        Ok(())
+        // Only excess framing can disappear on a second download.
+        if !standard {
+            let removable = block
+                .transactions
+                .iter()
+                .map(|tx| tx.removable_rlp_framing())
+                .sum::<usize>();
+            if removable >= size - limit {
+                bail!(BlockError::AmbiguousTransactionSize);
+            }
+        }
+        bail!(BlockError::InvalidBlockSize(OutOfBounds {
+            min: None,
+            max: Some(limit as u64),
+            found: size as u64,
+        }))
     }
 
     pub fn verify_sync_graph_ready_block(
@@ -644,13 +671,13 @@ impl VerificationConfig {
         let gas_target = gas_limit.map_all(|x| x / ELASTICITY_MULTIPLIER);
         let min_base_price = params.min_base_price();
 
-        let expected_base_price = SpaceMap::zip4(
+        let expected_base_price = compute_next_prices(
             gas_target,
             total_gas,
             parent_base_price,
             min_base_price,
         )
-        .map_all(compute_next_price_tuple);
+        .ok_or(BlockError::BasePriceOverflow)?;
 
         let actual_base_price = block.block_header.base_price().unwrap();
 
@@ -1048,10 +1075,25 @@ impl VerificationConfig {
         Ok(())
     }
 
+    fn standard_tx_size_active(&self, height: BlockHeight) -> bool {
+        let activation = self.machine.params().transition_heights.tx_rlp_size;
+        activation.is_some_and(|h| height >= h)
+    }
+
+    // Block recovery can reuse transactions cached during pool admission.
+    fn tx_size(tx: &TransactionWithSignature, standard: bool) -> usize {
+        if standard {
+            tx.rlp_size()
+        } else {
+            tx.pre_fork_rlp_size()
+        }
+    }
+
     pub fn check_tx_size(
-        &self, tx: &TransactionWithSignature,
+        &self, tx: &TransactionWithSignature, best_height: BlockHeight,
     ) -> Result<(), TransactionError> {
-        if tx.rlp_size() > self.max_block_size_in_bytes {
+        let standard = self.standard_tx_size_active(best_height);
+        if Self::tx_size(tx, standard) > self.max_block_size_in_bytes {
             bail!(TransactionError::TooBig)
         } else {
             Ok(())
@@ -1159,6 +1201,112 @@ mod tests {
         let deserialized: EpochReceiptProof =
             serde_json::from_str(&serialized).unwrap();
         assert_eq!(epoch_proof, deserialized);
+    }
+
+    #[test]
+    fn tx_rlp_size_transition_for_admission_and_blocks() {
+        use super::*;
+        use cfx_executor::{machine::VmFactory, spec::CommonParams};
+        use cfxkey::{Generator, Random};
+        use primitives::{
+            transaction::{Cip2930Transaction, NativeTransaction},
+            BlockHeaderBuilder,
+        };
+
+        let mut params = CommonParams::default();
+        params.transition_heights.tx_rlp_size = Some(2);
+        let chain_id = params.chain_id.read().get_chain_id(1);
+        let key = Random.generate().unwrap();
+        let typed = Transaction::Native(TypedNativeTransaction::Cip2930(
+            Cip2930Transaction {
+                chain_id: chain_id.in_native_space(),
+                gas_price: 1.into(),
+                gas: 100_000.into(),
+                ..Default::default()
+            },
+        ))
+        .sign(key.secret())
+        .transaction;
+        let raw = rlp::encode(&typed.transaction);
+        let rpc = TransactionWithSignature::from_raw(&raw).unwrap();
+        let wire = rlp::decode(&rlp::encode(&typed)).unwrap();
+        let limit = raw.len();
+        let machine = Arc::new(Machine::new(params, VmFactory::new(1024)));
+        let config = VerificationConfig::new(
+            false,
+            200,
+            limit,
+            100_000,
+            128,
+            u64::MAX,
+            1,
+            machine,
+        );
+        let check = |height, limit, txs: &[&TransactionWithSignature]| {
+            let config = VerificationConfig {
+                max_block_size_in_bytes: limit,
+                ..config.clone()
+            };
+            let txs = txs
+                .iter()
+                .map(|&tx| {
+                    Arc::new(SignedTransaction::new(*key.public(), tx.clone()))
+                })
+                .collect();
+            let header = BlockHeaderBuilder::new()
+                .with_height(height)
+                .with_transactions_root(compute_transaction_root(&txs))
+                .build();
+            config.verify_sync_graph_block_basic(
+                &Block::new(header, txs),
+                chain_id,
+            )
+        };
+
+        assert!(config.check_tx_size(&rpc, 1).is_ok());
+        assert!(matches!(
+            config.check_tx_size(&wire, 1),
+            Err(TransactionError::TooBig)
+        ));
+        assert!(check(1, limit, &[&rpc]).is_ok());
+        assert!(matches!(
+            check(1, limit, &[&wire]),
+            Err(Error::Block(BlockError::InvalidBlockSize(_)))
+        ));
+        for tx in [&rpc, &wire] {
+            assert!(matches!(
+                config.check_tx_size(tx, 2),
+                Err(TransactionError::TooBig)
+            ));
+            assert!(matches!(
+                check(2, limit, &[tx]),
+                Err(Error::Block(BlockError::InvalidBlockSize(_)))
+            ));
+            assert!(check(2, tx.rlp_size(), &[tx]).is_ok());
+        }
+
+        let legacy = Transaction::from(NativeTransaction {
+            nonce: 1.into(),
+            chain_id: chain_id.in_native_space(),
+            gas_price: 1.into(),
+            gas: 100_000.into(),
+            ..Default::default()
+        })
+        .sign(key.secret());
+        let bare = rlp::encode(&legacy.transaction);
+        let wrapped: TransactionWithSignature =
+            rlp::decode(&rlp::encode(&bare)).unwrap();
+        let mixed_limit = limit + bare.len();
+        // Only the legacy wrapper can disappear on a second download.
+        assert!(matches!(
+            check(1, mixed_limit, &[&rpc, &wrapped]),
+            Err(Error::Block(BlockError::AmbiguousTransactionSize))
+        ));
+        assert!(check(1, mixed_limit, &[&rpc, &legacy]).is_ok());
+        assert!(matches!(
+            check(1, mixed_limit, &[&wire, &wrapped]),
+            Err(Error::Block(BlockError::InvalidBlockSize(_)))
+        ));
     }
 
     // A miner can pack transactions whose gas_limit values sum past U256; the

@@ -257,5 +257,11 @@ impl Context for MockContext {
 
     fn is_warm_account(&self, _account: Address) -> bool { false }
 
+    fn warm_skipped_call_delegation(&self, _authority: &Address) -> Result<()> {
+        // MockContext runs in Core Space, where calls do not resolve
+        // delegations.
+        Ok(())
+    }
+
     fn is_warm_storage_entry(&self, _key: &H256) -> Result<bool> { Ok(false) }
 }

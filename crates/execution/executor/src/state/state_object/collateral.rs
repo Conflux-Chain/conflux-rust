@@ -1,6 +1,7 @@
 use super::{State, Substate};
 use crate::{
-    executive_observer::TracerTrait, internal_contract::storage_point_prop,
+    executive_observer::{AddressPocket, InternalTransferTracer, TracerTrait},
+    internal_contract::storage_point_prop,
     return_if, try_loaded,
 };
 use cfx_parameters::{
@@ -51,26 +52,63 @@ impl State {
         Ok(storage_points_used)
     }
 
-    pub fn sub_collateral_for_storage(
-        &mut self, address: &Address, by: &U256,
-    ) -> DbResult<U256> {
+    pub(super) fn sub_collateral_for_storage(
+        &mut self, address: &Address, by: &U256, spec: &Spec,
+        tracer: &mut dyn InternalTransferTracer,
+    ) -> DbResult<()> {
         return_if!(by.is_zero());
 
-        let collateral = self.token_collateral_for_storage(address)?;
-        let refundable = if by > &collateral { &collateral } else { by };
-        let burnt = *by - *refundable;
-        let storage_points_refund = if !refundable.is_zero() {
-            self.write_account_or_new_lock(&address.with_native_space())?
-                .sub_collateral_for_storage(refundable)
+        let (tokens, used_points, sponsored) = self
+            .read_native_account_lock(address)?
+            .map(|acc| {
+                (
+                    acc.token_collateral_for_storage(),
+                    acc.storage_point_collateral_for_storage(),
+                    acc.is_contract(),
+                )
+            })
+            .unwrap_or_default();
+        // Historical execution capped the entire refund at the token
+        // collateral.
+        let limit = if spec.cip107_refund_fix {
+            *by
+        } else {
+            tokens.min(*by)
+        };
+        let points_refund = if spec.cip107_refund_fix || sponsored {
+            used_points.min(limit)
         } else {
             U256::zero()
         };
-
-        *self.global_stat.val::<TotalStorage>() -= *by - storage_points_refund;
-        *self.global_stat.val::<UsedStoragePoints>() -= storage_points_refund;
+        let token_refund = tokens.min(limit - points_refund);
+        if !token_refund.is_zero() || !points_refund.is_zero() {
+            self.write_native_account_lock(address)?
+                .refund_storage_collateral(token_refund, points_refund);
+        }
+        let tokens_released = *by - points_refund;
+        let burnt = tokens_released - token_refund; // CIP-12
+        *self.global_stat.val::<TotalStorage>() -= tokens_released;
+        *self.global_stat.val::<UsedStoragePoints>() -= points_refund;
         self.sub_total_issued(burnt);
 
-        Ok(storage_points_refund)
+        if spec.cip107_refund_fix {
+            tracer.trace_refund_collateral(*address, token_refund, sponsored);
+            if !burnt.is_zero() {
+                tracer.trace_internal_transfer(
+                    AddressPocket::StorageCollateral(*address),
+                    AddressPocket::MintBurn,
+                    burnt,
+                );
+            }
+        } else {
+            tracer.trace_refund_collateral(
+                *address,
+                tokens_released,
+                address.is_contract_address(),
+            );
+        }
+
+        Ok(())
     }
 
     pub fn check_storage_limit(
@@ -182,9 +220,7 @@ fn settle_collateral_for_address(
     }
 
     if !sub.is_zero() {
-        let storage_points_refund =
-            state.sub_collateral_for_storage(addr, &sub)?;
-        tracer.trace_refund_collateral(*addr, sub - storage_points_refund);
+        state.sub_collateral_for_storage(addr, &sub, spec, tracer)?;
     }
     if !inc.is_zero() && !dry_run {
         let balance = if is_contract {
