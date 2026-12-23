@@ -658,7 +658,9 @@ def connect_sample_nodes(nodes, log, sample=3, latency_min=0, latency_max=300, t
     """
     Establish connections among nodes with each node having 'sample' outgoing peers.
     It first lets all the nodes link as a loop, then randomly pick 'sample-1'
-    outgoing peers for each node.    
+    outgoing peers for each node.
+    Set latency_max=0 to send directly. Even a zero delay registered
+    with test_addLatency routes packets through the test timer queue.
     """
     peer = [[] for _ in nodes]
     latencies = [{} for _ in nodes]
@@ -687,7 +689,8 @@ def connect_sample_nodes(nodes, log, sample=3, latency_min=0, latency_max=300, t
         batch = range(i, min(i + max_parallel, num_nodes))
         threads = []
         for j in batch:
-            t = ConnectThread(nodes, j, peer[j], latencies, log, min_peers=sample)
+            delays = latencies[j] if latency_max > 0 else {}
+            t = ConnectThread(nodes, j, peer[j], delays, log, min_peers=sample)
             t.start()
             threads.append(t)
 
@@ -733,8 +736,8 @@ class ConnectThread(threading.Thread):
                 for i in range(len(self.peers)):
                     p = self.peers[i]
                     connect_nodes(self.nodes, self.a, p)
-                for p in self.latencies[self.a]:
-                    self.nodes[self.a].test_addLatency(self.nodes[p].key, self.latencies[self.a][p])
+                for p, delay in self.latencies.items():
+                    self.nodes[self.a].test_addLatency(self.nodes[p].key, delay)
                 if len(self.nodes[self.a].test_getPeerInfo()) >= self.min_peers:
                     break
                 else:
