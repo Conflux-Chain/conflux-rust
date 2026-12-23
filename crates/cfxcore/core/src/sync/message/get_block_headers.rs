@@ -5,6 +5,7 @@
 use crate::{
     block_data_manager::BlockDataManager,
     message::{Message, RequestId},
+    pow::PowComputer,
     sync::{
         message::{
             Context, GetBlockHeadersResponse, Handleable, Key, KeyContainer,
@@ -16,6 +17,7 @@ use crate::{
 use cfx_parameters::sync::MAX_HEADERS_TO_SEND;
 use cfx_types::H256;
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
+use primitives::BlockHeader;
 use rlp_derive::{RlpDecodable, RlpEncodable};
 use std::{any::Any, time::Duration};
 
@@ -76,27 +78,30 @@ impl Request for GetBlockHeaders {
     }
 }
 
+impl GetBlockHeaders {
+    fn headers_to_send(
+        &self, data_man: &BlockDataManager, pow: &PowComputer,
+    ) -> Vec<BlockHeader> {
+        self.hashes
+            .iter()
+            .take(MAX_HEADERS_TO_SEND as usize)
+            // Include headers on disk, even when absent from the sync graph.
+            .filter_map(|hash| data_man.block_header_by_hash(hash))
+            // Pre-upgrade headers may not have been rechecked yet.
+            .filter(|h| pow.accepts_nonce_width(&h.nonce(), h.height()))
+            .map(|h| h.as_ref().clone())
+            .collect()
+    }
+}
+
 impl Handleable for GetBlockHeaders {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
         debug!("Received GetBlockHeaders {:?}", self);
-        let headers = self
-            .hashes
-            .iter()
-            .take(MAX_HEADERS_TO_SEND as usize)
-            .filter_map(|hash| {
-                // We should not use `graph.block_header_by_hash` here because
-                // it only returns headers in memory
-                ctx.manager
-                    .graph
-                    .data_man
-                    .block_header_by_hash(&hash)
-                    .map(|header_arc| header_arc.as_ref().clone())
-            })
-            .collect();
-
-        let mut block_headers_resp = GetBlockHeadersResponse::default();
-        block_headers_resp.request_id = self.request_id;
-        block_headers_resp.headers = headers;
+        let graph = &ctx.manager.graph;
+        let block_headers_resp = GetBlockHeadersResponse {
+            request_id: self.request_id,
+            headers: self.headers_to_send(&graph.data_man, &graph.pow),
+        };
 
         debug!(
             "Returned {:?} block headers to peer {:?}",
@@ -112,7 +117,6 @@ impl Handleable for GetBlockHeaders {
 fn only_cached_invalid_headers_are_removed_from_requests_and_retries() {
     use crate::{
         block_data_manager::{BlockStatus, DbType, LocalBlockInfo, NULLU64},
-        pow::PowComputer,
         sync::utils::initialize_data_manager,
     };
     use cfx_executor::machine::VmFactory;
@@ -158,4 +162,56 @@ fn only_cached_invalid_headers_are_removed_from_requests_and_retries() {
     assert!(request.is_empty());
     assert_eq!(keys.read(id).len(), 1);
     assert!(keys.read(id).contains(&Key::Hash(other)));
+}
+
+#[test]
+fn serving_stored_headers_respects_transition_height() {
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::{create_simple_block_impl, initialize_data_manager},
+    };
+    use cfx_executor::machine::VmFactory;
+    use cfx_types::U256;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pow =
+        Arc::new(PowComputer::new(false).with_nonce64_transition(Some(2)));
+    let (data, genesis) = initialize_data_manager(
+        dir.path().to_str().unwrap(),
+        DbType::Rocksdb,
+        pow.clone(),
+        VmFactory::new(1024 * 32),
+    );
+    let store = |height, nonce| {
+        let (hash, block) = create_simple_block_impl(
+            genesis.hash(),
+            vec![],
+            height,
+            nonce,
+            10.into(),
+            1,
+            false,
+        );
+        data.insert_block_header(hash, Arc::new(block.block_header), true);
+        data.remove_block_header(&hash, false);
+        hash
+    };
+    let wide = U256::one() << 64;
+    let before = store(1, wide);
+    let at = store(2, wide);
+    let good = store(2, u64::MAX.into());
+    let request = GetBlockHeaders {
+        request_id: 1,
+        hashes: vec![before, at, good],
+    };
+    let returned_hashes = |pow: &PowComputer| {
+        request
+            .headers_to_send(&data, pow)
+            .iter()
+            .map(|h| h.hash())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(returned_hashes(&pow), [before, good]);
+    assert_eq!(returned_hashes(&PowComputer::new(false)), request.hashes);
 }
