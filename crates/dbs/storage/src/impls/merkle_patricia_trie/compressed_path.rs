@@ -282,6 +282,12 @@ impl CompressedPathRaw {
         }
     }
 
+    /// Replace the leading half-byte stored alongside an odd-aligned path.
+    pub(crate) fn set_first_nibble(&mut self, nibble: u8) {
+        let first = &mut self.path.get_slice_mut(self.path_size as usize)[0];
+        *first = Self::from_first_nibble(nibble) | Self::second_nibble(*first);
+    }
+
     #[inline]
     pub const fn first_nibble_mask() -> u8 { Self::BITS_0_3_MASK }
 

@@ -343,7 +343,10 @@ pub fn initialize_common_modules(
     }
 
     let pow_config = conf.pow_config();
-    let pow = Arc::new(PowComputer::new(pow_config.use_octopus()));
+    let pow = Arc::new(
+        PowComputer::new(pow_config.use_octopus())
+            .with_nonce64_transition(conf.raw_conf.nonce64_transition_height),
+    );
 
     let data_man = Arc::new(BlockDataManager::new(
         cache_config,

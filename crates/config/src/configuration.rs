@@ -199,6 +199,7 @@ build_config! {
         (c2_fix_transition_height, (Option<u64>), None)
         // V3.0
         (eoa_code_transition_height, (Option<u64>), None)
+        (bls12_curve_check_transition_height, (Option<u64>), None)
         (cip151_transition_height, (Option<u64>), None)
         (cip645_transition_height, (Option<u64>), None)
         (cip145_fix_transition_height, (Option<u64>), None)
@@ -214,8 +215,13 @@ build_config! {
         (cip175_transition_height, (Option<u64>), None)
         (cip176_transition_height, (Option<u64>), None)
         (hn_fix_transition_height, (Option<u64>), None)
+        // First block height that requires PoW nonces to fit in 64 bits.
+        (nonce64_transition_height, (Option<u64>), None)
         (max_difficulty_guard, (Option<U256>), None)
         (max_finalize_confirmation_guard, (Option<u64>), None)
+
+        // Unscheduled consensus upgrade.
+        (warm_skipped_call_delegation_transition_height, (Option<u64>), None)
 
         // Mining section.
         (mining_author, (Option<String>), None)
@@ -1528,6 +1534,10 @@ impl Configuration {
             self.raw_conf.eoa_code_transition_height.unwrap_or(default_transition_time);
             params.transition_heights => { cip150, cip151, cip152, cip154, cip7702, cip645, eip2537, eip2935, eip7623, cip145_fix }
         );
+        params.transition_heights.bls12_curve_check = self
+            .raw_conf
+            .bls12_curve_check_transition_height
+            .unwrap_or(u64::MAX);
         if let Some(x) = self.raw_conf.cip151_transition_height {
             params.transition_heights.cip151 = x;
         }
@@ -1572,6 +1582,9 @@ impl Configuration {
         params.max_difficulty_guard = self.raw_conf.max_difficulty_guard;
         params.max_finalize_confirmation_guard =
             self.raw_conf.max_finalize_confirmation_guard;
+
+        params.transition_heights.warm_skipped_call_delegation =
+            self.raw_conf.warm_skipped_call_delegation_transition_height;
     }
 }
 
