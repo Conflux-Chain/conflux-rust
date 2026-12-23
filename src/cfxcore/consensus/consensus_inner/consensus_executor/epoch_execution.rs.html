@@ -97,8 +97,8 @@
 <a href=#97 id=97 data-nosnippet>97</a>            std::mem::swap(<span class="kw-2">&amp;mut </span>epoch_recorder.geth_traces, task.answer);
 <a href=#98 id=98 data-nosnippet>98</a>        }
 <a href=#99 id=99 data-nosnippet>99</a>
-<a href=#100 id=100 data-nosnippet>100</a>        <span class="comment">// Persist staking events only from canonical (local-pivot) execution,
-<a href=#101 id=101 data-nosnippet>101</a>        // so every saved row can be trusted as canonical on read.
+<a href=#100 id=100 data-nosnippet>100</a>        <span class="comment">// Only local-pivot execution updates the height-keyed cache. Readers
+<a href=#101 id=101 data-nosnippet>101</a>        // still check the pivot hash of each row in case of a reorg.
 <a href=#102 id=102 data-nosnippet>102</a>        </span><span class="kw">if </span>!dry_run
 <a href=#103 id=103 data-nosnippet>103</a>            &amp;&amp; on_local_pivot
 <a href=#104 id=104 data-nosnippet>104</a>            &amp;&amp; <span class="self">self</span>.pos_verifier.pos_option().is_some()
