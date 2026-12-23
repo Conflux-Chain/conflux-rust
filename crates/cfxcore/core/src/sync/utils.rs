@@ -184,6 +184,52 @@ pub fn initialize_synchronization_graph_with_data_manager(
     data_man: Arc<BlockDataManager>, beta: u64, h: u64, tcr: u64, tcb: u64,
     era_epoch_count: u64, pow: Arc<PowComputer>, vm: VmFactory,
 ) -> (Arc<SynchronizationGraph>, Arc<ConsensusGraph>) {
+    initialize_graph(
+        data_man,
+        beta,
+        h,
+        tcr,
+        tcb,
+        era_epoch_count,
+        pow,
+        vm,
+        NodeType::Archive,
+        Notifications::init(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn initialize_light_graph(
+    db_dir: &str, notifications: Arc<Notifications>,
+) -> (Arc<SynchronizationGraph>, Arc<ConsensusGraph>) {
+    let vm = VmFactory::new(1024 * 32);
+    let pow = Arc::new(PowComputer::new(true));
+    let (data, _) = initialize_data_manager(
+        db_dir,
+        DbType::Rocksdb,
+        pow.clone(),
+        vm.clone(),
+    );
+    initialize_graph(
+        data,
+        1,
+        1,
+        2, /* Keep the test headers off the timer chain so short forks can
+            * switch. */
+        1,
+        50_000,
+        pow,
+        vm,
+        NodeType::Light,
+        notifications,
+    )
+}
+
+fn initialize_graph(
+    data_man: Arc<BlockDataManager>, beta: u64, h: u64, tcr: u64, tcb: u64,
+    era_epoch_count: u64, pow: Arc<PowComputer>, vm: VmFactory,
+    node_type: NodeType, notifications: Arc<Notifications>,
+) -> (Arc<SynchronizationGraph>, Arc<ConsensusGraph>) {
     let mut params = CommonParams::default();
     params.transition_heights.cip1559 = u64::MAX;
     let machine = Arc::new(Machine::new_with_builtin(params.clone(), vm));
@@ -238,7 +284,6 @@ pub fn initialize_synchronization_graph_with_data_manager(
         enable_state_expose: false,
         is_consortium: false,
     };
-    let notifications = Notifications::init();
     let consensus = Arc::new(ConsensusGraph::new(
         ConsensusConfig {
             chain_id: ChainIdParamsInner::new_simple(AllChainID::new(1, 1)),
@@ -281,7 +326,7 @@ pub fn initialize_synchronization_graph_with_data_manager(
             executive_trace: false,
         },
         verification_config.clone(),
-        NodeType::Archive,
+        node_type,
         pos_verifier.clone(),
         /* pivot_hint */ None,
         params,
