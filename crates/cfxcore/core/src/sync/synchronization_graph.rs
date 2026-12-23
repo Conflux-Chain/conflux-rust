@@ -11,7 +11,7 @@ use std::{
         Arc,
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use cfx_parameters::consensus_internal::ELASTICITY_MULTIPLIER;
@@ -61,6 +61,34 @@ const BLOCK_INVALID: u8 = 0;
 const BLOCK_HEADER_ONLY: u8 = 1;
 const BLOCK_HEADER_GRAPH_READY: u8 = 2;
 const BLOCK_GRAPH_READY: u8 = 3;
+
+fn verify_parent_timestamp(
+    parent_timestamp: u64, timestamp: u64,
+) -> Result<(), BlockError> {
+    if timestamp < parent_timestamp {
+        return Err(BlockError::InvalidTimestamp(OutOfBounds {
+            min: Some(parent_timestamp),
+            max: None,
+            found: timestamp,
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+fn parent_timestamp_ordering_uses_unix_seconds() {
+    let max = u64::MAX;
+    assert!(verify_parent_timestamp(0, max).is_ok());
+    assert!(verify_parent_timestamp(max, max).is_ok());
+    assert_eq!(
+        verify_parent_timestamp(max, 0),
+        Err(BlockError::InvalidTimestamp(OutOfBounds {
+            min: Some(max),
+            max: None,
+            found: 0,
+        }))
+    );
+}
 
 #[derive(Copy, Clone)]
 pub struct SyncGraphConfig {
@@ -719,18 +747,8 @@ impl SynchronizationGraphInner {
             })));
         }
 
-        // Verify the timestamp being correctly set.
-        // Conflux tries to maintain the timestamp drift among blocks
-        // in the graph, which probably being generated at the same time,
-        // within a small bound (specified by ACCEPTABLE_TIME_DRIFT).
-        // This is achieved through the following mechanism. Anytime
-        // when receiving a new block from the peer, if the timestamp of
-        // the block is more than ACCEPTABLE_TIME_DRIFT later than the
-        // current timestamp of the node, the block is postponed to be
-        // added into the graph until the current timestamp passes the
-        // the timestamp of the block. Otherwise, this block can be added
-        // into the graph.
-        // Meanwhile, Conflux also requires that the timestamp of each
+        // Wall-clock drift is checked at receipt.
+        // Conflux requires that the timestamp of each
         // block must be later than or equal to its parent's timestamp.
         // This is achieved through adjusting the timestamp of a newly
         // generated block to the one later than its parent's timestamp.
@@ -738,23 +756,15 @@ impl SynchronizationGraphInner {
         // the timespan in the adjustment period is only computed based on
         // timestamps of pivot chain blocks.
         let my_timestamp = self.arena[index].block_header.timestamp();
-        if parent_timestamp > my_timestamp {
-            let my_timestamp = UNIX_EPOCH + Duration::from_secs(my_timestamp);
-            let pa_timestamp =
-                UNIX_EPOCH + Duration::from_secs(parent_timestamp);
-
+        if let Err(error) =
+            verify_parent_timestamp(parent_timestamp, my_timestamp)
+        {
             warn!("Invalid timestamp: parent {:?} timestamp {}, me {:?} timestamp {}",
-                  self.arena[index].block_header.parent_hash().clone(),
+                  self.arena[index].block_header.parent_hash(),
                   parent_timestamp,
                   self.arena[index].block_header.hash(),
-                  self.arena[index].block_header.timestamp());
-            return Err(From::from(BlockError::InvalidTimestamp(
-                OutOfBounds {
-                    max: Some(my_timestamp),
-                    min: Some(pa_timestamp),
-                    found: my_timestamp,
-                },
-            )));
+                  my_timestamp);
+            return Err(error.into());
         }
 
         let parent_gas_limit = parent_gas_limit
@@ -1027,8 +1037,7 @@ pub struct SynchronizationGraph {
     /// Each element is <block_hash, ignore_body>
     new_block_hashes: Arc<Channel<H256>>,
 
-    /// The blocks whose timestamps are near future.
-    /// They will be inserted into sync graph inner at their timestamp.
+    /// Headers waiting to enter the acceptable time drift window.
     pub future_blocks: FutureBlockContainer,
 
     machine: Arc<Machine>,
@@ -1362,6 +1371,15 @@ impl SynchronizationGraph {
         );
 
         info!("Finish reconstructing the pivot chain of length {}, start to sync from peers", self.consensus.best_epoch_number());
+    }
+
+    /// Only headers already in the arena can receive a block body.
+    pub(super) fn admitted_block_header(
+        &self, hash: &H256,
+    ) -> Option<BlockHeader> {
+        let inner = self.inner.read();
+        let index = *inner.hash_to_arena_indices.get(hash)?;
+        Some(inner.arena[index].block_header.as_ref().clone())
     }
 
     /// Return None if `hash` is not in sync graph

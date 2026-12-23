@@ -12,6 +12,7 @@ use crate::{
         synchronization_state::PeerFilter,
         Error,
     },
+    verification::latest_acceptable_timestamp,
 };
 use cfx_parameters::{
     block::ACCEPTABLE_TIME_DRIFT, sync::LOCAL_BLOCK_INFO_QUERY_THRESHOLD,
@@ -157,7 +158,8 @@ impl GetBlockHeadersResponse {
                 if header_timestamp > now_timestamp {
                     debug!("Block {} timestamp {} is ahead of the current time {}. Potential time drift!", hash, header_timestamp, now_timestamp);
                 }
-                if header_timestamp > now_timestamp + ACCEPTABLE_TIME_DRIFT {
+                if header_timestamp > latest_acceptable_timestamp(now_timestamp)
+                {
                     warn!("The drift is more than the acceptable range ({}s). The processing of block {} will be delayed.", ACCEPTABLE_TIME_DRIFT, hash);
                     ctx.manager
                         .graph
