@@ -159,20 +159,22 @@ impl PrometheusReporter {
         Ok(buffer)
     }
 }
-/// Joins group and name, and replaces every character that Prometheus does not
-/// allow in a metric name. A single invalid name fails the whole scrape, and
-/// names can come from outside, e.g. the method of a RPC request.
+/// Joins group and name, and encodes every character that Prometheus does not
+/// allow in a metric name, e.g. `.` as `_x2e_`. A single invalid name fails the
+/// whole scrape, and names can come from outside, e.g. the method of a RPC
+/// request. Using the character code keeps a request for `cfx.getStatus` apart
+/// from the metric of `cfx_getStatus`.
 fn prometheus_name(name: &str, group: Option<&str>) -> String {
     let full_name =
         group.map_or_else(|| name.to_string(), |g| format!("{}_{}", g, name));
-    let mut result = String::with_capacity(full_name.len() + 1);
-    if full_name.starts_with(|c: char| c.is_ascii_digit()) {
-        result.push('_');
+    let mut result = String::with_capacity(full_name.len());
+    for (i, c) in full_name.chars().enumerate() {
+        match c {
+            'a'..='z' | 'A'..='Z' | '_' | ':' => result.push(c),
+            '0'..='9' if i > 0 => result.push(c),
+            _ => result.push_str(&format!("_x{:x}_", c as u32)),
+        }
     }
-    result.extend(full_name.chars().map(|c| match c {
-        'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | ':' => c,
-        _ => '_',
-    }));
     result
 }
 
@@ -394,9 +396,9 @@ mod tests {
         );
         assert_eq!(
             prometheus_name("totally.made up\n\u{e9}", Some("async_rpc")),
-            "async_rpc_totally_made_up__"
+            "async_rpc_totally_x2e_made_x20_up_xa__xe9_"
         );
-        assert_eq!(prometheus_name("1st:name", None), "_1st:name");
+        assert_eq!(prometheus_name("1st:name", None), "_x31_st:name");
 
         let counter = CounterUsize::default();
         let mut buffer = String::new();
@@ -405,9 +407,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             buffer,
-            "# HELP async_rpc_a_b async_rpc_a_b\n\
-             # TYPE async_rpc_a_b counter\n\
-             async_rpc_a_b 0\n"
+            "# HELP async_rpc_a_x2e_b async_rpc_a_x2e_b\n\
+             # TYPE async_rpc_a_x2e_b counter\n\
+             async_rpc_a_x2e_b 0\n"
         );
     }
 
