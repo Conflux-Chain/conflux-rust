@@ -209,6 +209,15 @@ impl PowInterface for PowHandler {
         if parent_decision == pow.data_man.true_genesis.hash() {
             return Ok(vec![]);
         }
+        // PoS genesis records height zero even when its configured pivot
+        // is a later PoW block.
+        let parent_height = if parent_height == 0 {
+            pow.data_man
+                .block_height_by_hash(&parent_decision)
+                .context("missing PoS genesis pivot header")?
+        } else {
+            parent_height
+        };
         let epochs = Self::decision_epochs(
             &pow,
             (parent_height, parent_decision),
@@ -346,6 +355,10 @@ mod tests {
         db.put_staking_events(1, parent, vec![stake(1)])?;
         db.put_staking_events(2, local, vec![stake(2)])?;
         assert_eq!(read(2, local)?, vec![stake(2)]);
+        assert_eq!(
+            handler.get_staking_events(0, 2, parent, local)?,
+            read(2, local)?
+        );
         assert!(read(2, other).is_err());
         data.insert_block_execution_result(other, other, receipts(3), false);
         assert_eq!(read(2, other)?, vec![stake(3)]);
