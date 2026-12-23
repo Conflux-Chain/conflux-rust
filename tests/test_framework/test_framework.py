@@ -764,6 +764,8 @@ class SkipTest(Exception):
 
 
 class DefaultConfluxTestFramework(ConfluxTestFramework):
+    latency_max = 300
+
     def set_test_params(self):
         self.num_nodes = 8
 
@@ -771,7 +773,7 @@ class DefaultConfluxTestFramework(ConfluxTestFramework):
         self.log.info("setup nodes ...")
         self.setup_nodes()
         self.log.info("connect peers ...")
-        connect_sample_nodes(self.nodes, self.log)
+        connect_sample_nodes(self.nodes, self.log, latency_max=self.latency_max)
         self.log.info("sync up with blocks among nodes ...")
         sync_blocks(self.nodes)
         self.log.info("start P2P connection ...")
