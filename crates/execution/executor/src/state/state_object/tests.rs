@@ -3,8 +3,11 @@
 // See http://www.gnu.org/licenses/
 
 use super::{State, Substate};
-use crate::internal_contract::{
-    initialize_internal_contract_accounts, InternalContractMap,
+use crate::{
+    internal_contract::{
+        initialize_internal_contract_accounts, InternalContractMap,
+    },
+    spec::CommonParams,
 };
 use cfx_parameters::{
     consensus::ONE_CFX_IN_DRIP, genesis::DEV_GENESIS_KEY_PAIR, staking::*,
@@ -14,6 +17,7 @@ use cfx_types::{
     address_util::AddressUtil, Address, AddressSpaceUtil, BigEndianHash, Space,
     U256,
 };
+use cfx_vm_types::Spec;
 use keccak_hash::{keccak, KECCAK_EMPTY};
 use primitives::{AccessListItem, EpochId, StorageKey, StorageLayout};
 
@@ -74,7 +78,12 @@ fn checkpoint_basic() {
         .add_balance(&address_with_space, &U256::from(1u64))
         .unwrap();
     state
-        .sub_collateral_for_storage(&address, &U256::from(1000))
+        .sub_collateral_for_storage(
+            &address,
+            &U256::from(1000),
+            &Spec::new_spec_for_test(),
+            &mut (),
+        )
         .unwrap();
     assert_eq!(
         state.collateral_for_storage(&address).unwrap(),
@@ -95,6 +104,64 @@ fn checkpoint_basic() {
         U256::from(1000)
     );
     assert_eq!(state.total_storage_tokens(), U256::from(1000));
+}
+
+#[test]
+fn mixed_storage_collateral_refund() {
+    let mut state = get_state_for_genesis_write();
+    let mut contract = Address::zero();
+    contract.set_contract_type_bits();
+    state
+        .new_contract_with_code(&contract.with_native_space(), U256::zero())
+        .unwrap();
+
+    // Lazy conversion splits eight occupied units into six points and two token
+    // units.
+    let unit = *DRIPS_PER_STORAGE_COLLATERAL_UNIT;
+    let deposit = unit * 8;
+    state.add_total_issued(deposit);
+    state
+        .add_sponsor_balance_for_collateral(&contract, &deposit)
+        .unwrap();
+    state
+        .add_collateral_for_storage(&contract, &deposit)
+        .unwrap();
+    state
+        .set_system_storage(
+            crate::internal_contract::storage_point_prop().to_vec(),
+            (3 * ONE_CFX_IN_DRIP).into(),
+        )
+        .unwrap();
+
+    let mut params = CommonParams::default();
+    params.transition_heights.cip107_refund_fix = Some(50);
+    assert!(!params.spec(100, 49).cip107_refund_fix);
+    let spec = params.spec(100, 50);
+    let mut releases = Substate::new();
+    releases.record_storage_release(&contract, 7);
+    super::settle_collateral_for_all(
+        &mut state,
+        &releases,
+        &mut (),
+        &spec,
+        false,
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(state.total_storage_tokens(), unit);
+    assert_eq!(
+        state.sponsor_balance_for_collateral(&contract).unwrap(),
+        unit
+    );
+    assert_eq!(state.used_storage_points(), U256::zero());
+    assert_eq!(
+        state
+            .available_storage_points_for_collateral(&contract)
+            .unwrap(),
+        unit * 6
+    );
+    assert_eq!(state.total_issued_tokens(), unit * 2);
 }
 
 #[test]
