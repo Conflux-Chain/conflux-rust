@@ -852,6 +852,20 @@ impl ConsensusGraphInner {
             .collect()
     }
 
+    /// Execution order for a specific pivot, independent of local fork choice.
+    /// Checkpoint and legacy blocks may refer to indices outside the arena.
+    pub(crate) fn epoch_block_hashes_by_pivot(
+        &self, pivot: &H256,
+    ) -> Option<Vec<H256>> {
+        let &index = self.hash_to_arena_indices.get(pivot)?;
+        if index == self.cur_era_genesis_block_arena_index
+            || self.is_legacy_block(index)
+        {
+            return None;
+        }
+        Some(self.get_epoch_block_hashes(index))
+    }
+
     #[inline]
     fn get_epoch_start_block_number(&self, epoch_arena_index: usize) -> u64 {
         let parent = self.arena[epoch_arena_index].parent;
