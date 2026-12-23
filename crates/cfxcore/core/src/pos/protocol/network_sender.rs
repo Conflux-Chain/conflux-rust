@@ -2,7 +2,7 @@
 // TreeGraph is free software and distributed under Apache License 2.0.
 // See https://www.apache.org/licenses/LICENSE-2.0
 
-use std::{mem::discriminant, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::format_err;
 use futures::channel::oneshot;
@@ -13,7 +13,7 @@ use network::{node_table::NodeId, NetworkService};
 use crate::{
     message::Message,
     pos::{
-        consensus::network::ConsensusMsg,
+        consensus::network::{ConsensusMsg, IncomingBlockRetrievalRequest},
         protocol::{
             request_manager::Request,
             sync_protocol::{HotStuffSynchronizationProtocol, RpcResponse},
@@ -125,8 +125,23 @@ impl NetworkSender {
     ) -> anyhow::Result<(), anyhow::Error> {
         self.protocol_handler
             .consensus_network_task
-            .consensus_messages_tx
-            .push((self_author, discriminant(&msg)), (self_author, msg))
+            .consensus_inbox
+            .enqueue_local(self_author, msg)?;
+        Ok(())
+    }
+
+    pub(crate) fn reply_to_retrieval(
+        &self, request: &IncomingBlockRetrievalRequest,
+        response: consensus_types::block_retrieval::BlockRetrievalResponse,
+    ) -> anyhow::Result<()> {
+        self.network
+            .with_context(
+                self.protocol_handler.clone(),
+                HSB_PROTOCOL_ID,
+                |io| request.respond(io, response),
+            )
+            .map_err(anyhow::Error::msg)??;
+        Ok(())
     }
 
     /// Send msg to peer
