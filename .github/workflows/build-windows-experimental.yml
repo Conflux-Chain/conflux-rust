@@ -81,22 +81,43 @@ jobs:
         run: |
           set -euo pipefail
 
-          vcpkg install openssl:x64-windows-static-md
+          vcpkg install openssl:x64-windows-static
 
           echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
-          echo "VCPKG_TARGET_TRIPLET=x64-windows-static-md" >> "$GITHUB_ENV"
+          echo "VCPKG_TARGET_TRIPLET=x64-windows-static" >> "$GITHUB_ENV"
           echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
 
-      - name: Build
-        shell: bash
+      - name: Build for Nehalem with the static MSVC runtime
+        shell: pwsh
         env:
-          RUSTFLAGS: "-C target-cpu=haswell"
+          RUSTFLAGS: "-C target-cpu=nehalem -C target-feature=+crt-static"
         run: |
-          set -euo pipefail
+          # Match Rust's static CRT in RocksDB and native libraries that add /MD.
+          $toolchain = Join-Path $env:RUNNER_TEMP "static-crt.cmake"
+          @(
+            'set(WITH_MD_LIBRARY OFF CACHE BOOL "Use static CRT in RocksDB" FORCE)'
+            'set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded CACHE STRING "Use static CRT" FORCE)'
+          ) | Set-Content -Encoding ascii $toolchain
+          $env:CMAKE_TOOLCHAIN_FILE = $toolchain.Replace('\','/')
+          $env:_CL_ = '/MT'
 
-          FEATURES="rocksdb/portable"
+          cargo build --release --locked --target x86_64-pc-windows-msvc --features 'rocksdb/portable,blst-portable' --bin conflux
 
-          cargo build --release --target x86_64-pc-windows-msvc --features "${FEATURES}"
+      - name: Verify static runtime and CLI startup
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/conflux.exe"
+          $imports = & llvm-objdump -p $exe
+          if ($LASTEXITCODE -ne 0) { throw "PE inspection failed" }
+          $dlls = $imports | Select-String 'DLL Name:' | ForEach-Object { $_.Line.Trim() }
+          $dlls
+          if (!$dlls -or ($dlls -match 'MSVCP[0-9]|VCRUNTIME[0-9]|ucrtbase|api-ms-win-crt-|libssl|libcrypto')) {
+            throw "Unexpected dynamic MSVC runtime or OpenSSL dependency"
+          }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "Version check failed" }
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CLI check failed" }
 
       - name: Package artifact
         id: package
