@@ -24,6 +24,7 @@ use diem_types::{
 use parking_lot::Mutex;
 use pow_types::PowInterface;
 
+use super::round_state::NewRoundEvent;
 use crate::pos::consensus::{
     block_storage::BlockReader, state_replication::TxnManager,
     util::time_service::TimeService,
@@ -98,8 +99,9 @@ impl ProposalGenerator {
     /// the caller. 3. In case a given round is not greater than the
     /// calculated parent, return an OldRound error.
     pub async fn generate_proposal(
-        &mut self, round: Round, validators: ValidatorVerifier,
+        &mut self, event: NewRoundEvent, validators: ValidatorVerifier,
     ) -> anyhow::Result<BlockData> {
+        let round = event.round;
         {
             let mut last_round_generated = self.last_round_generated.lock();
             if *last_round_generated < round {
@@ -254,7 +256,7 @@ impl ProposalGenerator {
             self.author,
             round,
             timestamp,
-            hqc.as_ref().clone(),
+            event.proposal_quorum_cert(&hqc),
         ))
     }
 

@@ -73,3 +73,22 @@ impl From<RewardDistributionEventV1> for RewardDistributionEventV2 {
         }
     }
 }
+
+#[test]
+fn election_points_are_independent_of_committed_votes() {
+    let id = H256::from_low_u64_be(1);
+    let elected = VoteCount {
+        leader_count: 1,
+        included_vote_count: 2,
+        ..VoteCount::default()
+    };
+    let event = RewardDistributionEventV2 {
+        candidates: BTreeMap::from([(id, 3)]),
+        elected: BTreeMap::from([(id, elected)]),
+        view: 0,
+    };
+    assert_eq!(
+        event.rewards().collect::<Vec<_>>(),
+        vec![(&id, 0), (&id, 3 * ELECTION_POINTS)]
+    );
+}
