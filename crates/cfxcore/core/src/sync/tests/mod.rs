@@ -9,8 +9,9 @@ use crate::{
         SynchronizationGraphNode,
     },
 };
+use cfx_parameters::consensus::GENESIS_GAS_LIMIT;
 use cfx_types::{BigEndianHash, H256, U256};
-use primitives::Block;
+use primitives::{Block, BlockHeader};
 use std::{
     fs,
     sync::Arc,
@@ -236,6 +237,138 @@ fn test_remove_expire_blocks() {
     }
 }
 
+fn test_sync_graph(
+    dir: &tempfile::TempDir,
+) -> (crate::SharedSynchronizationGraph, H256) {
+    use crate::{
+        pow::PowComputer,
+        sync::utils::{
+            initialize_data_manager,
+            initialize_synchronization_graph_with_data_manager,
+        },
+    };
+    use cfx_executor::machine::VmFactory;
+
+    let vm = VmFactory::new(1024 * 32);
+    let pow =
+        Arc::new(PowComputer::new(false).with_nonce64_transition(Some(2)));
+    let (data_man, genesis) = initialize_data_manager(
+        dir.path().to_str().unwrap(),
+        DbType::Rocksdb,
+        pow.clone(),
+        vm.clone(),
+    );
+    let (sync, _) = initialize_synchronization_graph_with_data_manager(
+        data_man, 1, 1, 1, 1, 50000, pow, vm,
+    );
+
+    (sync, genesis.hash())
+}
+
+#[test]
+fn header_insertion_enforces_nonce_width_at_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, genesis) = test_sync_graph(&dir);
+    let make_header = |parent, height, nonce| {
+        test_header(&sync, parent, height, nonce, GENESIS_GAS_LIMIT)
+    };
+    let wide = U256::one() << 64;
+    let mut parent = make_header(genesis, 1, wide);
+    let mut at_limit = make_header(parent.hash(), 2, u64::MAX.into());
+    let mut too_wide = make_header(parent.hash(), 2, wide);
+
+    // The width check runs on admission, even while the parent is missing.
+    let insert = |h: &mut BlockHeader| {
+        sync.insert_block_header(h, true, false, false, true).0
+    };
+    assert!(insert(&mut too_wide).is_invalid());
+    assert!(!sync.contains_block_header(&too_wide.hash()));
+    assert!(insert(&mut at_limit).is_new_valid());
+    let child_hash = at_limit.hash();
+    let body =
+        sync.insert_block(Block::new(at_limit, vec![]), true, true, false);
+    assert!(body.is_valid() && !body.should_relay());
+    let (result, relay) =
+        sync.insert_block_header(&mut parent, true, false, false, true);
+    assert!(result.is_new_valid());
+    assert_eq!(relay, vec![child_hash]);
+    assert!(sync
+        .insert_block(Block::new(parent, vec![]), true, true, false)
+        .should_relay());
+}
+
+fn test_header(
+    sync: &crate::SynchronizationGraph, parent: H256, height: u64, nonce: U256,
+    gas_limit: u64,
+) -> BlockHeader {
+    use crate::pow::{PowComputer, ProofOfWorkProblem, ProofOfWorkSolution};
+    use primitives::{
+        block_header::CIP112_TRANSITION_HEIGHT, BlockHeaderBuilder,
+    };
+
+    let machine = sync.machine();
+    let params = machine.params();
+    CIP112_TRANSITION_HEIGHT.get_or_init(|| params.transition_heights.cip112);
+    let mut header = BlockHeaderBuilder::new()
+        .with_parent_hash(parent)
+        .with_height(height)
+        .with_nonce(nonce)
+        .with_gas_limit(gas_limit.into())
+        .with_difficulty(10.into())
+        .with_custom(params.custom_prefix(height).unwrap_or_default())
+        .build();
+    // Produce valid test PoW for each fixed nonce. Only the receiving
+    // graph applies the activation height.
+    let pow = PowComputer::new(false);
+    let solution = ProofOfWorkSolution { nonce };
+    for timestamp in height * 1000..(height + 1) * 1000 {
+        header.set_timestamp(timestamp);
+        if pow.validate(
+            &ProofOfWorkProblem::from_block_header(&header),
+            &solution,
+        ) {
+            return header;
+        }
+    }
+    panic!("no test proof found")
+}
+
+#[test]
+fn header_readiness_checks_each_block_against_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, genesis) = test_sync_graph(&dir);
+    let make_header = |parent, height, gas_limit| {
+        test_header(&sync, parent, height, U256::zero(), gas_limit)
+    };
+    let mut parent = make_header(genesis, 1, GENESIS_GAS_LIMIT);
+    let mut child = make_header(parent.hash(), 2, GENESIS_GAS_LIMIT);
+    let mut wrong_height = make_header(parent.hash(), 3, GENESIS_GAS_LIMIT);
+    let mut wrong_gas = make_header(parent.hash(), 2, GENESIS_GAS_LIMIT * 2);
+
+    let mut skipped_height = make_header(genesis, 2, GENESIS_GAS_LIMIT);
+    assert!(sync
+        .insert_block_header(&mut skipped_height, false, false, false, true)
+        .0
+        .is_invalid());
+
+    // A locally inserted parent's exemptions must not carry over to children.
+    for header in [&mut child, &mut wrong_height, &mut wrong_gas] {
+        let (result, _) =
+            sync.insert_block_header(header, true, false, false, true);
+        assert!(result.is_new_valid());
+    }
+    let (result, _) =
+        sync.insert_block_header(&mut parent, false, false, false, true);
+    assert!(result.is_new_valid());
+    assert!(sync
+        .insert_block(Block::new(child, vec![]), true, false, false)
+        .should_relay());
+    for header in [wrong_height, wrong_gas] {
+        assert!(!sync.contains_block_header(&header.hash()));
+        assert!(sync.data_man.verified_invalid(&header.hash()).0);
+    }
+}
+
 // During catch-up `insert_block` does not run `propagate_graph_status`, so a
 // body is only checked against its parent header when
 // `complete_filling_block_bodies` promotes the block.
@@ -245,7 +378,6 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
         sync::synchronization_graph::BlockInsertionResult,
         verification::compute_transaction_root,
     };
-    use cfx_parameters::consensus::GENESIS_GAS_LIMIT;
     use cfx_types::{Address, AddressUtil};
     use cfxkey::{Generator, Random};
     use primitives::{
