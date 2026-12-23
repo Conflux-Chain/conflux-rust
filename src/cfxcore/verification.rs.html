@@ -27,7 +27,7 @@
 <a href=#27 id=27 data-nosnippet>27</a><span class="kw">use </span>cfx_vm_types::{ConsensusGasSpec, Spec};
 <a href=#28 id=28 data-nosnippet>28</a><span class="kw">use </span>primitives::{
 <a href=#29 id=29 data-nosnippet>29</a>    block::BlockHeight,
-<a href=#30 id=30 data-nosnippet>30</a>    block_header::compute_next_price_tuple,
+<a href=#30 id=30 data-nosnippet>30</a>    block_header::compute_next_prices,
 <a href=#31 id=31 data-nosnippet>31</a>    transaction::{
 <a href=#32 id=32 data-nosnippet>32</a>        native_transaction::TypedNativeTransaction, TransactionError,
 <a href=#33 id=33 data-nosnippet>33</a>        EIP1559_TYPE, EIP7702_TYPE, LEGACY_TX_TYPE,
@@ -671,13 +671,13 @@
 <a href=#671 id=671 data-nosnippet>671</a>        <span class="kw">let </span>gas_target = gas_limit.map_all(|x| x / ELASTICITY_MULTIPLIER);
 <a href=#672 id=672 data-nosnippet>672</a>        <span class="kw">let </span>min_base_price = params.min_base_price();
 <a href=#673 id=673 data-nosnippet>673</a>
-<a href=#674 id=674 data-nosnippet>674</a>        <span class="kw">let </span>expected_base_price = SpaceMap::zip4(
+<a href=#674 id=674 data-nosnippet>674</a>        <span class="kw">let </span>expected_base_price = compute_next_prices(
 <a href=#675 id=675 data-nosnippet>675</a>            gas_target,
 <a href=#676 id=676 data-nosnippet>676</a>            total_gas,
 <a href=#677 id=677 data-nosnippet>677</a>            parent_base_price,
 <a href=#678 id=678 data-nosnippet>678</a>            min_base_price,
 <a href=#679 id=679 data-nosnippet>679</a>        )
-<a href=#680 id=680 data-nosnippet>680</a>        .map_all(compute_next_price_tuple);
+<a href=#680 id=680 data-nosnippet>680</a>        .ok_or(BlockError::BasePriceOverflow)<span class="question-mark">?</span>;
 <a href=#681 id=681 data-nosnippet>681</a>
 <a href=#682 id=682 data-nosnippet>682</a>        <span class="kw">let </span>actual_base_price = block.block_header.base_price().unwrap();
 <a href=#683 id=683 data-nosnippet>683</a>
