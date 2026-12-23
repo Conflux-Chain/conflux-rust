@@ -416,6 +416,7 @@ build_config! {
         // 6 months with 30s rounds
         (pos_cip156_dispute_locked_views, (u64), 6 * 30 * 24 * 60 * 2)
         (pos_cip173_transition_view, (u64), 3749400)
+        (pos_out_queue_fix_transition_view, (u64), u64::MAX)
         (dev_pos_private_key_encryption_password, (Option<String>), None)
         (pos_started_as_voter, (bool), true)
 
@@ -1362,6 +1363,7 @@ impl Configuration {
             self.raw_conf.pos_cip156_transition_view,
             self.raw_conf.pos_cip156_dispute_locked_views,
             self.raw_conf.pos_cip173_transition_view,
+            self.raw_conf.pos_out_queue_fix_transition_view,
         )
     }
 
@@ -1642,6 +1644,30 @@ mod tests {
     use cfx_addr::Network;
 
     use crate::configuration::parse_config_address_string;
+
+    #[test]
+    fn mainnet_out_queue_fix_activation() {
+        use diem_types::term_state::pos_state_config::{
+            PosStateConfigTrait, POS_STATE_CONFIG,
+        };
+
+        let mut conf = super::Configuration::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../run/hydra.toml"
+        ))
+        .expect("mainnet configuration");
+        assert_eq!(conf.raw_conf.pos_out_queue_fix_transition_view, u64::MAX);
+
+        let view = conf.raw_conf.pos_cip173_transition_view + 100;
+        conf.raw_conf.pos_out_queue_fix_transition_view = view;
+        POS_STATE_CONFIG.set(conf.pos_state_config()).unwrap();
+        let cip136 = conf.raw_conf.pos_cip136_transition_view;
+        assert_eq!(POS_STATE_CONFIG.out_queue_locked_views(cip136), 1440);
+        assert_eq!(POS_STATE_CONFIG.out_queue_locked_views(view - 1), 1440);
+        for v in [view, view + 1] {
+            assert_eq!(POS_STATE_CONFIG.out_queue_locked_views(v), 2880);
+        }
+    }
 
     #[test]
     fn mainnet_nonce64_activation() {

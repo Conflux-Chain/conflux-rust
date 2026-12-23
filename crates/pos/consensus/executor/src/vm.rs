@@ -461,8 +461,7 @@ mod tests {
         assert_eq!(verify_dispute(evidence, TRANSITION), None);
     }
 
-    /// The last argument is `cip173_transition_view`; `M` leaves every other
-    /// transition inert.
+    /// Only CIP-173 is scheduled in these tests.
     fn install_config() {
         const M: u64 = u64::MAX;
         POS_STATE_CONFIG
@@ -471,7 +470,7 @@ mod tests {
                 // mainnet-only and absent from master's helper; M leaves it
                 // unscheduled.
                 60, 1, 1, 0, 0, M, 0, 0, M, 0, 0, M, M, M, 0, 0, 60, M, M,
-                TRANSITION,
+                TRANSITION, M,
             ))
             .expect("POS_STATE_CONFIG already set");
     }
