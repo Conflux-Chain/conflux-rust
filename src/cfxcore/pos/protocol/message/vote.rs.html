@@ -10,28 +10,10 @@
 <a href=#10 id=10 data-nosnippet>10</a>    sync::Error,
 <a href=#11 id=11 data-nosnippet>11</a>};
 <a href=#12 id=12 data-nosnippet>12</a><span class="kw">use </span>consensus_types::vote_msg::VoteMsg;
-<a href=#13 id=13 data-nosnippet>13</a><span class="kw">use </span>diem_logger::prelude::diem_debug;
-<a href=#14 id=14 data-nosnippet>14</a><span class="kw">use </span>std::mem::discriminant;
-<a href=#15 id=15 data-nosnippet>15</a>
-<a href=#16 id=16 data-nosnippet>16</a><span class="kw">impl </span>Handleable <span class="kw">for </span>VoteMsg {
-<a href=#17 id=17 data-nosnippet>17</a>    <span class="kw">fn </span>handle(<span class="self">self</span>, ctx: <span class="kw-2">&amp;</span>Context) -&gt; <span class="prelude-ty">Result</span>&lt;(), Error&gt; {
-<a href=#18 id=18 data-nosnippet>18</a>        <span class="macro">diem_debug!</span>(<span class="string">"on_vote, msg={:?}"</span>, <span class="kw-2">&amp;</span><span class="self">self</span>);
-<a href=#19 id=19 data-nosnippet>19</a>
-<a href=#20 id=20 data-nosnippet>20</a>        <span class="kw">let </span>peer_address = ctx.get_peer_account_address()<span class="question-mark">?</span>;
-<a href=#21 id=21 data-nosnippet>21</a>
-<a href=#22 id=22 data-nosnippet>22</a>        <span class="comment">/*ensure!(
-<a href=#23 id=23 data-nosnippet>23</a>            self.vote().author() == peer_address,
-<a href=#24 id=24 data-nosnippet>24</a>            "vote received must be from the sending peer"
-<a href=#25 id=25 data-nosnippet>25</a>        );*/
-<a href=#26 id=26 data-nosnippet>26</a>
-<a href=#27 id=27 data-nosnippet>27</a>        //self.verify(&amp;ctx.manager.network_task.epoch_info.read().verifier())?;
-<a href=#28 id=28 data-nosnippet>28</a>        </span><span class="kw">let </span>author = <span class="self">self</span>.vote().author();
-<a href=#29 id=29 data-nosnippet>29</a>        <span class="kw">let </span>msg = ConsensusMsg::VoteMsg(Box::new(<span class="self">self</span>));
-<a href=#30 id=30 data-nosnippet>30</a>        ctx.manager
-<a href=#31 id=31 data-nosnippet>31</a>            .consensus_network_task
-<a href=#32 id=32 data-nosnippet>32</a>            .consensus_messages_tx
-<a href=#33 id=33 data-nosnippet>33</a>            .push((author, discriminant(<span class="kw-2">&amp;</span>msg)), (peer_address, msg))<span class="question-mark">?</span>;
-<a href=#34 id=34 data-nosnippet>34</a>        <span class="prelude-val">Ok</span>(())
-<a href=#35 id=35 data-nosnippet>35</a>    }
-<a href=#36 id=36 data-nosnippet>36</a>}
+<a href=#13 id=13 data-nosnippet>13</a>
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">impl </span>Handleable <span class="kw">for </span>VoteMsg {
+<a href=#15 id=15 data-nosnippet>15</a>    <span class="kw">fn </span>handle(<span class="self">self</span>, ctx: <span class="kw-2">&amp;</span>Context) -&gt; <span class="prelude-ty">Result</span>&lt;(), Error&gt; {
+<a href=#16 id=16 data-nosnippet>16</a>        ConsensusMsg::VoteMsg(Box::new(<span class="self">self</span>)).handle(ctx)
+<a href=#17 id=17 data-nosnippet>17</a>    }
+<a href=#18 id=18 data-nosnippet>18</a>}
 </code></pre></div></section></main></body></html>

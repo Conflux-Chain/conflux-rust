@@ -60,7 +60,7 @@
 <a href=#60 id=60 data-nosnippet>60</a>/// **Note**: This function will perform a G2 subgroup check if `subgroup_check`
 <a href=#61 id=61 data-nosnippet>61</a>/// is set to `true`.
 <a href=#62 id=62 data-nosnippet>62</a></span><span class="kw">pub</span>(<span class="kw">super</span>) <span class="kw">fn </span>extract_g2_input(
-<a href=#63 id=63 data-nosnippet>63</a>    input: <span class="kw-2">&amp;</span>[u8], subgroup_check: bool,
+<a href=#63 id=63 data-nosnippet>63</a>    input: <span class="kw-2">&amp;</span>[u8], subgroup_check: bool, curve_check: bool,
 <a href=#64 id=64 data-nosnippet>64</a>) -&gt; <span class="prelude-ty">Result</span>&lt;blst_p2_affine, String&gt; {
 <a href=#65 id=65 data-nosnippet>65</a>    <span class="kw">if </span>input.len() != G2_INPUT_ITEM_LENGTH {
 <a href=#66 id=66 data-nosnippet>66</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="macro">format!</span>(
@@ -83,43 +83,43 @@
 <a href=#83 id=83 data-nosnippet>83</a>        input_fps[<span class="number">3</span>],
 <a href=#84 id=84 data-nosnippet>84</a>    )<span class="question-mark">?</span>;
 <a href=#85 id=85 data-nosnippet>85</a>
-<a href=#86 id=86 data-nosnippet>86</a>    <span class="kw">if </span>subgroup_check {
-<a href=#87 id=87 data-nosnippet>87</a>        <span class="comment">// NB: Subgroup checks
-<a href=#88 id=88 data-nosnippet>88</a>        //
-<a href=#89 id=89 data-nosnippet>89</a>        // Scalar multiplications, MSMs and pairings MUST perform a subgroup
-<a href=#90 id=90 data-nosnippet>90</a>        // check.
-<a href=#91 id=91 data-nosnippet>91</a>        //
-<a href=#92 id=92 data-nosnippet>92</a>        // Implementations SHOULD use the optimized subgroup check method:
-<a href=#93 id=93 data-nosnippet>93</a>        //
-<a href=#94 id=94 data-nosnippet>94</a>        // https://eips.ethereum.org/assets/eip-2537/fast_subgroup_checks
-<a href=#95 id=95 data-nosnippet>95</a>        //
-<a href=#96 id=96 data-nosnippet>96</a>        // On any input that fail the subgroup check, the precompile MUST return
-<a href=#97 id=97 data-nosnippet>97</a>        // an error.
-<a href=#98 id=98 data-nosnippet>98</a>        //
-<a href=#99 id=99 data-nosnippet>99</a>        // As endomorphism acceleration requires input on the correct subgroup,
-<a href=#100 id=100 data-nosnippet>100</a>        // implementers MAY use endomorphism acceleration.
-<a href=#101 id=101 data-nosnippet>101</a>        </span><span class="kw">if unsafe </span>{ !blst_p2_affine_in_g2(<span class="kw-2">&amp;</span>out) } {
-<a href=#102 id=102 data-nosnippet>102</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"Element not in G2"</span>.to_string());
-<a href=#103 id=103 data-nosnippet>103</a>        }
-<a href=#104 id=104 data-nosnippet>104</a>    } <span class="kw">else </span>{
-<a href=#105 id=105 data-nosnippet>105</a>        <span class="comment">// From EIP-2537:
-<a href=#106 id=106 data-nosnippet>106</a>        //
-<a href=#107 id=107 data-nosnippet>107</a>        // Error cases:
-<a href=#108 id=108 data-nosnippet>108</a>        //
-<a href=#109 id=109 data-nosnippet>109</a>        // * An input is neither a point on the G2 elliptic curve nor the
-<a href=#110 id=110 data-nosnippet>110</a>        //   infinity point
-<a href=#111 id=111 data-nosnippet>111</a>        //
-<a href=#112 id=112 data-nosnippet>112</a>        // NB: There is no subgroup check for the G2 addition precompile.
-<a href=#113 id=113 data-nosnippet>113</a>        //
-<a href=#114 id=114 data-nosnippet>114</a>        // We use blst_p2_affine_on_curve instead of blst_p2_affine_in_g2
-<a href=#115 id=115 data-nosnippet>115</a>        // because the latter performs the subgroup check.
-<a href=#116 id=116 data-nosnippet>116</a>        //
-<a href=#117 id=117 data-nosnippet>117</a>        // SAFETY: Out is a blst value.
-<a href=#118 id=118 data-nosnippet>118</a>        </span><span class="kw">if unsafe </span>{ !blst_p2_affine_on_curve(<span class="kw-2">&amp;</span>out) } {
-<a href=#119 id=119 data-nosnippet>119</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"Element not on G2 curve"</span>.to_string());
-<a href=#120 id=120 data-nosnippet>120</a>        }
-<a href=#121 id=121 data-nosnippet>121</a>    }
+<a href=#86 id=86 data-nosnippet>86</a>    <span class="comment">// Check curve membership independently before the subgroup predicate so
+<a href=#87 id=87 data-nosnippet>87</a>    // subgroup-enabled callers reject malformed off-curve encodings too.
+<a href=#88 id=88 data-nosnippet>88</a>    // The infinity encoding remains valid and is accepted by this predicate.
+<a href=#89 id=89 data-nosnippet>89</a>    // SAFETY: `out` is a fully initialized affine value built from canonical
+<a href=#90 id=90 data-nosnippet>90</a>    // field elements, and blst only reads the value for this predicate.
+<a href=#91 id=91 data-nosnippet>91</a>    </span><span class="kw">if </span>curve_check &amp;&amp; <span class="kw">unsafe </span>{ !blst_p2_affine_on_curve(<span class="kw-2">&amp;</span>out) } {
+<a href=#92 id=92 data-nosnippet>92</a>        <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"Element not on G2 curve"</span>.to_string());
+<a href=#93 id=93 data-nosnippet>93</a>    }
+<a href=#94 id=94 data-nosnippet>94</a>
+<a href=#95 id=95 data-nosnippet>95</a>    <span class="comment">// `curve_check = false` is the legacy MSM/pairing mode. Callers must only
+<a href=#96 id=96 data-nosnippet>96</a>    // use it before the coordinated repair transition. Addition callers always
+<a href=#97 id=97 data-nosnippet>97</a>    // pass `curve_check = true`.
+<a href=#98 id=98 data-nosnippet>98</a>    </span><span class="kw">if </span>subgroup_check {
+<a href=#99 id=99 data-nosnippet>99</a>        <span class="comment">// NB: Subgroup checks
+<a href=#100 id=100 data-nosnippet>100</a>        //
+<a href=#101 id=101 data-nosnippet>101</a>        // Scalar multiplications, MSMs and pairings MUST perform a subgroup
+<a href=#102 id=102 data-nosnippet>102</a>        // check.
+<a href=#103 id=103 data-nosnippet>103</a>        //
+<a href=#104 id=104 data-nosnippet>104</a>        // Implementations SHOULD use the optimized subgroup check method:
+<a href=#105 id=105 data-nosnippet>105</a>        //
+<a href=#106 id=106 data-nosnippet>106</a>        // https://eips.ethereum.org/assets/eip-2537/fast_subgroup_checks
+<a href=#107 id=107 data-nosnippet>107</a>        //
+<a href=#108 id=108 data-nosnippet>108</a>        // On any input that fail the subgroup check, the precompile MUST return
+<a href=#109 id=109 data-nosnippet>109</a>        // an error.
+<a href=#110 id=110 data-nosnippet>110</a>        //
+<a href=#111 id=111 data-nosnippet>111</a>        // As endomorphism acceleration requires input on the correct subgroup,
+<a href=#112 id=112 data-nosnippet>112</a>        // implementers MAY use endomorphism acceleration.
+<a href=#113 id=113 data-nosnippet>113</a>        // SAFETY: `out` is initialized from canonical field elements and blst
+<a href=#114 id=114 data-nosnippet>114</a>        // only reads it for the subgroup predicate.
+<a href=#115 id=115 data-nosnippet>115</a>        </span><span class="kw">if unsafe </span>{ !blst_p2_affine_in_g2(<span class="kw-2">&amp;</span>out) } {
+<a href=#116 id=116 data-nosnippet>116</a>            <span class="kw">return </span><span class="prelude-val">Err</span>(<span class="string">"Element not in G2"</span>.to_string());
+<a href=#117 id=117 data-nosnippet>117</a>        }
+<a href=#118 id=118 data-nosnippet>118</a>    }
+<a href=#119 id=119 data-nosnippet>119</a>
+<a href=#120 id=120 data-nosnippet>120</a>    <span class="comment">// EIP-2537 addition accepts on-curve points without requiring subgroup
+<a href=#121 id=121 data-nosnippet>121</a>    // membership; callers select this mode with `subgroup_check = false`.
 <a href=#122 id=122 data-nosnippet>122</a>
-<a href=#123 id=123 data-nosnippet>123</a>    <span class="prelude-val">Ok</span>(out)
+<a href=#123 id=123 data-nosnippet>123</a>    </span><span class="prelude-val">Ok</span>(out)
 <a href=#124 id=124 data-nosnippet>124</a>}
 </code></pre></div></section></main></body></html>

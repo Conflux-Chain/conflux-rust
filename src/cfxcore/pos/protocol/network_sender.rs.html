@@ -2,7 +2,7 @@
 <a href=#2 id=2 data-nosnippet>2</a>// TreeGraph is free software and distributed under Apache License 2.0.
 <a href=#3 id=3 data-nosnippet>3</a>// See https://www.apache.org/licenses/LICENSE-2.0
 <a href=#4 id=4 data-nosnippet>4</a>
-<a href=#5 id=5 data-nosnippet>5</a></span><span class="kw">use </span>std::{mem::discriminant, sync::Arc};
+<a href=#5 id=5 data-nosnippet>5</a></span><span class="kw">use </span>std::sync::Arc;
 <a href=#6 id=6 data-nosnippet>6</a>
 <a href=#7 id=7 data-nosnippet>7</a><span class="kw">use </span>anyhow::format_err;
 <a href=#8 id=8 data-nosnippet>8</a><span class="kw">use </span>futures::channel::oneshot;
@@ -13,7 +13,7 @@
 <a href=#13 id=13 data-nosnippet>13</a><span class="kw">use crate</span>::{
 <a href=#14 id=14 data-nosnippet>14</a>    message::Message,
 <a href=#15 id=15 data-nosnippet>15</a>    pos::{
-<a href=#16 id=16 data-nosnippet>16</a>        consensus::network::ConsensusMsg,
+<a href=#16 id=16 data-nosnippet>16</a>        consensus::network::{ConsensusMsg, IncomingBlockRetrievalRequest},
 <a href=#17 id=17 data-nosnippet>17</a>        protocol::{
 <a href=#18 id=18 data-nosnippet>18</a>            request_manager::Request,
 <a href=#19 id=19 data-nosnippet>19</a>            sync_protocol::{HotStuffSynchronizationProtocol, RpcResponse},
@@ -125,23 +125,38 @@
 <a href=#125 id=125 data-nosnippet>125</a>    ) -&gt; anyhow::Result&lt;(), anyhow::Error&gt; {
 <a href=#126 id=126 data-nosnippet>126</a>        <span class="self">self</span>.protocol_handler
 <a href=#127 id=127 data-nosnippet>127</a>            .consensus_network_task
-<a href=#128 id=128 data-nosnippet>128</a>            .consensus_messages_tx
-<a href=#129 id=129 data-nosnippet>129</a>            .push((self_author, discriminant(<span class="kw-2">&amp;</span>msg)), (self_author, msg))
-<a href=#130 id=130 data-nosnippet>130</a>    }
-<a href=#131 id=131 data-nosnippet>131</a>
-<a href=#132 id=132 data-nosnippet>132</a>    <span class="doccomment">/// Send msg to peer
-<a href=#133 id=133 data-nosnippet>133</a>    </span><span class="kw">pub fn </span>send_message_with_peer_id(
-<a href=#134 id=134 data-nosnippet>134</a>        <span class="kw-2">&amp;</span><span class="self">self</span>, peer_id: <span class="kw-2">&amp;</span>NodeId, msg: <span class="kw-2">&amp;</span><span class="kw">dyn </span>Message,
-<a href=#135 id=135 data-nosnippet>135</a>    ) -&gt; anyhow::Result&lt;(), anyhow::Error&gt; {
-<a href=#136 id=136 data-nosnippet>136</a>        <span class="self">self</span>.network
-<a href=#137 id=137 data-nosnippet>137</a>            .with_context(
-<a href=#138 id=138 data-nosnippet>138</a>                <span class="self">self</span>.protocol_handler.clone(),
-<a href=#139 id=139 data-nosnippet>139</a>                HSB_PROTOCOL_ID,
-<a href=#140 id=140 data-nosnippet>140</a>                |io| msg.send(io, peer_id),
-<a href=#141 id=141 data-nosnippet>141</a>            )
-<a href=#142 id=142 data-nosnippet>142</a>            .map_err(|e| <span class="macro">format_err!</span>(<span class="string">"context failed: {:#}"</span>, e))<span class="question-mark">?
-<a href=#143 id=143 data-nosnippet>143</a>            </span>.map_err(|e| <span class="macro">format_err!</span>(<span class="string">"send message failed: {:#}"</span>, e))<span class="question-mark">?</span>;
+<a href=#128 id=128 data-nosnippet>128</a>            .consensus_inbox
+<a href=#129 id=129 data-nosnippet>129</a>            .enqueue_local(self_author, msg)<span class="question-mark">?</span>;
+<a href=#130 id=130 data-nosnippet>130</a>        <span class="prelude-val">Ok</span>(())
+<a href=#131 id=131 data-nosnippet>131</a>    }
+<a href=#132 id=132 data-nosnippet>132</a>
+<a href=#133 id=133 data-nosnippet>133</a>    <span class="kw">pub</span>(<span class="kw">crate</span>) <span class="kw">fn </span>reply_to_retrieval(
+<a href=#134 id=134 data-nosnippet>134</a>        <span class="kw-2">&amp;</span><span class="self">self</span>, request: <span class="kw-2">&amp;</span>IncomingBlockRetrievalRequest,
+<a href=#135 id=135 data-nosnippet>135</a>        response: consensus_types::block_retrieval::BlockRetrievalResponse,
+<a href=#136 id=136 data-nosnippet>136</a>    ) -&gt; anyhow::Result&lt;()&gt; {
+<a href=#137 id=137 data-nosnippet>137</a>        <span class="self">self</span>.network
+<a href=#138 id=138 data-nosnippet>138</a>            .with_context(
+<a href=#139 id=139 data-nosnippet>139</a>                <span class="self">self</span>.protocol_handler.clone(),
+<a href=#140 id=140 data-nosnippet>140</a>                HSB_PROTOCOL_ID,
+<a href=#141 id=141 data-nosnippet>141</a>                |io| request.respond(io, response),
+<a href=#142 id=142 data-nosnippet>142</a>            )
+<a href=#143 id=143 data-nosnippet>143</a>            .map_err(anyhow::Error::msg)<span class="question-mark">??</span>;
 <a href=#144 id=144 data-nosnippet>144</a>        <span class="prelude-val">Ok</span>(())
 <a href=#145 id=145 data-nosnippet>145</a>    }
-<a href=#146 id=146 data-nosnippet>146</a>}
+<a href=#146 id=146 data-nosnippet>146</a>
+<a href=#147 id=147 data-nosnippet>147</a>    <span class="doccomment">/// Send msg to peer
+<a href=#148 id=148 data-nosnippet>148</a>    </span><span class="kw">pub fn </span>send_message_with_peer_id(
+<a href=#149 id=149 data-nosnippet>149</a>        <span class="kw-2">&amp;</span><span class="self">self</span>, peer_id: <span class="kw-2">&amp;</span>NodeId, msg: <span class="kw-2">&amp;</span><span class="kw">dyn </span>Message,
+<a href=#150 id=150 data-nosnippet>150</a>    ) -&gt; anyhow::Result&lt;(), anyhow::Error&gt; {
+<a href=#151 id=151 data-nosnippet>151</a>        <span class="self">self</span>.network
+<a href=#152 id=152 data-nosnippet>152</a>            .with_context(
+<a href=#153 id=153 data-nosnippet>153</a>                <span class="self">self</span>.protocol_handler.clone(),
+<a href=#154 id=154 data-nosnippet>154</a>                HSB_PROTOCOL_ID,
+<a href=#155 id=155 data-nosnippet>155</a>                |io| msg.send(io, peer_id),
+<a href=#156 id=156 data-nosnippet>156</a>            )
+<a href=#157 id=157 data-nosnippet>157</a>            .map_err(|e| <span class="macro">format_err!</span>(<span class="string">"context failed: {:#}"</span>, e))<span class="question-mark">?
+<a href=#158 id=158 data-nosnippet>158</a>            </span>.map_err(|e| <span class="macro">format_err!</span>(<span class="string">"send message failed: {:#}"</span>, e))<span class="question-mark">?</span>;
+<a href=#159 id=159 data-nosnippet>159</a>        <span class="prelude-val">Ok</span>(())
+<a href=#160 id=160 data-nosnippet>160</a>    }
+<a href=#161 id=161 data-nosnippet>161</a>}
 </code></pre></div></section></main></body></html>

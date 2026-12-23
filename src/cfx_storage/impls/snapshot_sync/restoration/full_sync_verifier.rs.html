@@ -180,7 +180,7 @@
 <a href=#180 id=180 data-nosnippet>180</a>            maybe_right_proof,
 <a href=#181 id=181 data-nosnippet>181</a>            maybe_key_range_right_excl.as_ref().map(|v| <span class="kw-2">&amp;**</span>v),
 <a href=#182 id=182 data-nosnippet>182</a>            <span class="self">self</span>.merkle_root.clone(),
-<a href=#183 id=183 data-nosnippet>183</a>        );
+<a href=#183 id=183 data-nosnippet>183</a>        )<span class="question-mark">?</span>;
 <a href=#184 id=184 data-nosnippet>184</a>
 <a href=#185 id=185 data-nosnippet>185</a>        <span class="kw">let </span>chunk_rebuilder = chunk_verifier.restore(keys, <span class="kw-2">&amp;</span>values)<span class="question-mark">?</span>;
 <a href=#186 id=186 data-nosnippet>186</a>        <span class="kw">if </span>chunk_rebuilder.is_valid {

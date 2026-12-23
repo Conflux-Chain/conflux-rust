@@ -30,8 +30,8 @@
 <a href=#30 id=30 data-nosnippet>30</a>    <span class="comment">// NB: There is no subgroup check for the G2 addition precompile.
 <a href=#31 id=31 data-nosnippet>31</a>    //
 <a href=#32 id=32 data-nosnippet>32</a>    // So we set the subgroup checks here to `false`
-<a href=#33 id=33 data-nosnippet>33</a>    </span><span class="kw">let </span>a_aff = <span class="kw-2">&amp;</span>extract_g2_input(<span class="kw-2">&amp;</span>input[..G2_INPUT_ITEM_LENGTH], <span class="bool-val">false</span>)<span class="question-mark">?</span>;
-<a href=#34 id=34 data-nosnippet>34</a>    <span class="kw">let </span>b_aff = <span class="kw-2">&amp;</span>extract_g2_input(<span class="kw-2">&amp;</span>input[G2_INPUT_ITEM_LENGTH..], <span class="bool-val">false</span>)<span class="question-mark">?</span>;
+<a href=#33 id=33 data-nosnippet>33</a>    </span><span class="kw">let </span>a_aff = <span class="kw-2">&amp;</span>extract_g2_input(<span class="kw-2">&amp;</span>input[..G2_INPUT_ITEM_LENGTH], <span class="bool-val">false</span>, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
+<a href=#34 id=34 data-nosnippet>34</a>    <span class="kw">let </span>b_aff = <span class="kw-2">&amp;</span>extract_g2_input(<span class="kw-2">&amp;</span>input[G2_INPUT_ITEM_LENGTH..], <span class="bool-val">false</span>, <span class="bool-val">true</span>)<span class="question-mark">?</span>;
 <a href=#35 id=35 data-nosnippet>35</a>
 <a href=#36 id=36 data-nosnippet>36</a>    <span class="kw">let </span><span class="kw-2">mut </span>b = blst_p2::default();
 <a href=#37 id=37 data-nosnippet>37</a>    <span class="comment">// SAFETY: `b` and `b_aff` are blst values.

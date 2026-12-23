@@ -200,39 +200,41 @@
 <a href=#200 id=200 data-nosnippet>200</a>        delta_mpt::<span class="kw-2">*</span>,
 <a href=#201 id=201 data-nosnippet>201</a>        errors::{Error, <span class="prelude-ty">Result</span>},
 <a href=#202 id=202 data-nosnippet>202</a>        merkle_patricia_trie::{
-<a href=#203 id=203 data-nosnippet>203</a>            mpt_cursor::rlp_key_value_len, simple_mpt::<span class="kw-2">*</span>,
-<a href=#204 id=204 data-nosnippet>204</a>            trie_proof::TrieProofNode, CompressedPathRaw, KVInserter,
-<a href=#205 id=205 data-nosnippet>205</a>            MptKeyValue, TrieProof, VanillaChildrenTable,
-<a href=#206 id=206 data-nosnippet>206</a>        },
-<a href=#207 id=207 data-nosnippet>207</a>        node_merkle_proof::{NodeMerkleProof, StorageRootProof},
-<a href=#208 id=208 data-nosnippet>208</a>        proof_merger::StateProofMerger,
-<a href=#209 id=209 data-nosnippet>209</a>        recording_storage::RecordingStorage,
-<a href=#210 id=210 data-nosnippet>210</a>        snapshot_sync::{FullSyncVerifier, MptSlicer},
-<a href=#211 id=211 data-nosnippet>211</a>        state_proof::StateProof,
-<a href=#212 id=212 data-nosnippet>212</a>        storage_db::{
-<a href=#213 id=213 data-nosnippet>213</a>            kvdb_rocksdb::KvdbRocksdb,
-<a href=#214 id=214 data-nosnippet>214</a>            kvdb_sqlite::{KvdbSqlite, KvdbSqliteStatements},
-<a href=#215 id=215 data-nosnippet>215</a>            kvdb_sqlite_sharded::KvdbSqliteSharded,
-<a href=#216 id=216 data-nosnippet>216</a>            snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
-<a href=#217 id=217 data-nosnippet>217</a>            sqlite::SqliteConnection,
-<a href=#218 id=218 data-nosnippet>218</a>        },
-<a href=#219 id=219 data-nosnippet>219</a>    },
-<a href=#220 id=220 data-nosnippet>220</a>    replicated_state::ReplicatedState,
-<a href=#221 id=221 data-nosnippet>221</a>    state::{
-<a href=#222 id=222 data-nosnippet>222</a>        State <span class="kw">as </span>StorageState, StateTrait <span class="kw">as </span>StorageStateTrait,
-<a href=#223 id=223 data-nosnippet>223</a>        StateTraitExt <span class="kw">as </span>StorageStateTraitExt,
-<a href=#224 id=224 data-nosnippet>224</a>    },
-<a href=#225 id=225 data-nosnippet>225</a>    state_manager::{
-<a href=#226 id=226 data-nosnippet>226</a>        StateIndex, StateManager <span class="kw">as </span>StorageManager,
-<a href=#227 id=227 data-nosnippet>227</a>        StateManagerTrait <span class="kw">as </span>StorageManagerTrait,
-<a href=#228 id=228 data-nosnippet>228</a>    },
-<a href=#229 id=229 data-nosnippet>229</a>    storage_db::{KeyValueDbIterableTrait, KeyValueDbTrait},
-<a href=#230 id=230 data-nosnippet>230</a>};
-<a href=#231 id=231 data-nosnippet>231</a>
-<a href=#232 id=232 data-nosnippet>232</a><span class="attr">#[cfg(any(test, feature = <span class="string">"testonly_code"</span>))]
-<a href=#233 id=233 data-nosnippet>233</a></span><span class="kw">pub use </span><span class="self">self</span>::tests::new_state_manager_for_unit_test <span class="kw">as </span>new_storage_manager_for_testing;
-<a href=#234 id=234 data-nosnippet>234</a><span class="kw">use </span><span class="kw">crate</span>::impls::replicated_state;
-<a href=#235 id=235 data-nosnippet>235</a><span class="kw">use </span>cfx_internal_common::StateRootWithAuxInfo;
-<a href=#236 id=236 data-nosnippet>236</a><span class="kw">use </span>cfx_types::Space;
-<a href=#237 id=237 data-nosnippet>237</a><span class="kw">use </span>std::path::{Path, PathBuf};
+<a href=#203 id=203 data-nosnippet>203</a>            mpt_cursor::rlp_key_value_len,
+<a href=#204 id=204 data-nosnippet>204</a>            simple_mpt::<span class="kw-2">*</span>,
+<a href=#205 id=205 data-nosnippet>205</a>            trie_proof::{TrieProofKey, TrieProofNode},
+<a href=#206 id=206 data-nosnippet>206</a>            CompressedPathRaw, KVInserter, MptKeyValue, TrieProof,
+<a href=#207 id=207 data-nosnippet>207</a>            VanillaChildrenTable,
+<a href=#208 id=208 data-nosnippet>208</a>        },
+<a href=#209 id=209 data-nosnippet>209</a>        node_merkle_proof::{NodeMerkleProof, StorageRootProof},
+<a href=#210 id=210 data-nosnippet>210</a>        proof_merger::StateProofMerger,
+<a href=#211 id=211 data-nosnippet>211</a>        recording_storage::RecordingStorage,
+<a href=#212 id=212 data-nosnippet>212</a>        snapshot_sync::{FullSyncVerifier, MptSlicer},
+<a href=#213 id=213 data-nosnippet>213</a>        state_proof::StateProof,
+<a href=#214 id=214 data-nosnippet>214</a>        storage_db::{
+<a href=#215 id=215 data-nosnippet>215</a>            kvdb_rocksdb::KvdbRocksdb,
+<a href=#216 id=216 data-nosnippet>216</a>            kvdb_sqlite::{KvdbSqlite, KvdbSqliteStatements},
+<a href=#217 id=217 data-nosnippet>217</a>            kvdb_sqlite_sharded::KvdbSqliteSharded,
+<a href=#218 id=218 data-nosnippet>218</a>            snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
+<a href=#219 id=219 data-nosnippet>219</a>            sqlite::SqliteConnection,
+<a href=#220 id=220 data-nosnippet>220</a>        },
+<a href=#221 id=221 data-nosnippet>221</a>    },
+<a href=#222 id=222 data-nosnippet>222</a>    replicated_state::ReplicatedState,
+<a href=#223 id=223 data-nosnippet>223</a>    state::{
+<a href=#224 id=224 data-nosnippet>224</a>        State <span class="kw">as </span>StorageState, StateTrait <span class="kw">as </span>StorageStateTrait,
+<a href=#225 id=225 data-nosnippet>225</a>        StateTraitExt <span class="kw">as </span>StorageStateTraitExt,
+<a href=#226 id=226 data-nosnippet>226</a>    },
+<a href=#227 id=227 data-nosnippet>227</a>    state_manager::{
+<a href=#228 id=228 data-nosnippet>228</a>        StateIndex, StateManager <span class="kw">as </span>StorageManager,
+<a href=#229 id=229 data-nosnippet>229</a>        StateManagerTrait <span class="kw">as </span>StorageManagerTrait,
+<a href=#230 id=230 data-nosnippet>230</a>    },
+<a href=#231 id=231 data-nosnippet>231</a>    storage_db::{KeyValueDbIterableTrait, KeyValueDbTrait},
+<a href=#232 id=232 data-nosnippet>232</a>};
+<a href=#233 id=233 data-nosnippet>233</a>
+<a href=#234 id=234 data-nosnippet>234</a><span class="attr">#[cfg(any(test, feature = <span class="string">"testonly_code"</span>))]
+<a href=#235 id=235 data-nosnippet>235</a></span><span class="kw">pub use </span><span class="self">self</span>::tests::new_state_manager_for_unit_test <span class="kw">as </span>new_storage_manager_for_testing;
+<a href=#236 id=236 data-nosnippet>236</a><span class="kw">use </span><span class="kw">crate</span>::impls::replicated_state;
+<a href=#237 id=237 data-nosnippet>237</a><span class="kw">use </span>cfx_internal_common::StateRootWithAuxInfo;
+<a href=#238 id=238 data-nosnippet>238</a><span class="kw">use </span>cfx_types::Space;
+<a href=#239 id=239 data-nosnippet>239</a><span class="kw">use </span>std::path::{Path, PathBuf};
 </code></pre></div></section></main></body></html>
