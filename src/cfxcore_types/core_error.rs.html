@@ -42,124 +42,131 @@
 <a href=#42 id=42 data-nosnippet>42</a>    </span>InvalidPackedGasLimit(OutOfBounds&lt;U256&gt;),
 <a href=#43 id=43 data-nosnippet>43</a>    <span class="doccomment">/// Total rlp sizes of transactions in block is out of bound.
 <a href=#44 id=44 data-nosnippet>44</a>    </span>InvalidBlockSize(OutOfBounds&lt;u64&gt;),
-<a href=#45 id=45 data-nosnippet>45</a>    InvalidBasePrice(Mismatch&lt;SpaceMap&lt;U256&gt;&gt;),
-<a href=#46 id=46 data-nosnippet>46</a>    <span class="doccomment">/// Header timestamp in Unix seconds is earlier than its parent's.
-<a href=#47 id=47 data-nosnippet>47</a>    </span>InvalidTimestamp(OutOfBounds&lt;u64&gt;),
-<a href=#48 id=48 data-nosnippet>48</a>    <span class="doccomment">/// Timestamp header field is too far in future.
-<a href=#49 id=49 data-nosnippet>49</a>    </span>TemporarilyInvalid(OutOfBounds&lt;SystemTime&gt;),
-<a href=#50 id=50 data-nosnippet>50</a>    <span class="doccomment">/// Too many referees in a block
-<a href=#51 id=51 data-nosnippet>51</a>    </span>TooManyReferees(OutOfBounds&lt;usize&gt;),
-<a href=#52 id=52 data-nosnippet>52</a>    <span class="doccomment">/// Too long custom data in header
-<a href=#53 id=53 data-nosnippet>53</a>    </span>TooLongCustomInHeader(OutOfBounds&lt;usize&gt;),
-<a href=#54 id=54 data-nosnippet>54</a>    <span class="doccomment">/// Too many transactions from a particular address.
-<a href=#55 id=55 data-nosnippet>55</a>    </span>TooManyTransactions(Address),
-<a href=#56 id=56 data-nosnippet>56</a>    <span class="doccomment">/// Parent given is unknown.
-<a href=#57 id=57 data-nosnippet>57</a>    </span>UnknownParent(H256),
-<a href=#58 id=58 data-nosnippet>58</a>    <span class="doccomment">/// Duplicate parent or referee hashes exist.
-<a href=#59 id=59 data-nosnippet>59</a>    </span>DuplicateParentOrRefereeHashes(H256),
-<a href=#60 id=60 data-nosnippet>60</a>    <span class="doccomment">/// The value in `custom` does not match the specification.
-<a href=#61 id=61 data-nosnippet>61</a>    </span>InvalidCustom(Vec&lt;Bytes&gt;, Vec&lt;Bytes&gt;),
-<a href=#62 id=62 data-nosnippet>62</a>    <span class="doccomment">/// Should have a PoS reference but it's not set.
-<a href=#63 id=63 data-nosnippet>63</a>    </span>MissingPosReference,
-<a href=#64 id=64 data-nosnippet>64</a>    <span class="doccomment">/// Should not have a PoS reference but it's set.
-<a href=#65 id=65 data-nosnippet>65</a>    </span>UnexpectedPosReference,
-<a href=#66 id=66 data-nosnippet>66</a>    <span class="doccomment">/// Should have a base fee but it's not set.
-<a href=#67 id=67 data-nosnippet>67</a>    </span>MissingBaseFee,
-<a href=#68 id=68 data-nosnippet>68</a>    <span class="doccomment">/// Should not have a base fee but it's set.
-<a href=#69 id=69 data-nosnippet>69</a>    </span>UnexpectedBaseFee,
-<a href=#70 id=70 data-nosnippet>70</a>    <span class="doccomment">/// The PoS reference violates the validity rule (it should extend the PoS
-<a href=#71 id=71 data-nosnippet>71</a>    /// reference of the parent and referees).
-<a href=#72 id=72 data-nosnippet>72</a>    </span>InvalidPosReference,
-<a href=#73 id=73 data-nosnippet>73</a>}
-<a href=#74 id=74 data-nosnippet>74</a>
-<a href=#75 id=75 data-nosnippet>75</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>BlockError {
-<a href=#76 id=76 data-nosnippet>76</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter) -&gt; fmt::Result {
-<a href=#77 id=77 data-nosnippet>77</a>        <span class="kw">use </span><span class="self">self</span>::BlockError::<span class="kw-2">*</span>;
-<a href=#78 id=78 data-nosnippet>78</a>
-<a href=#79 id=79 data-nosnippet>79</a>        <span class="kw">let </span>msg = <span class="kw">match </span><span class="kw-2">*</span><span class="self">self </span>{
-<a href=#80 id=80 data-nosnippet>80</a>            InvalidHeight(<span class="kw-2">ref </span>mis) =&gt; <span class="macro">format!</span>(<span class="string">"Invalid block height: {}"</span>, mis),
-<a href=#81 id=81 data-nosnippet>81</a>            TooMuchGasUsed(<span class="kw-2">ref </span>oob) =&gt; {
-<a href=#82 id=82 data-nosnippet>82</a>                <span class="macro">format!</span>(<span class="string">"Block has too much gas used. {}"</span>, oob)
-<a href=#83 id=83 data-nosnippet>83</a>            }
-<a href=#84 id=84 data-nosnippet>84</a>            InvalidStateRoot(<span class="kw-2">ref </span>mis) =&gt; {
-<a href=#85 id=85 data-nosnippet>85</a>                <span class="macro">format!</span>(<span class="string">"Invalid state root in header: {}"</span>, mis)
+<a href=#45 id=45 data-nosnippet>45</a>    <span class="doccomment">/// Removing optional framing would bring the pre-fork size within the
+<a href=#46 id=46 data-nosnippet>46</a>    /// limit.
+<a href=#47 id=47 data-nosnippet>47</a>    </span>AmbiguousTransactionSize,
+<a href=#48 id=48 data-nosnippet>48</a>    InvalidBasePrice(Mismatch&lt;SpaceMap&lt;U256&gt;&gt;),
+<a href=#49 id=49 data-nosnippet>49</a>    <span class="doccomment">/// Header timestamp in Unix seconds is earlier than its parent's.
+<a href=#50 id=50 data-nosnippet>50</a>    </span>InvalidTimestamp(OutOfBounds&lt;u64&gt;),
+<a href=#51 id=51 data-nosnippet>51</a>    <span class="doccomment">/// Timestamp header field is too far in future.
+<a href=#52 id=52 data-nosnippet>52</a>    </span>TemporarilyInvalid(OutOfBounds&lt;SystemTime&gt;),
+<a href=#53 id=53 data-nosnippet>53</a>    <span class="doccomment">/// Too many referees in a block
+<a href=#54 id=54 data-nosnippet>54</a>    </span>TooManyReferees(OutOfBounds&lt;usize&gt;),
+<a href=#55 id=55 data-nosnippet>55</a>    <span class="doccomment">/// Too long custom data in header
+<a href=#56 id=56 data-nosnippet>56</a>    </span>TooLongCustomInHeader(OutOfBounds&lt;usize&gt;),
+<a href=#57 id=57 data-nosnippet>57</a>    <span class="doccomment">/// Too many transactions from a particular address.
+<a href=#58 id=58 data-nosnippet>58</a>    </span>TooManyTransactions(Address),
+<a href=#59 id=59 data-nosnippet>59</a>    <span class="doccomment">/// Parent given is unknown.
+<a href=#60 id=60 data-nosnippet>60</a>    </span>UnknownParent(H256),
+<a href=#61 id=61 data-nosnippet>61</a>    <span class="doccomment">/// Duplicate parent or referee hashes exist.
+<a href=#62 id=62 data-nosnippet>62</a>    </span>DuplicateParentOrRefereeHashes(H256),
+<a href=#63 id=63 data-nosnippet>63</a>    <span class="doccomment">/// The value in `custom` does not match the specification.
+<a href=#64 id=64 data-nosnippet>64</a>    </span>InvalidCustom(Vec&lt;Bytes&gt;, Vec&lt;Bytes&gt;),
+<a href=#65 id=65 data-nosnippet>65</a>    <span class="doccomment">/// Should have a PoS reference but it's not set.
+<a href=#66 id=66 data-nosnippet>66</a>    </span>MissingPosReference,
+<a href=#67 id=67 data-nosnippet>67</a>    <span class="doccomment">/// Should not have a PoS reference but it's set.
+<a href=#68 id=68 data-nosnippet>68</a>    </span>UnexpectedPosReference,
+<a href=#69 id=69 data-nosnippet>69</a>    <span class="doccomment">/// Should have a base fee but it's not set.
+<a href=#70 id=70 data-nosnippet>70</a>    </span>MissingBaseFee,
+<a href=#71 id=71 data-nosnippet>71</a>    <span class="doccomment">/// Should not have a base fee but it's set.
+<a href=#72 id=72 data-nosnippet>72</a>    </span>UnexpectedBaseFee,
+<a href=#73 id=73 data-nosnippet>73</a>    <span class="doccomment">/// The PoS reference violates the validity rule (it should extend the PoS
+<a href=#74 id=74 data-nosnippet>74</a>    /// reference of the parent and referees).
+<a href=#75 id=75 data-nosnippet>75</a>    </span>InvalidPosReference,
+<a href=#76 id=76 data-nosnippet>76</a>}
+<a href=#77 id=77 data-nosnippet>77</a>
+<a href=#78 id=78 data-nosnippet>78</a><span class="kw">impl </span>fmt::Display <span class="kw">for </span>BlockError {
+<a href=#79 id=79 data-nosnippet>79</a>    <span class="kw">fn </span>fmt(<span class="kw-2">&amp;</span><span class="self">self</span>, f: <span class="kw-2">&amp;mut </span>fmt::Formatter) -&gt; fmt::Result {
+<a href=#80 id=80 data-nosnippet>80</a>        <span class="kw">use </span><span class="self">self</span>::BlockError::<span class="kw-2">*</span>;
+<a href=#81 id=81 data-nosnippet>81</a>
+<a href=#82 id=82 data-nosnippet>82</a>        <span class="kw">let </span>msg = <span class="kw">match </span><span class="kw-2">*</span><span class="self">self </span>{
+<a href=#83 id=83 data-nosnippet>83</a>            InvalidHeight(<span class="kw-2">ref </span>mis) =&gt; <span class="macro">format!</span>(<span class="string">"Invalid block height: {}"</span>, mis),
+<a href=#84 id=84 data-nosnippet>84</a>            TooMuchGasUsed(<span class="kw-2">ref </span>oob) =&gt; {
+<a href=#85 id=85 data-nosnippet>85</a>                <span class="macro">format!</span>(<span class="string">"Block has too much gas used. {}"</span>, oob)
 <a href=#86 id=86 data-nosnippet>86</a>            }
-<a href=#87 id=87 data-nosnippet>87</a>            InvalidGasUsed(<span class="kw-2">ref </span>mis) =&gt; {
-<a href=#88 id=88 data-nosnippet>88</a>                <span class="macro">format!</span>(<span class="string">"Invalid gas used in header: {}"</span>, mis)
+<a href=#87 id=87 data-nosnippet>87</a>            InvalidStateRoot(<span class="kw-2">ref </span>mis) =&gt; {
+<a href=#88 id=88 data-nosnippet>88</a>                <span class="macro">format!</span>(<span class="string">"Invalid state root in header: {}"</span>, mis)
 <a href=#89 id=89 data-nosnippet>89</a>            }
-<a href=#90 id=90 data-nosnippet>90</a>            InvalidTransactionsRoot(<span class="kw-2">ref </span>mis) =&gt; {
-<a href=#91 id=91 data-nosnippet>91</a>                <span class="macro">format!</span>(<span class="string">"Invalid transactions root in header: {}"</span>, mis)
+<a href=#90 id=90 data-nosnippet>90</a>            InvalidGasUsed(<span class="kw-2">ref </span>mis) =&gt; {
+<a href=#91 id=91 data-nosnippet>91</a>                <span class="macro">format!</span>(<span class="string">"Invalid gas used in header: {}"</span>, mis)
 <a href=#92 id=92 data-nosnippet>92</a>            }
-<a href=#93 id=93 data-nosnippet>93</a>            DifficultyOutOfBounds(<span class="kw-2">ref </span>oob) =&gt; {
-<a href=#94 id=94 data-nosnippet>94</a>                <span class="macro">format!</span>(<span class="string">"Invalid block difficulty: {}"</span>, oob)
+<a href=#93 id=93 data-nosnippet>93</a>            InvalidTransactionsRoot(<span class="kw-2">ref </span>mis) =&gt; {
+<a href=#94 id=94 data-nosnippet>94</a>                <span class="macro">format!</span>(<span class="string">"Invalid transactions root in header: {}"</span>, mis)
 <a href=#95 id=95 data-nosnippet>95</a>            }
-<a href=#96 id=96 data-nosnippet>96</a>            InvalidDifficulty(<span class="kw-2">ref </span>oob) =&gt; {
+<a href=#96 id=96 data-nosnippet>96</a>            DifficultyOutOfBounds(<span class="kw-2">ref </span>oob) =&gt; {
 <a href=#97 id=97 data-nosnippet>97</a>                <span class="macro">format!</span>(<span class="string">"Invalid block difficulty: {}"</span>, oob)
 <a href=#98 id=98 data-nosnippet>98</a>            }
-<a href=#99 id=99 data-nosnippet>99</a>            InvalidProofOfWork(<span class="kw-2">ref </span>oob) =&gt; {
-<a href=#100 id=100 data-nosnippet>100</a>                <span class="macro">format!</span>(<span class="string">"Block has invalid PoW: {}"</span>, oob)
+<a href=#99 id=99 data-nosnippet>99</a>            InvalidDifficulty(<span class="kw-2">ref </span>oob) =&gt; {
+<a href=#100 id=100 data-nosnippet>100</a>                <span class="macro">format!</span>(<span class="string">"Invalid block difficulty: {}"</span>, oob)
 <a href=#101 id=101 data-nosnippet>101</a>            }
-<a href=#102 id=102 data-nosnippet>102</a>            InvalidNonce =&gt; {
-<a href=#103 id=103 data-nosnippet>103</a>                <span class="macro">format!</span>(<span class="string">"The high 128 bits of the block nonce are non-zero."</span>)
+<a href=#102 id=102 data-nosnippet>102</a>            InvalidProofOfWork(<span class="kw-2">ref </span>oob) =&gt; {
+<a href=#103 id=103 data-nosnippet>103</a>                <span class="macro">format!</span>(<span class="string">"Block has invalid PoW: {}"</span>, oob)
 <a href=#104 id=104 data-nosnippet>104</a>            }
-<a href=#105 id=105 data-nosnippet>105</a>            NonceExceeds64Bits =&gt; <span class="string">"The block nonce exceeds 64 bits."</span>.into(),
-<a href=#106 id=106 data-nosnippet>106</a>            InvalidGasLimit(<span class="kw-2">ref </span>oob) =&gt; <span class="macro">format!</span>(<span class="string">"Invalid gas limit: {}"</span>, oob),
-<a href=#107 id=107 data-nosnippet>107</a>            InvalidBasePrice(<span class="kw-2">ref </span>mis) =&gt; {
-<a href=#108 id=108 data-nosnippet>108</a>                <span class="macro">format!</span>(<span class="string">"Invalid base price: {:?}"</span>, mis)
-<a href=#109 id=109 data-nosnippet>109</a>            }
-<a href=#110 id=110 data-nosnippet>110</a>            InvalidPackedGasLimit(<span class="kw-2">ref </span>oob) =&gt; {
-<a href=#111 id=111 data-nosnippet>111</a>                <span class="macro">format!</span>(<span class="string">"Invalid packed gas limit: {}"</span>, oob)
+<a href=#105 id=105 data-nosnippet>105</a>            InvalidNonce =&gt; {
+<a href=#106 id=106 data-nosnippet>106</a>                <span class="macro">format!</span>(<span class="string">"The high 128 bits of the block nonce are non-zero."</span>)
+<a href=#107 id=107 data-nosnippet>107</a>            }
+<a href=#108 id=108 data-nosnippet>108</a>            NonceExceeds64Bits =&gt; <span class="string">"The block nonce exceeds 64 bits."</span>.into(),
+<a href=#109 id=109 data-nosnippet>109</a>            InvalidGasLimit(<span class="kw-2">ref </span>oob) =&gt; <span class="macro">format!</span>(<span class="string">"Invalid gas limit: {}"</span>, oob),
+<a href=#110 id=110 data-nosnippet>110</a>            InvalidBasePrice(<span class="kw-2">ref </span>mis) =&gt; {
+<a href=#111 id=111 data-nosnippet>111</a>                <span class="macro">format!</span>(<span class="string">"Invalid base price: {:?}"</span>, mis)
 <a href=#112 id=112 data-nosnippet>112</a>            }
-<a href=#113 id=113 data-nosnippet>113</a>            InvalidBlockSize(<span class="kw-2">ref </span>oob) =&gt; <span class="macro">format!</span>(<span class="string">"Invalid block size: {}"</span>, oob),
-<a href=#114 id=114 data-nosnippet>114</a>            InvalidTimestamp(<span class="kw-2">ref </span>oob) =&gt; {
-<a href=#115 id=115 data-nosnippet>115</a>                <span class="macro">format!</span>(<span class="string">"Invalid timestamp in header: {}"</span>, oob)
-<a href=#116 id=116 data-nosnippet>116</a>            }
-<a href=#117 id=117 data-nosnippet>117</a>            TemporarilyInvalid(<span class="kw-2">ref </span>oob) =&gt; {
-<a href=#118 id=118 data-nosnippet>118</a>                <span class="kw">let </span>oob =
-<a href=#119 id=119 data-nosnippet>119</a>                    oob.map(|st| st.elapsed().unwrap_or_default().as_secs());
-<a href=#120 id=120 data-nosnippet>120</a>                <span class="macro">format!</span>(<span class="string">"Future timestamp in header: {}"</span>, oob)
-<a href=#121 id=121 data-nosnippet>121</a>            }
-<a href=#122 id=122 data-nosnippet>122</a>            UnknownParent(<span class="kw-2">ref </span>hash) =&gt; <span class="macro">format!</span>(<span class="string">"Unknown parent: {}"</span>, hash),
-<a href=#123 id=123 data-nosnippet>123</a>            TooManyReferees(<span class="kw-2">ref </span>num) =&gt; <span class="macro">format!</span>(<span class="string">"Too many referees: {}"</span>, num),
-<a href=#124 id=124 data-nosnippet>124</a>            TooLongCustomInHeader(<span class="kw-2">ref </span>num) =&gt; {
-<a href=#125 id=125 data-nosnippet>125</a>                <span class="macro">format!</span>(<span class="string">"Too long custom data in block header: {}"</span>, num)
-<a href=#126 id=126 data-nosnippet>126</a>            }
-<a href=#127 id=127 data-nosnippet>127</a>            TooManyTransactions(<span class="kw-2">ref </span>address) =&gt; {
-<a href=#128 id=128 data-nosnippet>128</a>                <span class="macro">format!</span>(<span class="string">"Too many transactions from: {}"</span>, address)
-<a href=#129 id=129 data-nosnippet>129</a>            }
-<a href=#130 id=130 data-nosnippet>130</a>            DuplicateParentOrRefereeHashes(<span class="kw-2">ref </span>hash) =&gt; {
-<a href=#131 id=131 data-nosnippet>131</a>                <span class="macro">format!</span>(<span class="string">"Duplicate parent or referee hashes: {}"</span>, hash)
-<a href=#132 id=132 data-nosnippet>132</a>            }
-<a href=#133 id=133 data-nosnippet>133</a>            InvalidCustom(<span class="kw-2">ref </span>header_custom, <span class="kw-2">ref </span>expected_custom_prefix) =&gt; {
-<a href=#134 id=134 data-nosnippet>134</a>                <span class="macro">format!</span>(
-<a href=#135 id=135 data-nosnippet>135</a>                    <span class="string">"Invalid custom in header: expect prefix {:?}, get {:?}"</span>,
-<a href=#136 id=136 data-nosnippet>136</a>                    expected_custom_prefix, header_custom
-<a href=#137 id=137 data-nosnippet>137</a>                )
-<a href=#138 id=138 data-nosnippet>138</a>            }
-<a href=#139 id=139 data-nosnippet>139</a>            MissingPosReference =&gt; <span class="string">"Missing PoS reference"</span>.into(),
-<a href=#140 id=140 data-nosnippet>140</a>            UnexpectedPosReference =&gt; <span class="string">"Should not have PoS reference"</span>.into(),
-<a href=#141 id=141 data-nosnippet>141</a>            MissingBaseFee =&gt; <span class="string">"Missing base fee"</span>.into(),
-<a href=#142 id=142 data-nosnippet>142</a>            UnexpectedBaseFee =&gt; <span class="string">"Should not have base fee"</span>.into(),
-<a href=#143 id=143 data-nosnippet>143</a>            InvalidPosReference =&gt; <span class="string">"The PoS reference is invalid"</span>.into(),
-<a href=#144 id=144 data-nosnippet>144</a>        };
-<a href=#145 id=145 data-nosnippet>145</a>
-<a href=#146 id=146 data-nosnippet>146</a>        f.write_fmt(<span class="macro">format_args!</span>(<span class="string">"Block error ({})"</span>, msg))
-<a href=#147 id=147 data-nosnippet>147</a>    }
-<a href=#148 id=148 data-nosnippet>148</a>}
-<a href=#149 id=149 data-nosnippet>149</a>
-<a href=#150 id=150 data-nosnippet>150</a><span class="kw">impl </span>error::Error <span class="kw">for </span>BlockError {
-<a href=#151 id=151 data-nosnippet>151</a>    <span class="kw">fn </span>description(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str { <span class="string">"Block error" </span>}
-<a href=#152 id=152 data-nosnippet>152</a>}
-<a href=#153 id=153 data-nosnippet>153</a>
-<a href=#154 id=154 data-nosnippet>154</a><span class="attr">#[derive(Error, Debug)]
-<a href=#155 id=155 data-nosnippet>155</a></span><span class="kw">pub enum </span>CoreError {
-<a href=#156 id=156 data-nosnippet>156</a>    <span class="attr">#[error(transparent)]
-<a href=#157 id=157 data-nosnippet>157</a>    </span>Block(<span class="attr">#[from] </span>BlockError),
-<a href=#158 id=158 data-nosnippet>158</a>    <span class="attr">#[error(transparent)]
-<a href=#159 id=159 data-nosnippet>159</a>    </span>Transaction(<span class="attr">#[from] </span>TransactionError),
-<a href=#160 id=160 data-nosnippet>160</a>    <span class="attr">#[error(transparent)]
-<a href=#161 id=161 data-nosnippet>161</a>    </span>Filter(<span class="attr">#[from] </span>FilterError),
-<a href=#162 id=162 data-nosnippet>162</a>    <span class="attr">#[error(<span class="string">"PoW hash is invalid or out of date."</span>)]
-<a href=#163 id=163 data-nosnippet>163</a>    </span>PowHashInvalid,
-<a href=#164 id=164 data-nosnippet>164</a>}
+<a href=#113 id=113 data-nosnippet>113</a>            InvalidPackedGasLimit(<span class="kw-2">ref </span>oob) =&gt; {
+<a href=#114 id=114 data-nosnippet>114</a>                <span class="macro">format!</span>(<span class="string">"Invalid packed gas limit: {}"</span>, oob)
+<a href=#115 id=115 data-nosnippet>115</a>            }
+<a href=#116 id=116 data-nosnippet>116</a>            InvalidBlockSize(<span class="kw-2">ref </span>oob) =&gt; <span class="macro">format!</span>(<span class="string">"Invalid block size: {}"</span>, oob),
+<a href=#117 id=117 data-nosnippet>117</a>            AmbiguousTransactionSize =&gt; {
+<a href=#118 id=118 data-nosnippet>118</a>                <span class="string">"Pre-fork transaction size depends on the received encoding"
+<a href=#119 id=119 data-nosnippet>119</a>                    </span>.into()
+<a href=#120 id=120 data-nosnippet>120</a>            }
+<a href=#121 id=121 data-nosnippet>121</a>            InvalidTimestamp(<span class="kw-2">ref </span>oob) =&gt; {
+<a href=#122 id=122 data-nosnippet>122</a>                <span class="macro">format!</span>(<span class="string">"Invalid timestamp in header: {}"</span>, oob)
+<a href=#123 id=123 data-nosnippet>123</a>            }
+<a href=#124 id=124 data-nosnippet>124</a>            TemporarilyInvalid(<span class="kw-2">ref </span>oob) =&gt; {
+<a href=#125 id=125 data-nosnippet>125</a>                <span class="kw">let </span>oob =
+<a href=#126 id=126 data-nosnippet>126</a>                    oob.map(|st| st.elapsed().unwrap_or_default().as_secs());
+<a href=#127 id=127 data-nosnippet>127</a>                <span class="macro">format!</span>(<span class="string">"Future timestamp in header: {}"</span>, oob)
+<a href=#128 id=128 data-nosnippet>128</a>            }
+<a href=#129 id=129 data-nosnippet>129</a>            UnknownParent(<span class="kw-2">ref </span>hash) =&gt; <span class="macro">format!</span>(<span class="string">"Unknown parent: {}"</span>, hash),
+<a href=#130 id=130 data-nosnippet>130</a>            TooManyReferees(<span class="kw-2">ref </span>num) =&gt; <span class="macro">format!</span>(<span class="string">"Too many referees: {}"</span>, num),
+<a href=#131 id=131 data-nosnippet>131</a>            TooLongCustomInHeader(<span class="kw-2">ref </span>num) =&gt; {
+<a href=#132 id=132 data-nosnippet>132</a>                <span class="macro">format!</span>(<span class="string">"Too long custom data in block header: {}"</span>, num)
+<a href=#133 id=133 data-nosnippet>133</a>            }
+<a href=#134 id=134 data-nosnippet>134</a>            TooManyTransactions(<span class="kw-2">ref </span>address) =&gt; {
+<a href=#135 id=135 data-nosnippet>135</a>                <span class="macro">format!</span>(<span class="string">"Too many transactions from: {}"</span>, address)
+<a href=#136 id=136 data-nosnippet>136</a>            }
+<a href=#137 id=137 data-nosnippet>137</a>            DuplicateParentOrRefereeHashes(<span class="kw-2">ref </span>hash) =&gt; {
+<a href=#138 id=138 data-nosnippet>138</a>                <span class="macro">format!</span>(<span class="string">"Duplicate parent or referee hashes: {}"</span>, hash)
+<a href=#139 id=139 data-nosnippet>139</a>            }
+<a href=#140 id=140 data-nosnippet>140</a>            InvalidCustom(<span class="kw-2">ref </span>header_custom, <span class="kw-2">ref </span>expected_custom_prefix) =&gt; {
+<a href=#141 id=141 data-nosnippet>141</a>                <span class="macro">format!</span>(
+<a href=#142 id=142 data-nosnippet>142</a>                    <span class="string">"Invalid custom in header: expect prefix {:?}, get {:?}"</span>,
+<a href=#143 id=143 data-nosnippet>143</a>                    expected_custom_prefix, header_custom
+<a href=#144 id=144 data-nosnippet>144</a>                )
+<a href=#145 id=145 data-nosnippet>145</a>            }
+<a href=#146 id=146 data-nosnippet>146</a>            MissingPosReference =&gt; <span class="string">"Missing PoS reference"</span>.into(),
+<a href=#147 id=147 data-nosnippet>147</a>            UnexpectedPosReference =&gt; <span class="string">"Should not have PoS reference"</span>.into(),
+<a href=#148 id=148 data-nosnippet>148</a>            MissingBaseFee =&gt; <span class="string">"Missing base fee"</span>.into(),
+<a href=#149 id=149 data-nosnippet>149</a>            UnexpectedBaseFee =&gt; <span class="string">"Should not have base fee"</span>.into(),
+<a href=#150 id=150 data-nosnippet>150</a>            InvalidPosReference =&gt; <span class="string">"The PoS reference is invalid"</span>.into(),
+<a href=#151 id=151 data-nosnippet>151</a>        };
+<a href=#152 id=152 data-nosnippet>152</a>
+<a href=#153 id=153 data-nosnippet>153</a>        f.write_fmt(<span class="macro">format_args!</span>(<span class="string">"Block error ({})"</span>, msg))
+<a href=#154 id=154 data-nosnippet>154</a>    }
+<a href=#155 id=155 data-nosnippet>155</a>}
+<a href=#156 id=156 data-nosnippet>156</a>
+<a href=#157 id=157 data-nosnippet>157</a><span class="kw">impl </span>error::Error <span class="kw">for </span>BlockError {
+<a href=#158 id=158 data-nosnippet>158</a>    <span class="kw">fn </span>description(<span class="kw-2">&amp;</span><span class="self">self</span>) -&gt; <span class="kw-2">&amp;</span>str { <span class="string">"Block error" </span>}
+<a href=#159 id=159 data-nosnippet>159</a>}
+<a href=#160 id=160 data-nosnippet>160</a>
+<a href=#161 id=161 data-nosnippet>161</a><span class="attr">#[derive(Error, Debug)]
+<a href=#162 id=162 data-nosnippet>162</a></span><span class="kw">pub enum </span>CoreError {
+<a href=#163 id=163 data-nosnippet>163</a>    <span class="attr">#[error(transparent)]
+<a href=#164 id=164 data-nosnippet>164</a>    </span>Block(<span class="attr">#[from] </span>BlockError),
+<a href=#165 id=165 data-nosnippet>165</a>    <span class="attr">#[error(transparent)]
+<a href=#166 id=166 data-nosnippet>166</a>    </span>Transaction(<span class="attr">#[from] </span>TransactionError),
+<a href=#167 id=167 data-nosnippet>167</a>    <span class="attr">#[error(transparent)]
+<a href=#168 id=168 data-nosnippet>168</a>    </span>Filter(<span class="attr">#[from] </span>FilterError),
+<a href=#169 id=169 data-nosnippet>169</a>    <span class="attr">#[error(<span class="string">"PoW hash is invalid or out of date."</span>)]
+<a href=#170 id=170 data-nosnippet>170</a>    </span>PowHashInvalid,
+<a href=#171 id=171 data-nosnippet>171</a>}
 </code></pre></div></section></main></body></html>

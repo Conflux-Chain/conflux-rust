@@ -528,51 +528,56 @@
 <a href=#528 id=528 data-nosnippet>528</a>    ) {
 <a href=#529 id=529 data-nosnippet>529</a>        <span class="kw">let </span><span class="kw-2">mut </span>values = Vec::new();
 <a href=#530 id=530 data-nosnippet>530</a>        <span class="kw">for </span>(<span class="kw">_</span>, transaction) <span class="kw">in </span>transactions {
-<a href=#531 id=531 data-nosnippet>531</a>            <span class="kw">let </span>tx_hash = transaction.hash();
-<a href=#532 id=532 data-nosnippet>532</a>            <span class="kw">let </span>short_id = CompactBlock::to_u32(
-<a href=#533 id=533 data-nosnippet>533</a>                tx_hash[<span class="number">28</span>],
-<a href=#534 id=534 data-nosnippet>534</a>                tx_hash[<span class="number">29</span>],
-<a href=#535 id=535 data-nosnippet>535</a>                tx_hash[<span class="number">30</span>],
-<a href=#536 id=536 data-nosnippet>536</a>                tx_hash[<span class="number">31</span>],
-<a href=#537 id=537 data-nosnippet>537</a>            );
-<a href=#538 id=538 data-nosnippet>538</a>            <span class="self">self</span>.inner
-<a href=#539 id=539 data-nosnippet>539</a>                .tx_hashes_map
-<a href=#540 id=540 data-nosnippet>540</a>                .entry(short_id)
-<a href=#541 id=541 data-nosnippet>541</a>                .and_modify(|s| {
-<a href=#542 id=542 data-nosnippet>542</a>                    s.insert(tx_hash.clone());
-<a href=#543 id=543 data-nosnippet>543</a>                })
-<a href=#544 id=544 data-nosnippet>544</a>                .or_insert_with(|| {
-<a href=#545 id=545 data-nosnippet>545</a>                    <span class="kw">let </span><span class="kw-2">mut </span>set = HashSet::new();
-<a href=#546 id=546 data-nosnippet>546</a>                    set.insert(tx_hash.clone());
-<a href=#547 id=547 data-nosnippet>547</a>                    set
-<a href=#548 id=548 data-nosnippet>548</a>                }); <span class="comment">//if occupied, append, else, insert.
-<a href=#549 id=549 data-nosnippet>549</a>            </span><span class="self">self</span>.inner
-<a href=#550 id=550 data-nosnippet>550</a>                .tx_map
-<a href=#551 id=551 data-nosnippet>551</a>                .insert(tx_hash.clone(), transaction.clone());
-<a href=#552 id=552 data-nosnippet>552</a>            values.push(tx_hash);
-<a href=#553 id=553 data-nosnippet>553</a>        }
-<a href=#554 id=554 data-nosnippet>554</a>
-<a href=#555 id=555 data-nosnippet>555</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(remove_values) = <span class="self">self</span>.inner.time_window.append_entry(values)
-<a href=#556 id=556 data-nosnippet>556</a>        {
-<a href=#557 id=557 data-nosnippet>557</a>            <span class="kw">for </span>tx_hash <span class="kw">in </span><span class="kw-2">&amp;</span>remove_values {
-<a href=#558 id=558 data-nosnippet>558</a>                <span class="kw">let </span>key = CompactBlock::to_u32(
-<a href=#559 id=559 data-nosnippet>559</a>                    tx_hash[<span class="number">28</span>],
-<a href=#560 id=560 data-nosnippet>560</a>                    tx_hash[<span class="number">29</span>],
-<a href=#561 id=561 data-nosnippet>561</a>                    tx_hash[<span class="number">30</span>],
-<a href=#562 id=562 data-nosnippet>562</a>                    tx_hash[<span class="number">31</span>],
-<a href=#563 id=563 data-nosnippet>563</a>                );
-<a href=#564 id=564 data-nosnippet>564</a>
-<a href=#565 id=565 data-nosnippet>565</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(set) = <span class="self">self</span>.inner.tx_hashes_map.get_mut(<span class="kw-2">&amp;</span>key) {
-<a href=#566 id=566 data-nosnippet>566</a>                    <span class="comment">// if there is a value asscicated with the key
-<a href=#567 id=567 data-nosnippet>567</a>                    </span><span class="kw">if </span>set.len() == <span class="number">1 </span>{
-<a href=#568 id=568 data-nosnippet>568</a>                        <span class="self">self</span>.inner.tx_hashes_map.remove(<span class="kw-2">&amp;</span>key);
-<a href=#569 id=569 data-nosnippet>569</a>                    } <span class="kw">else </span>{
-<a href=#570 id=570 data-nosnippet>570</a>                        set.remove(tx_hash);
-<a href=#571 id=571 data-nosnippet>571</a>                    }
-<a href=#572 id=572 data-nosnippet>572</a>                    <span class="self">self</span>.inner.tx_map.remove(tx_hash);
-<a href=#573 id=573 data-nosnippet>573</a>                }
-<a href=#574 id=574 data-nosnippet>574</a>            }
-<a href=#575 id=575 data-nosnippet>575</a>        }
-<a href=#576 id=576 data-nosnippet>576</a>    }
-<a href=#577 id=577 data-nosnippet>577</a>}
+<a href=#531 id=531 data-nosnippet>531</a>            <span class="comment">// A replacement body must not inherit an inflated pre-fork size
+<a href=#532 id=532 data-nosnippet>532</a>            // from a previous copy of the same transaction.
+<a href=#533 id=533 data-nosnippet>533</a>            </span><span class="kw">if </span>transaction.removable_rlp_framing() &gt; <span class="number">0 </span>{
+<a href=#534 id=534 data-nosnippet>534</a>                <span class="kw">continue</span>;
+<a href=#535 id=535 data-nosnippet>535</a>            }
+<a href=#536 id=536 data-nosnippet>536</a>            <span class="kw">let </span>tx_hash = transaction.hash();
+<a href=#537 id=537 data-nosnippet>537</a>            <span class="kw">let </span>short_id = CompactBlock::to_u32(
+<a href=#538 id=538 data-nosnippet>538</a>                tx_hash[<span class="number">28</span>],
+<a href=#539 id=539 data-nosnippet>539</a>                tx_hash[<span class="number">29</span>],
+<a href=#540 id=540 data-nosnippet>540</a>                tx_hash[<span class="number">30</span>],
+<a href=#541 id=541 data-nosnippet>541</a>                tx_hash[<span class="number">31</span>],
+<a href=#542 id=542 data-nosnippet>542</a>            );
+<a href=#543 id=543 data-nosnippet>543</a>            <span class="self">self</span>.inner
+<a href=#544 id=544 data-nosnippet>544</a>                .tx_hashes_map
+<a href=#545 id=545 data-nosnippet>545</a>                .entry(short_id)
+<a href=#546 id=546 data-nosnippet>546</a>                .and_modify(|s| {
+<a href=#547 id=547 data-nosnippet>547</a>                    s.insert(tx_hash.clone());
+<a href=#548 id=548 data-nosnippet>548</a>                })
+<a href=#549 id=549 data-nosnippet>549</a>                .or_insert_with(|| {
+<a href=#550 id=550 data-nosnippet>550</a>                    <span class="kw">let </span><span class="kw-2">mut </span>set = HashSet::new();
+<a href=#551 id=551 data-nosnippet>551</a>                    set.insert(tx_hash.clone());
+<a href=#552 id=552 data-nosnippet>552</a>                    set
+<a href=#553 id=553 data-nosnippet>553</a>                }); <span class="comment">//if occupied, append, else, insert.
+<a href=#554 id=554 data-nosnippet>554</a>            </span><span class="self">self</span>.inner
+<a href=#555 id=555 data-nosnippet>555</a>                .tx_map
+<a href=#556 id=556 data-nosnippet>556</a>                .insert(tx_hash.clone(), transaction.clone());
+<a href=#557 id=557 data-nosnippet>557</a>            values.push(tx_hash);
+<a href=#558 id=558 data-nosnippet>558</a>        }
+<a href=#559 id=559 data-nosnippet>559</a>
+<a href=#560 id=560 data-nosnippet>560</a>        <span class="kw">if let </span><span class="prelude-val">Some</span>(remove_values) = <span class="self">self</span>.inner.time_window.append_entry(values)
+<a href=#561 id=561 data-nosnippet>561</a>        {
+<a href=#562 id=562 data-nosnippet>562</a>            <span class="kw">for </span>tx_hash <span class="kw">in </span><span class="kw-2">&amp;</span>remove_values {
+<a href=#563 id=563 data-nosnippet>563</a>                <span class="kw">let </span>key = CompactBlock::to_u32(
+<a href=#564 id=564 data-nosnippet>564</a>                    tx_hash[<span class="number">28</span>],
+<a href=#565 id=565 data-nosnippet>565</a>                    tx_hash[<span class="number">29</span>],
+<a href=#566 id=566 data-nosnippet>566</a>                    tx_hash[<span class="number">30</span>],
+<a href=#567 id=567 data-nosnippet>567</a>                    tx_hash[<span class="number">31</span>],
+<a href=#568 id=568 data-nosnippet>568</a>                );
+<a href=#569 id=569 data-nosnippet>569</a>
+<a href=#570 id=570 data-nosnippet>570</a>                <span class="kw">if let </span><span class="prelude-val">Some</span>(set) = <span class="self">self</span>.inner.tx_hashes_map.get_mut(<span class="kw-2">&amp;</span>key) {
+<a href=#571 id=571 data-nosnippet>571</a>                    <span class="comment">// if there is a value asscicated with the key
+<a href=#572 id=572 data-nosnippet>572</a>                    </span><span class="kw">if </span>set.len() == <span class="number">1 </span>{
+<a href=#573 id=573 data-nosnippet>573</a>                        <span class="self">self</span>.inner.tx_hashes_map.remove(<span class="kw-2">&amp;</span>key);
+<a href=#574 id=574 data-nosnippet>574</a>                    } <span class="kw">else </span>{
+<a href=#575 id=575 data-nosnippet>575</a>                        set.remove(tx_hash);
+<a href=#576 id=576 data-nosnippet>576</a>                    }
+<a href=#577 id=577 data-nosnippet>577</a>                    <span class="self">self</span>.inner.tx_map.remove(tx_hash);
+<a href=#578 id=578 data-nosnippet>578</a>                }
+<a href=#579 id=579 data-nosnippet>579</a>            }
+<a href=#580 id=580 data-nosnippet>580</a>        }
+<a href=#581 id=581 data-nosnippet>581</a>    }
+<a href=#582 id=582 data-nosnippet>582</a>}
 </code></pre></div></section></main></body></html>

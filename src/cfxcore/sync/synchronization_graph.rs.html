@@ -1882,15 +1882,15 @@
 <a href=#1882 id=1882 data-nosnippet>1882</a>                <span class="self">self</span>.consensus.best_chain_id(),
 <a href=#1883 id=1883 data-nosnippet>1883</a>            );
 <a href=#1884 id=1884 data-nosnippet>1884</a>            <span class="kw">match </span>r {
-<a href=#1885 id=1885 data-nosnippet>1885</a>                <span class="prelude-val">Err</span>(Error::Block(BlockError::InvalidTransactionsRoot(e))) =&gt; {
-<a href=#1886 id=1886 data-nosnippet>1886</a>                    <span class="macro">warn!</span>(<span class="string">"BlockTransactionRoot not match! inserted_block={:?} err={:?}"</span>, block, e);
-<a href=#1887 id=1887 data-nosnippet>1887</a>                    <span class="comment">// If the transaction root does not match, it might be
-<a href=#1888 id=1888 data-nosnippet>1888</a>                    // caused by receiving wrong
-<a href=#1889 id=1889 data-nosnippet>1889</a>                    // transactions because of conflicting ShortId in
-<a href=#1890 id=1890 data-nosnippet>1890</a>                    // CompactBlock, or caused by
-<a href=#1891 id=1891 data-nosnippet>1891</a>                    // adversaries. In either case, we should request the block
-<a href=#1892 id=1892 data-nosnippet>1892</a>                    // again, and the received block body is
-<a href=#1893 id=1893 data-nosnippet>1893</a>                    // discarded.
+<a href=#1885 id=1885 data-nosnippet>1885</a>                <span class="prelude-val">Err</span>(
+<a href=#1886 id=1886 data-nosnippet>1886</a>                    e @ Error::Block(
+<a href=#1887 id=1887 data-nosnippet>1887</a>                        BlockError::InvalidTransactionsRoot(<span class="kw">_</span>)
+<a href=#1888 id=1888 data-nosnippet>1888</a>                        | BlockError::AmbiguousTransactionSize,
+<a href=#1889 id=1889 data-nosnippet>1889</a>                    ),
+<a href=#1890 id=1890 data-nosnippet>1890</a>                ) =&gt; {
+<a href=#1891 id=1891 data-nosnippet>1891</a>                    <span class="macro">warn!</span>(<span class="string">"Discarding block body for {:?}: {:?}"</span>, hash, e);
+<a href=#1892 id=1892 data-nosnippet>1892</a>                    <span class="comment">// A different body or reconstruction can validate against
+<a href=#1893 id=1893 data-nosnippet>1893</a>                    // this header. Leave it eligible for another request.
 <a href=#1894 id=1894 data-nosnippet>1894</a>                    </span>inner.arena[me].block_ready = <span class="bool-val">false</span>;
 <a href=#1895 id=1895 data-nosnippet>1895</a>                    <span class="kw">return </span>BlockInsertionResult::RequestAgain;
 <a href=#1896 id=1896 data-nosnippet>1896</a>                }
