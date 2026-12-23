@@ -36,14 +36,19 @@ impl TransactionValidator {
             TransactionPayload::Dispute(_) => {
                 pos_state.validate_dispute_simple(&sender, auth_pk)
             }
-            TransactionPayload::Register(_)
+            // Legacy variants preserve BCS indices. Proposers add staking
+            // transactions directly from Core Space events.
+            TransactionPayload::_LegacyWriteSet
+            | TransactionPayload::_LegacyScript
+            | TransactionPayload::_LegacyModule
+            | TransactionPayload::_LegacyScriptFunction
+            | TransactionPayload::Register(_)
             | TransactionPayload::Retire(_)
             | TransactionPayload::UpdateVotingPower(_) => {
                 return Some(
                     DiscardedVMStatus::PAYLOAD_NOT_ALLOWED_VIA_MEMPOOL,
                 );
             }
-            _ => None,
         };
         if result.is_some() {
             return result;
@@ -61,5 +66,43 @@ impl TransactionValidator {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diem_crypto::Uniform;
+    use diem_types::{
+        account_address::AccountAddress, chain_id::ChainId,
+        transaction::RawTransaction, validator_config::ConsensusPrivateKey,
+    };
+
+    #[test]
+    fn rejects_legacy_payloads() {
+        let validator = TransactionValidator::new();
+        let state = PosState::new_empty();
+        let key = ConsensusPrivateKey::generate_for_testing();
+
+        for payload in [
+            TransactionPayload::_LegacyWriteSet,
+            TransactionPayload::_LegacyScript,
+            TransactionPayload::_LegacyModule,
+            TransactionPayload::_LegacyScriptFunction,
+        ] {
+            let raw = RawTransaction::new(
+                AccountAddress::ZERO,
+                payload,
+                u64::MAX,
+                ChainId::test(),
+            );
+            let tx = raw.sign(&key).unwrap().into_inner();
+            assert_eq!(
+                validator.validate_transaction(&tx, &state),
+                Some(DiscardedVMStatus::PAYLOAD_NOT_ALLOWED_VIA_MEMPOOL),
+                "{:?}",
+                tx.payload(),
+            );
+        }
     }
 }

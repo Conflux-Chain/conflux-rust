@@ -43,7 +43,6 @@ GET_BLOCK_HEADERS = 0x05
 GET_BLOCK_HEADERS_RESPONSE = 0x06
 GET_BLOCK_BODIES = 0x07
 GET_BLOCK_BODIES_RESPONSE = 0x08
-NEW_BLOCK = 0x09
 GET_TERMINAL_BLOCK_HASHES_RESPONSE = 0x0a
 GET_TERMINAL_BLOCK_HASHES = 0x0b
 GET_BLOCKS = 0x0c
@@ -365,23 +364,6 @@ class BlockBodies(rlp.Serializable):
     ]
 
 
-class NewBlock(rlp.Serializable):
-    def __init__(self, block):
-        self.block = block
-
-    @classmethod
-    def serializable(cls, obj):
-            return True
-
-    @classmethod
-    def serialize(cls, obj):
-        return Block.serialize(obj.block)
-
-    @classmethod
-    def deserialize(cls, serial):
-        return cls(block=Block.deserialize(serial))
-
-
 class TerminalBlockHashes(rlp.Serializable):
     fields = [
         ("reqid", big_endian_int),
@@ -478,7 +460,6 @@ msg_id_dict = {
     BlockHeaders: GET_BLOCK_HEADERS_RESPONSE,
     GetBlockBodies: GET_BLOCK_BODIES,
     BlockBodies: GET_BLOCK_BODIES_RESPONSE,
-    NewBlock: NEW_BLOCK,
     TerminalBlockHashes: GET_TERMINAL_BLOCK_HASHES_RESPONSE,
     GetTerminalBlockHashes: GET_TERMINAL_BLOCK_HASHES,
     GetBlocks: GET_BLOCKS,

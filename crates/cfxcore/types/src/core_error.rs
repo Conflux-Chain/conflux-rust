@@ -34,6 +34,8 @@ pub enum BlockError {
     InvalidProofOfWork(OutOfBounds<H256>),
     /// After hn_fix, nonces with non-zero high 128-bit are no longer allowed.
     InvalidNonce,
+    /// The block nonce exceeds 64 bits at or after its transition height.
+    NonceExceeds64Bits,
     /// Gas limit header field is invalid.
     InvalidGasLimit(OutOfBounds<U256>),
     /// Total gas limits of transactions in block is out of bound.
@@ -41,8 +43,8 @@ pub enum BlockError {
     /// Total rlp sizes of transactions in block is out of bound.
     InvalidBlockSize(OutOfBounds<u64>),
     InvalidBasePrice(Mismatch<SpaceMap<U256>>),
-    /// Timestamp header field is invalid.
-    InvalidTimestamp(OutOfBounds<SystemTime>),
+    /// Header timestamp in Unix seconds is earlier than its parent's.
+    InvalidTimestamp(OutOfBounds<u64>),
     /// Timestamp header field is too far in future.
     TemporarilyInvalid(OutOfBounds<SystemTime>),
     /// Too many referees in a block
@@ -100,6 +102,7 @@ impl fmt::Display for BlockError {
             InvalidNonce => {
                 format!("The high 128 bits of the block nonce are non-zero.")
             }
+            NonceExceeds64Bits => "The block nonce exceeds 64 bits.".into(),
             InvalidGasLimit(ref oob) => format!("Invalid gas limit: {}", oob),
             InvalidBasePrice(ref mis) => {
                 format!("Invalid base price: {:?}", mis)
@@ -109,8 +112,6 @@ impl fmt::Display for BlockError {
             }
             InvalidBlockSize(ref oob) => format!("Invalid block size: {}", oob),
             InvalidTimestamp(ref oob) => {
-                let oob =
-                    oob.map(|st| st.elapsed().unwrap_or_default().as_secs());
                 format!("Invalid timestamp in header: {}", oob)
             }
             TemporarilyInvalid(ref oob) => {

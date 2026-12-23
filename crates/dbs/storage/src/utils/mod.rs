@@ -9,31 +9,16 @@ pub mod tuple;
 pub mod guarded_value;
 pub mod wrap;
 
-// TODO: add comments and unit tests
+/// Returns the exclusive upper bound for keys starting with `key_prefix`.
+///
+/// Trailing `0xff` bytes are truncated after incrementing the preceding byte,
+/// so `[key_prefix, upper_bound)` matches only keys with `key_prefix`.
+/// Returns `None` if `key_prefix` is empty or all `0xff`.
 pub fn to_key_prefix_iter_upper_bound(key_prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut upper_bound_excl_value = key_prefix.to_vec();
-    if upper_bound_excl_value.len() == 0 {
-        None
-    } else {
-        let mut carry = 1;
-        let len = upper_bound_excl_value.len();
-        for i in 0..len {
-            if upper_bound_excl_value[len - 1 - i] == 255 {
-                upper_bound_excl_value[len - 1 - i] = 0;
-            } else {
-                upper_bound_excl_value[len - 1 - i] += 1;
-                carry = 0;
-                break;
-            }
-        }
-        // all bytes in lower_bound_incl are 255, which means no upper bound
-        // is needed.
-        if carry == 1 {
-            None
-        } else {
-            Some(upper_bound_excl_value)
-        }
-    }
+    let last = key_prefix.iter().rposition(|&byte| byte != u8::MAX)?;
+    let mut upper_bound = key_prefix[..=last].to_vec();
+    upper_bound[last] += 1;
+    Some(upper_bound)
 }
 
 pub mod access_mode {
@@ -113,3 +98,28 @@ use crate::Result;
 use cfx_internal_common::StateRootWithAuxInfo;
 use rlp::{Decodable, Encodable, Rlp};
 use std::cell::UnsafeCell;
+
+#[cfg(test)]
+mod tests {
+    use super::to_key_prefix_iter_upper_bound;
+
+    #[test]
+    fn computes_prefix_upper_bound() {
+        assert_eq!(to_key_prefix_iter_upper_bound(&[]), None);
+        assert_eq!(to_key_prefix_iter_upper_bound(&[0xff, 0xff]), None);
+        assert_eq!(
+            to_key_prefix_iter_upper_bound(&[0x12, 0x34]).as_deref(),
+            Some(&[0x12, 0x35][..]),
+        );
+        assert_eq!(
+            to_key_prefix_iter_upper_bound(&[0x12, 0xff, 0x34]).as_deref(),
+            Some(&[0x12, 0xff, 0x35][..]),
+        );
+        // Truncate trailing 0xff so shorter keys like [0x13] are excluded.
+        let upper =
+            to_key_prefix_iter_upper_bound(&[0x12, 0xff, 0xff]).unwrap();
+        assert_eq!(upper, vec![0x13]);
+        assert!([0x12, 0xff, 0xff, 0xff].as_slice() < upper.as_slice());
+        assert!([0x13].as_slice() >= upper.as_slice());
+    }
+}

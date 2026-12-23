@@ -193,13 +193,6 @@ pub mod msg_sender {
                 "network_connection_data_counter",
                 "get_block_header_chain_counter"
             );
-        static ref NEW_BLOCK_METER: Arc<dyn Meter> =
-            register_meter_with_group("network_connection_data", "new_block");
-        static ref NEW_BLOCK_COUNTER: Arc<dyn Meter> =
-            register_meter_with_group(
-                "network_connection_data_counter",
-                "new_block_counter"
-            );
         static ref NEW_BLOCK_HASHES_METER: Arc<dyn Meter> =
             register_meter_with_group(
                 "network_connection_data",
@@ -331,10 +324,6 @@ pub mod msg_sender {
             msgid::GET_BLOCK_HEADER_CHAIN => {
                 GET_BLOCK_HEADER_CHAIN_METER.mark(size);
                 GET_BLOCK_HEADER_CHAIN_COUNTER.mark(1);
-            }
-            msgid::NEW_BLOCK => {
-                NEW_BLOCK_METER.mark(size);
-                NEW_BLOCK_COUNTER.mark(1);
             }
             msgid::NEW_BLOCK_HASHES => {
                 NEW_BLOCK_HASHES_METER.mark(size);

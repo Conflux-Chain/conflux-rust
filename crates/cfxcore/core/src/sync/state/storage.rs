@@ -372,6 +372,17 @@ impl Chunk {
         let mut values = Vec::new();
         let mut chunk_size = 0;
         while let Some((key, value)) = kvs.next()? {
+            // Older clients could persist deletion markers in full snapshots.
+            // Mark the entire chunk unavailable so the peer can retry
+            // elsewhere.
+            if value.is_empty() {
+                warn!(
+                    "Refusing to serve snapshot {:?} chunk with an empty value",
+                    snapshot_epoch_id
+                );
+                return Ok(None);
+            }
+
             chunk_size += rlp_key_value_len(key.len() as u16, value.len());
             if chunk_size > max_chunk_size {
                 let msg =
@@ -396,9 +407,44 @@ impl Chunk {
 
 #[cfg(test)]
 mod tests {
-    use super::RangedManifest;
-    use cfx_storage::TrieProof;
+    use super::{Chunk, ChunkKey, RangedManifest};
+    use cfx_storage::{
+        new_storage_manager_for_testing,
+        storage_db::{SnapshotDbManagerTrait, SnapshotDbWriteableTrait},
+        TrieProof,
+    };
     use cfx_types::H256;
+
+    #[test]
+    fn refuse_to_serve_stored_deletion_marker() -> Result<(), super::Error> {
+        let manager = new_storage_manager_for_testing();
+        let storage = manager.get_storage_manager();
+        let db = storage.get_snapshot_manager().get_snapshot_db_manager();
+        let epoch = H256::from_low_u64_be(1);
+        let root = H256::default();
+        let mut snapshot =
+            db.new_temp_snapshot_for_full_sync(&epoch, &root, 1)?;
+        snapshot.put_kv(&[1; 20], &[0])?;
+        snapshot.put_kv(&[2; 20], &[])?;
+        drop(snapshot);
+        drop(db.finalize_full_sync_snapshot(
+            &epoch,
+            &root,
+            &storage.snapshot_info_map_by_epoch,
+        )?);
+
+        let mut range = ChunkKey {
+            lower_bound_incl: None,
+            upper_bound_excl: Some(vec![2; 20]),
+        };
+        let chunk = Chunk::load(&epoch, &range, &manager, 1024)?.unwrap();
+        assert_eq!(chunk.keys, vec![vec![1; 20]]);
+        assert_eq!(chunk.values, vec![vec![0]]);
+
+        range.upper_bound_excl = None;
+        assert!(Chunk::load(&epoch, &range, &manager, 1024)?.is_none());
+        Ok(())
+    }
 
     fn manifest(boundaries: Vec<Vec<u8>>) -> RangedManifest {
         let chunk_boundary_proofs =

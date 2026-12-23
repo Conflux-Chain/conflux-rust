@@ -1164,7 +1164,7 @@ impl ConsensusGraphInner {
         let blame_bound = if let Some(bound) = blame_bound {
             bound
         } else {
-            u32::max_value()
+            u32::MAX
         };
         let mut total_blame_count = 0 as u64;
         let mut queue = VecDeque::new();
@@ -1596,6 +1596,18 @@ impl ConsensusGraphInner {
         referees.push(me)
     }
 
+    fn inactive_dependency_count(
+        &self, parent: usize, referees: &[usize],
+    ) -> usize {
+        let inactive_parent =
+            parent != NULL && !self.arena[parent].data.activated;
+        usize::from(inactive_parent)
+            + referees
+                .iter()
+                .filter(|&&index| !self.arena[index].data.activated)
+                .count()
+    }
+
     /// Try to insert an outside era block, return it's sequence number. If both
     /// it's parent and referees are empty, we will not insert it into
     /// `arena`.
@@ -1622,12 +1634,8 @@ impl ConsensusGraphInner {
             return (sn, NULL);
         }
 
-        let mut inactive_dependency_cnt = 0;
-        for referee in &referees {
-            if !self.arena[*referee].data.activated {
-                inactive_dependency_cnt += 1;
-            }
-        }
+        let inactive_dependency_cnt =
+            self.inactive_dependency_count(parent, &referees);
 
         // actually, we only need these fields: `parent`, `referees`,
         // `children`, `referrers`, `era_block`
@@ -1786,17 +1794,8 @@ impl ConsensusGraphInner {
             }
         }
 
-        let mut inactive_dependency_cnt =
-            if parent != NULL && !self.arena[parent].data.activated {
-                1
-            } else {
-                0
-            };
-        for referee in &referees {
-            if !self.arena[*referee].data.activated {
-                inactive_dependency_cnt += 1;
-            }
-        }
+        let inactive_dependency_cnt =
+            self.inactive_dependency_count(parent, &referees);
 
         let my_height = block_header.height();
         let sn = self.get_next_sequence_number();

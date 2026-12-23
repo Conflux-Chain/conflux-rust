@@ -167,6 +167,9 @@ pub trait Context {
 
     fn is_warm_account(&self, account: Address) -> bool;
 
+    /// Record a delegation access already charged by a skipped eSpace call.
+    fn warm_skipped_call_delegation(&self, authority: &Address) -> Result<()>;
+
     fn is_warm_storage_entry(&self, key: &H256) -> Result<bool>;
 
     fn trace_step(&mut self, interpreter: &dyn InterpreterInfo) {

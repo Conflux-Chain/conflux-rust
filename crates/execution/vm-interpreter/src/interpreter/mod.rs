@@ -887,6 +887,7 @@ impl<Cost: CostType, const CANCUN: bool> Interpreter<Cost, CANCUN> {
                     && context.depth() < context.spec().max_depth
                     && valid_code_address;
                 if !can_call {
+                    context.warm_skipped_call_delegation(&code_address)?;
                     self.stack.push(U256::zero());
                     return Ok(InstructionResult::UnusedGas(call_gas));
                 }
