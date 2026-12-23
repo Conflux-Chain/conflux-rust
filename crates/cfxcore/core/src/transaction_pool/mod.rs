@@ -42,7 +42,7 @@ use metrics::{MeterTimer, RwLockExtensions};
 use parking_lot::{Mutex, RwLock};
 use primitives::{
     block::BlockHeight,
-    block_header::{compute_next_price, compute_next_price_tuple},
+    block_header::{compute_next_price, compute_next_prices},
     Account, SignedTransaction, Transaction, TransactionWithSignature,
 };
 use state_provider::StateProvider;
@@ -153,7 +153,8 @@ impl TxPoolConfig {
             tx_gas,
             min_tx_price.into(),
             min_tx_price.into(),
-        );
+        )
+        .expect("a u64 minimum price and its adjustment fit in U256");
 
         // check transaction gas price
         if tx_gas_price < minimum_price {
@@ -831,13 +832,13 @@ impl TransactionPool {
 
         let min_base_price = params.min_base_price();
 
-        let base_price = SpaceMap::zip4(
+        let base_price = compute_next_prices(
             gas_target,
             gas_used,
             parent_base_price,
             min_base_price,
         )
-        .map_all(compute_next_price_tuple);
+        .ok_or("Base price exceeds 256 bits")?;
 
         for space in [Space::Native, Space::Ethereum] {
             if base_price[space] > min_gas_price[space] {

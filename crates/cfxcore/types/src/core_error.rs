@@ -46,6 +46,7 @@ pub enum BlockError {
     /// limit.
     AmbiguousTransactionSize,
     InvalidBasePrice(Mismatch<SpaceMap<U256>>),
+    BasePriceOverflow,
     /// Header timestamp in Unix seconds is earlier than its parent's.
     InvalidTimestamp(OutOfBounds<u64>),
     /// Timestamp header field is too far in future.
@@ -107,6 +108,7 @@ impl fmt::Display for BlockError {
             }
             NonceExceeds64Bits => "The block nonce exceeds 64 bits.".into(),
             InvalidGasLimit(ref oob) => format!("Invalid gas limit: {}", oob),
+            BasePriceOverflow => "Base price exceeds 256 bits.".into(),
             InvalidBasePrice(ref mis) => {
                 format!("Invalid base price: {:?}", mis)
             }
