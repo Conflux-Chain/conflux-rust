@@ -124,6 +124,7 @@ build_config! {
         (log_conf, (Option<String>), None)
         (log_file, (Option<String>), None)
         (max_block_size_in_bytes, (usize), MAX_BLOCK_SIZE_IN_BYTES)
+        (tx_rlp_size_transition_height, (Option<u64>), None)
         (evm_transaction_block_ratio,(u64),EVM_TRANSACTION_BLOCK_RATIO)
         (evm_transaction_gas_ratio,(u64),EVM_TRANSACTION_GAS_RATIO)
         (metrics_enabled, (bool), false)
@@ -1576,6 +1577,8 @@ impl Configuration {
         if let Some(x) = self.raw_conf.hn_fix_transition_height {
             params.transition_heights.cip_hn_fix = x;
         }
+        params.transition_heights.tx_rlp_size =
+            self.raw_conf.tx_rlp_size_transition_height;
 
         params.max_difficulty_guard = self.raw_conf.max_difficulty_guard;
         params.max_finalize_confirmation_guard =
@@ -1648,6 +1651,20 @@ mod tests {
     use cfx_addr::Network;
 
     use crate::configuration::parse_config_address_string;
+
+    #[test]
+    fn tx_rlp_size_transition_requires_an_explicit_height() {
+        let mut config = super::Configuration::default();
+        super::CIP112_TRANSITION_HEIGHT.get_or_init(|| u64::MAX);
+        config.raw_conf.default_transition_time = Some(0);
+        config.raw_conf.cip172_transition_height = Some(1);
+        for height in [None, Some(0), Some(42)] {
+            config.raw_conf.tx_rlp_size_transition_height = height;
+            let mut params = cfx_executor::spec::CommonParams::default();
+            config.set_cips(&mut params);
+            assert_eq!(params.transition_heights.tx_rlp_size, height);
+        }
+    }
 
     #[test]
     fn test_config_address_string() {

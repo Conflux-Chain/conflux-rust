@@ -179,6 +179,9 @@ pub struct TransitionsEpochHeight {
     /// CIP-176: Merge Storage Keys of Repeated Addresses in an Access List
     pub cip176: BlockHeight,
     pub cip_hn_fix: BlockHeight,
+    /// Count the standard block-item size of each transaction from this
+    /// height. None until a network schedules the change.
+    pub tx_rlp_size: Option<BlockHeight>,
     pub warm_skipped_call_delegation: Option<BlockHeight>,
     /// Correct CIP-107 storage collateral refunds at an explicit epoch.
     pub cip107_refund_fix: Option<BlockHeight>,

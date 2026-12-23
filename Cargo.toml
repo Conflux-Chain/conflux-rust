@@ -256,6 +256,7 @@ atom = "0.3"
 # alloy & revm
 alloy-sol-types = "1.4.1"
 alloy-primitives = "1.4.1"
+alloy-rlp = "0.3"
 alloy-rpc-types = "2.0.5"
 alloy-rpc-types-trace = "2.0.5"
 revm = { version = "33.1.0", default-features = false }
