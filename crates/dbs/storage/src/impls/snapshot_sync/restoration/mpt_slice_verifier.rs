@@ -26,7 +26,8 @@ pub struct SliceMptRebuilder {
 
 #[derive(PartialEq, Eq, Hash)]
 pub struct BoundarySubtreeIndex {
-    pub parent_node: MerkleHash,
+    // Identical subtrees at different paths share a Merkle hash.
+    pub parent_path: CompressedPathRaw,
     pub child_index: u8,
 }
 
@@ -297,9 +298,7 @@ impl SnapshotMptTraitRw for SliceMptRebuilder {
                         } else {
                             self.boundary_subtree_total_size.insert(
                                 BoundarySubtreeIndex {
-                                    parent_node: boundary_node
-                                        .get_merkle()
-                                        .clone(),
+                                    parent_path: path.as_ref().into(),
                                     child_index,
                                 },
                                 *subtree_size,
