@@ -124,7 +124,7 @@ build_config! {
         (log_conf, (Option<String>), None)
         (log_file, (Option<String>), None)
         (max_block_size_in_bytes, (usize), MAX_BLOCK_SIZE_IN_BYTES)
-        (tx_rlp_size_transition_height, (Option<u64>), None)
+        (tx_rlp_size_transition_height, (Option<u64>), Some(164_436_100))
         (evm_transaction_block_ratio,(u64),EVM_TRANSACTION_BLOCK_RATIO)
         (evm_transaction_gas_ratio,(u64),EVM_TRANSACTION_GAS_RATIO)
         (metrics_enabled, (bool), false)
@@ -199,7 +199,7 @@ build_config! {
         (c2_fix_transition_height, (Option<u64>), Some(118580000))
         // V3.0
         (eoa_code_transition_height, (Option<u64>), Some(129680000))
-        (bls12_curve_check_transition_height, (Option<u64>), None)
+        (bls12_curve_check_transition_height, (Option<u64>), Some(164_436_100))
         (cip151_transition_height, (Option<u64>), None)
         (cip645_transition_height, (Option<u64>), None)
         (cip145_fix_transition_height, (Option<u64>), None)
@@ -222,9 +222,9 @@ build_config! {
         (max_difficulty_guard, (Option<U256>), Some(U256::from(30_000_000_000_000u64)))
         (max_finalize_confirmation_guard, (Option<u64>), Some(600))
 
-        // Unscheduled consensus upgrades.
-        (warm_skipped_call_delegation_transition_height, (Option<u64>), None)
-        (cip107_refund_fix_transition_height, (Option<u64>), None)
+        // V3.3
+        (warm_skipped_call_delegation_transition_height, (Option<u64>), Some(164_436_100))
+        (cip107_refund_fix_transition_height, (Option<u64>), Some(164_436_100))
 
         // Mining section.
         (mining_author, (Option<String>), None)
@@ -422,7 +422,7 @@ build_config! {
         // 6 months with 30s rounds
         (pos_cip156_dispute_locked_views, (u64), 6 * 30 * 24 * 60 * 2)
         (pos_cip173_transition_view, (u64), 3749400)
-        (pos_out_queue_fix_transition_view, (u64), u64::MAX)
+        (pos_out_queue_fix_transition_view, (u64), 4_121_400)
         (dev_pos_private_key_encryption_password, (Option<String>), None)
         (pos_started_as_voter, (bool), true)
 
@@ -1668,15 +1668,13 @@ mod tests {
             PosStateConfigTrait, POS_STATE_CONFIG,
         };
 
-        let mut conf = super::Configuration::from_file(concat!(
+        let conf = super::Configuration::from_file(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../run/hydra.toml"
         ))
         .expect("mainnet configuration");
-        assert_eq!(conf.raw_conf.pos_out_queue_fix_transition_view, u64::MAX);
-
-        let view = conf.raw_conf.pos_cip173_transition_view + 100;
-        conf.raw_conf.pos_out_queue_fix_transition_view = view;
+        let view = 4_121_400;
+        assert_eq!(conf.raw_conf.pos_out_queue_fix_transition_view, view);
         POS_STATE_CONFIG.set(conf.pos_state_config()).unwrap();
         let cip136 = conf.raw_conf.pos_cip136_transition_view;
         assert_eq!(POS_STATE_CONFIG.out_queue_locked_views(cip136), 1440);
