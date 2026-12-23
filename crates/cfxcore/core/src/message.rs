@@ -13,7 +13,7 @@ use rlp::{Decodable, Rlp};
 use crate::sync::msg_sender::metric_message;
 use network::{
     node_table::NodeId, parse_msg_id_leb128_2_bytes_at_most,
-    service::ProtocolVersion, ProtocolId,
+    service::ProtocolVersion, ProtocolId, SessionId,
 };
 pub use network::{
     throttling::THROTTLING_SERVICE, Error as NetworkError, NetworkContext,
@@ -88,6 +88,13 @@ pub trait Message:
         &self, io: &dyn NetworkContext, node_id: &NodeId,
         throttling_disabled: bool,
     ) -> Result<(), NetworkError> {
+        self.send_with_options(io, node_id, None, throttling_disabled)
+    }
+
+    fn send_with_options(
+        &self, io: &dyn NetworkContext, node_id: &NodeId,
+        session: Option<&SessionId>, throttling_disabled: bool,
+    ) -> Result<(), NetworkError> {
         if !throttling_disabled && self.is_size_sensitive() {
             if let Err(e) = THROTTLING_SERVICE.read().check_throttling() {
                 debug!("Throttling failure: {:?}", e);
@@ -100,6 +107,7 @@ pub trait Message:
 
         if let Err(e) = io.send(
             node_id,
+            session,
             msg,
             self.version_introduced(),
             self.version_valid_till(),

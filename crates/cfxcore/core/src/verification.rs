@@ -18,7 +18,7 @@ use cfx_executor::{
 use cfx_parameters::{block::*, consensus_internal::ELASTICITY_MULTIPLIER};
 use cfx_storage::{
     into_simple_mpt_key, make_simple_mpt, simple_mpt_merkle_root,
-    simple_mpt_proof, SimpleMpt, TrieProof,
+    simple_mpt_proof, SimpleMpt, TrieProof, TrieProofKey::SimpleMptIndex,
 };
 use cfx_types::{
     address_util::AddressUtil, AllChainID, BigEndianHash, Space, SpaceMap,
@@ -40,6 +40,10 @@ use rlp_derive::{RlpDecodable, RlpEncodable};
 use serde_derive::{Deserialize, Serialize};
 use std::{collections::HashSet, convert::TryInto, sync::Arc};
 use unexpected::{Mismatch, OutOfBounds};
+
+pub(crate) fn latest_acceptable_timestamp(now: u64) -> u64 {
+    now.saturating_add(ACCEPTABLE_TIME_DRIFT)
+}
 
 #[derive(Clone)]
 pub struct VerificationConfig {
@@ -178,7 +182,10 @@ pub fn is_valid_tx_inclusion_proof(
     block_tx_root: MerkleHash, tx_index_in_block: usize,
     num_txs_in_block: usize, tx_hash: H256, proof: &TrieProof,
 ) -> bool {
-    let key = &into_simple_mpt_key(tx_index_in_block, num_txs_in_block);
+    let key = SimpleMptIndex {
+        index: tx_index_in_block,
+        num_keys: num_txs_in_block,
+    };
     proof.is_valid_kv(key, Some(tx_hash.as_bytes()), &block_tx_root)
 }
 
@@ -196,7 +203,10 @@ pub fn is_valid_receipt_inclusion_proof(
 ) -> bool {
     // get block receipts root from block index trie (proof)
     // traversing along `key` also means we're validating the proof
-    let key = &into_simple_mpt_key(block_index_in_epoch, num_blocks_in_epoch);
+    let key = SimpleMptIndex {
+        index: block_index_in_epoch,
+        num_keys: num_blocks_in_epoch,
+    };
 
     let block_receipts_root_bytes =
         match block_index_proof.get_value(key, &verified_epoch_receipts_root) {
@@ -221,7 +231,10 @@ pub fn is_valid_receipt_inclusion_proof(
     };
 
     // validate receipt in the block receipts trie
-    let key = &into_simple_mpt_key(tx_index_in_block, num_txs_in_block);
+    let key = SimpleMptIndex {
+        index: tx_index_in_block,
+        num_keys: num_txs_in_block,
+    };
 
     block_receipt_proof.is_valid_kv(
         key,
@@ -354,7 +367,7 @@ impl VerificationConfig {
     pub fn validate_header_timestamp(
         &self, header: &BlockHeader, now: u64,
     ) -> Result<(), SyncError> {
-        let invalid_threshold = now + VALID_TIME_DRIFT;
+        let invalid_threshold = now.saturating_add(VALID_TIME_DRIFT);
         if header.timestamp() > invalid_threshold {
             warn!("block {} has incorrect timestamp", header.hash());
             return Err(SyncError::InvalidTimestamp.into());

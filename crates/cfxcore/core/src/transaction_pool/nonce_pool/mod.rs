@@ -91,7 +91,11 @@ impl TxWithReadyInfo {
             }
         }
 
-        let next_gas_price = Self::compute_next_price(*x.gas_price());
+        let next_gas_price = Self::compute_next_price(*x.gas_price()).ok_or(
+            TransactionPoolError::HigherGasPriceNeeded {
+                expected: U256::MAX,
+            },
+        )?;
         if self.gas_price() >= &next_gas_price {
             Ok("higher gas price")
         } else {
@@ -102,12 +106,13 @@ impl TxWithReadyInfo {
     }
 
     #[inline]
-    fn compute_next_price(price: U256) -> U256 {
-        if price < 100.into() {
-            price + 1
+    fn compute_next_price(price: U256) -> Option<U256> {
+        let bump = if price < 100.into() {
+            1.into()
         } else {
-            price + (price / 100) * 2
-        }
+            (price / 100) * 2
+        };
+        price.checked_add(bump)
     }
 
     pub fn cal_tx_cost(
@@ -621,6 +626,31 @@ mod nonce_pool_test {
                 + U256::from(10000)
                 + U256::from(5000 / 2) * *DRIPS_PER_STORAGE_COLLATERAL_UNIT
         );
+    }
+
+    #[test]
+    fn test_replacement_price_overflow() {
+        let me = Random.generate().unwrap();
+        let tx = |price| {
+            new_test_tx_with_ready_info(
+                &me,
+                0.into(),
+                50000.into(),
+                price,
+                0.into(),
+                0,
+                false,
+            )
+        };
+        let existing = tx(U256::MAX - 1);
+        let replacement = tx(U256::MAX);
+        assert_eq!(
+            replacement.should_replace(&existing, false),
+            Err(TransactionPoolError::HigherGasPriceNeeded {
+                expected: U256::MAX,
+            })
+        );
+        assert!(replacement.should_replace(&existing, true).is_ok());
     }
 
     #[test]
