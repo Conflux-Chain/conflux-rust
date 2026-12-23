@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-parity-trace-types"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "cfx-bytes",
  "cfx-internal-common",
@@ -1659,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-cfx-types"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "bls-signatures",
  "cfx-addr",
@@ -1690,7 +1690,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-eth-types"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "alloy-rpc-types",
  "alloy-rpc-types-trace",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-primitives"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "rustc-hex",
  "serde",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-rpc-utils"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types",
@@ -1799,7 +1799,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-tasks"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "auto_impl",
  "dyn-clone",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "cfx-util-macros"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 
 [[package]]
 name = "cfx-vm-interpreter"
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "cfxcore"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "alloy-rpc-types-trace",
  "anyhow",
@@ -1989,14 +1989,14 @@ dependencies = [
 
 [[package]]
 name = "cfxcore-errors"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "cfxcore-pow"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "cfx-parameters",
  "cfx-types",
@@ -2012,7 +2012,7 @@ dependencies = [
 
 [[package]]
 name = "cfxcore-types"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "cfx-bytes",
  "cfx-execute-helper",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "geth-tracer"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "alloy-primitives",
  "alloy-primitives-wrapper",
@@ -6522,7 +6522,7 @@ dependencies = [
 
 [[package]]
 name = "serde-utils"
-version = "3.1.1-net8888"
+version = "3.3.0-net8888"
 dependencies = [
  "alloy-primitives",
  "cfx-types",
