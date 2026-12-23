@@ -124,7 +124,7 @@ build_config! {
         (log_conf, (Option<String>), None)
         (log_file, (Option<String>), None)
         (max_block_size_in_bytes, (usize), MAX_BLOCK_SIZE_IN_BYTES)
-        (tx_rlp_size_transition_height, (Option<u64>), None)
+        (tx_rlp_size_transition_height, (Option<u64>), Some(2_169_500))
         (evm_transaction_block_ratio,(u64),EVM_TRANSACTION_BLOCK_RATIO)
         (evm_transaction_gas_ratio,(u64),EVM_TRANSACTION_GAS_RATIO)
         (metrics_enabled, (bool), false)
@@ -201,7 +201,7 @@ build_config! {
         (c2_fix_transition_height, (Option<u64>), Some(1))
         // V3.0
         (eoa_code_transition_height, (Option<u64>), Some(1))
-        (bls12_curve_check_transition_height, (Option<u64>), None)
+        (bls12_curve_check_transition_height, (Option<u64>), Some(2_169_500))
         (cip151_transition_height, (Option<u64>), None)
         (cip645_transition_height, (Option<u64>), None)
         (cip145_fix_transition_height, (Option<u64>), None)
@@ -220,16 +220,16 @@ build_config! {
         // with the rest of V3.1.
         (hn_fix_transition_height, (Option<u64>), None)
         // First block height that requires PoW nonces to fit in 64 bits.
-        (nonce64_transition_height, (Option<u64>), None)
+        (nonce64_transition_height, (Option<u64>), Some(2_169_500))
         (max_difficulty_guard, (Option<U256>), Some(U256::from(5000u64)))
         (max_finalize_confirmation_guard, (Option<u64>), Some(3000))
 
         // Post-quantum signatures
         (post_quantum_signatures_transition_height, (Option<u64>), Some(0))
 
-        // Unscheduled consensus upgrades.
-        (warm_skipped_call_delegation_transition_height, (Option<u64>), None)
-        (cip107_refund_fix_transition_height, (Option<u64>), None)
+        // V3.3
+        (warm_skipped_call_delegation_transition_height, (Option<u64>), Some(2_169_500))
+        (cip107_refund_fix_transition_height, (Option<u64>), Some(2_169_500))
 
         // Mining section.
         (mining_author, (Option<String>), None)
