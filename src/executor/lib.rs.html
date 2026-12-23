@@ -727,7 +727,7 @@
 <a href=#727 id=727 data-nosnippet>727</a>        <span class="kw">let </span><span class="kw-2">mut </span>committed_blocks = Vec::new();
 <a href=#728 id=728 data-nosnippet>728</a>        <span class="kw">let </span><span class="kw-2">mut </span>signatures_vec = Vec::new();
 <a href=#729 id=729 data-nosnippet>729</a>        <span class="kw">if </span>ledger_info_with_sigs.ledger_info().epoch() != <span class="number">0 </span>{
-<a href=#730 id=730 data-nosnippet>730</a>            <span class="kw">for </span>(i, b) <span class="kw">in </span>blocks.iter().enumerate() {
+<a href=#730 id=730 data-nosnippet>730</a>            <span class="kw">for </span>b <span class="kw">in </span><span class="kw-2">&amp;</span>blocks {
 <a href=#731 id=731 data-nosnippet>731</a>                <span class="kw">let </span>ledger_block = <span class="self">self
 <a href=#732 id=732 data-nosnippet>732</a>                    </span>.consensus_db
 <a href=#733 id=733 data-nosnippet>733</a>                    .get_ledger_block(<span class="kw-2">&amp;</span>b.id())
@@ -751,148 +751,152 @@
 <a href=#751 id=751 data-nosnippet>751</a>                        .pos_state()
 <a href=#752 id=752 data-nosnippet>752</a>                        .skipped(),
 <a href=#753 id=753 data-nosnippet>753</a>                });
-<a href=#754 id=754 data-nosnippet>754</a>                <span class="comment">// The signatures of each block is in the qc of the next block.
-<a href=#755 id=755 data-nosnippet>755</a>                </span><span class="kw">if </span>i != <span class="number">0 </span>{
-<a href=#756 id=756 data-nosnippet>756</a>                    signatures_vec.push((
-<a href=#757 id=757 data-nosnippet>757</a>                        ledger_block.quorum_cert().certified_block().id(),
-<a href=#758 id=758 data-nosnippet>758</a>                        ledger_block.quorum_cert().ledger_info().clone(),
-<a href=#759 id=759 data-nosnippet>759</a>                    ));
-<a href=#760 id=760 data-nosnippet>760</a>                }
-<a href=#761 id=761 data-nosnippet>761</a>            }
-<a href=#762 id=762 data-nosnippet>762</a>            <span class="kw">let </span>last_block = blocks.last().expect(<span class="string">"not empty"</span>).id();
-<a href=#763 id=763 data-nosnippet>763</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(qc) = <span class="self">self</span>.consensus_db.get_qc_for_block(<span class="kw-2">&amp;</span>last_block)<span class="question-mark">? </span>{
-<a href=#764 id=764 data-nosnippet>764</a>                signatures_vec.push((last_block, qc.ledger_info().clone()));
-<a href=#765 id=765 data-nosnippet>765</a>            } <span class="kw">else </span>{
-<a href=#766 id=766 data-nosnippet>766</a>                <span class="comment">// If we are catching up, all QCs come from retrieved blocks, so
-<a href=#767 id=767 data-nosnippet>767</a>                // we cannot get the QC that votes for the last
-<a href=#768 id=768 data-nosnippet>768</a>                // block in an epoch as the QC is within another
-<a href=#769 id=769 data-nosnippet>769</a>                // unknown child block.
-<a href=#770 id=770 data-nosnippet>770</a>                </span><span class="macro">assert!</span>(ledger_info_with_sigs.ledger_info().ends_epoch());
-<a href=#771 id=771 data-nosnippet>771</a>            }
-<a href=#772 id=772 data-nosnippet>772</a>        } <span class="kw">else </span>{
-<a href=#773 id=773 data-nosnippet>773</a>            committed_blocks.push(CommittedBlock {
-<a href=#774 id=774 data-nosnippet>774</a>                hash: ledger_info_with_sigs.ledger_info().consensus_block_id(),
-<a href=#775 id=775 data-nosnippet>775</a>                epoch: <span class="number">0</span>,
-<a href=#776 id=776 data-nosnippet>776</a>                round: <span class="number">0</span>,
-<a href=#777 id=777 data-nosnippet>777</a>                miner: <span class="prelude-val">None</span>,
-<a href=#778 id=778 data-nosnippet>778</a>                parent_hash: HashValue::default(),
-<a href=#779 id=779 data-nosnippet>779</a>                pivot_decision: ledger_info_with_sigs
-<a href=#780 id=780 data-nosnippet>780</a>                    .ledger_info()
-<a href=#781 id=781 data-nosnippet>781</a>                    .pivot_decision()
-<a href=#782 id=782 data-nosnippet>782</a>                    .unwrap()
-<a href=#783 id=783 data-nosnippet>783</a>                    .clone(),
-<a href=#784 id=784 data-nosnippet>784</a>                version: ledger_info_with_sigs.ledger_info().version(),
-<a href=#785 id=785 data-nosnippet>785</a>                timestamp: ledger_info_with_sigs
-<a href=#786 id=786 data-nosnippet>786</a>                    .ledger_info()
-<a href=#787 id=787 data-nosnippet>787</a>                    .timestamp_usecs(),
-<a href=#788 id=788 data-nosnippet>788</a>                view: <span class="number">1</span>,
-<a href=#789 id=789 data-nosnippet>789</a>                is_skipped: <span class="bool-val">false</span>,
-<a href=#790 id=790 data-nosnippet>790</a>            });
-<a href=#791 id=791 data-nosnippet>791</a>        }
-<a href=#792 id=792 data-nosnippet>792</a>        <span class="kw">for </span>(txn, txn_data) <span class="kw">in </span>blocks.iter().flat_map(|block| {
-<a href=#793 id=793 data-nosnippet>793</a>            itertools::zip_eq(
-<a href=#794 id=794 data-nosnippet>794</a>                block.transactions(),
-<a href=#795 id=795 data-nosnippet>795</a>                block.output().transaction_data(),
-<a href=#796 id=796 data-nosnippet>796</a>            )
-<a href=#797 id=797 data-nosnippet>797</a>        }) {
-<a href=#798 id=798 data-nosnippet>798</a>            <span class="kw">if let </span>TransactionStatus::Keep(recorded_status) = txn_data.status()
-<a href=#799 id=799 data-nosnippet>799</a>            {
-<a href=#800 id=800 data-nosnippet>800</a>                txns_to_keep.push(TransactionToCommit::new(
-<a href=#801 id=801 data-nosnippet>801</a>                    txn.clone(),
-<a href=#802 id=802 data-nosnippet>802</a>                    txn_data.events().to_vec(),
-<a href=#803 id=803 data-nosnippet>803</a>                    txn_data.gas_used(),
-<a href=#804 id=804 data-nosnippet>804</a>                    recorded_status.clone(),
-<a href=#805 id=805 data-nosnippet>805</a>                ));
-<a href=#806 id=806 data-nosnippet>806</a>            }
-<a href=#807 id=807 data-nosnippet>807</a>        }
-<a href=#808 id=808 data-nosnippet>808</a>
-<a href=#809 id=809 data-nosnippet>809</a>        <span class="kw">let </span>last_block = blocks
-<a href=#810 id=810 data-nosnippet>810</a>            .last()
-<a href=#811 id=811 data-nosnippet>811</a>            .ok_or_else(|| <span class="macro">format_err!</span>(<span class="string">"CommittableBlockBatch is empty"</span>))<span class="question-mark">?</span>;
+<a href=#754 id=754 data-nosnippet>754</a>                <span class="comment">// The committed child's QC is the vote record used for rewards.
+<a href=#755 id=755 data-nosnippet>755</a>                // The first child also corrects the previous batch's last
+<a href=#756 id=756 data-nosnippet>756</a>                // block. Skip the unsigned QC for the epoch's virtual genesis.
+<a href=#757 id=757 data-nosnippet>757</a>                </span><span class="kw">let </span>qc = ledger_block.quorum_cert();
+<a href=#758 id=758 data-nosnippet>758</a>                <span class="kw">if </span>!qc.ledger_info().signatures().is_empty() {
+<a href=#759 id=759 data-nosnippet>759</a>                    signatures_vec.push((
+<a href=#760 id=760 data-nosnippet>760</a>                        qc.certified_block().id(),
+<a href=#761 id=761 data-nosnippet>761</a>                        qc.ledger_info().clone(),
+<a href=#762 id=762 data-nosnippet>762</a>                    ));
+<a href=#763 id=763 data-nosnippet>763</a>                }
+<a href=#764 id=764 data-nosnippet>764</a>            }
+<a href=#765 id=765 data-nosnippet>765</a>            <span class="comment">// Keep signatures available to RPC until a child commits.
+<a href=#766 id=766 data-nosnippet>766</a>            </span><span class="kw">let </span>last_block = blocks.last().expect(<span class="string">"not empty"</span>).id();
+<a href=#767 id=767 data-nosnippet>767</a>            <span class="kw">if let </span><span class="prelude-val">Some</span>(qc) = <span class="self">self</span>.consensus_db.get_qc_for_block(<span class="kw-2">&amp;</span>last_block)<span class="question-mark">? </span>{
+<a href=#768 id=768 data-nosnippet>768</a>                signatures_vec.push((last_block, qc.ledger_info().clone()));
+<a href=#769 id=769 data-nosnippet>769</a>            } <span class="kw">else </span>{
+<a href=#770 id=770 data-nosnippet>770</a>                <span class="comment">// If we are catching up, all QCs come from retrieved blocks, so
+<a href=#771 id=771 data-nosnippet>771</a>                // we cannot get the QC that votes for the last
+<a href=#772 id=772 data-nosnippet>772</a>                // block in an epoch as the QC is within another
+<a href=#773 id=773 data-nosnippet>773</a>                // unknown child block.
+<a href=#774 id=774 data-nosnippet>774</a>                </span><span class="macro">assert!</span>(ledger_info_with_sigs.ledger_info().ends_epoch());
+<a href=#775 id=775 data-nosnippet>775</a>            }
+<a href=#776 id=776 data-nosnippet>776</a>        } <span class="kw">else </span>{
+<a href=#777 id=777 data-nosnippet>777</a>            committed_blocks.push(CommittedBlock {
+<a href=#778 id=778 data-nosnippet>778</a>                hash: ledger_info_with_sigs.ledger_info().consensus_block_id(),
+<a href=#779 id=779 data-nosnippet>779</a>                epoch: <span class="number">0</span>,
+<a href=#780 id=780 data-nosnippet>780</a>                round: <span class="number">0</span>,
+<a href=#781 id=781 data-nosnippet>781</a>                miner: <span class="prelude-val">None</span>,
+<a href=#782 id=782 data-nosnippet>782</a>                parent_hash: HashValue::default(),
+<a href=#783 id=783 data-nosnippet>783</a>                pivot_decision: ledger_info_with_sigs
+<a href=#784 id=784 data-nosnippet>784</a>                    .ledger_info()
+<a href=#785 id=785 data-nosnippet>785</a>                    .pivot_decision()
+<a href=#786 id=786 data-nosnippet>786</a>                    .unwrap()
+<a href=#787 id=787 data-nosnippet>787</a>                    .clone(),
+<a href=#788 id=788 data-nosnippet>788</a>                version: ledger_info_with_sigs.ledger_info().version(),
+<a href=#789 id=789 data-nosnippet>789</a>                timestamp: ledger_info_with_sigs
+<a href=#790 id=790 data-nosnippet>790</a>                    .ledger_info()
+<a href=#791 id=791 data-nosnippet>791</a>                    .timestamp_usecs(),
+<a href=#792 id=792 data-nosnippet>792</a>                view: <span class="number">1</span>,
+<a href=#793 id=793 data-nosnippet>793</a>                is_skipped: <span class="bool-val">false</span>,
+<a href=#794 id=794 data-nosnippet>794</a>            });
+<a href=#795 id=795 data-nosnippet>795</a>        }
+<a href=#796 id=796 data-nosnippet>796</a>        <span class="kw">for </span>(txn, txn_data) <span class="kw">in </span>blocks.iter().flat_map(|block| {
+<a href=#797 id=797 data-nosnippet>797</a>            itertools::zip_eq(
+<a href=#798 id=798 data-nosnippet>798</a>                block.transactions(),
+<a href=#799 id=799 data-nosnippet>799</a>                block.output().transaction_data(),
+<a href=#800 id=800 data-nosnippet>800</a>            )
+<a href=#801 id=801 data-nosnippet>801</a>        }) {
+<a href=#802 id=802 data-nosnippet>802</a>            <span class="kw">if let </span>TransactionStatus::Keep(recorded_status) = txn_data.status()
+<a href=#803 id=803 data-nosnippet>803</a>            {
+<a href=#804 id=804 data-nosnippet>804</a>                txns_to_keep.push(TransactionToCommit::new(
+<a href=#805 id=805 data-nosnippet>805</a>                    txn.clone(),
+<a href=#806 id=806 data-nosnippet>806</a>                    txn_data.events().to_vec(),
+<a href=#807 id=807 data-nosnippet>807</a>                    txn_data.gas_used(),
+<a href=#808 id=808 data-nosnippet>808</a>                    recorded_status.clone(),
+<a href=#809 id=809 data-nosnippet>809</a>                ));
+<a href=#810 id=810 data-nosnippet>810</a>            }
+<a href=#811 id=811 data-nosnippet>811</a>        }
 <a href=#812 id=812 data-nosnippet>812</a>
-<a href=#813 id=813 data-nosnippet>813</a>        <span class="comment">// Check that the version in ledger info (computed by consensus) matches
-<a href=#814 id=814 data-nosnippet>814</a>        // the version computed by us.
-<a href=#815 id=815 data-nosnippet>815</a>        </span><span class="kw">let </span>num_txns_in_speculative_accumulator = last_block
-<a href=#816 id=816 data-nosnippet>816</a>            .output()
-<a href=#817 id=817 data-nosnippet>817</a>            .executed_trees()
-<a href=#818 id=818 data-nosnippet>818</a>            .txn_accumulator()
-<a href=#819 id=819 data-nosnippet>819</a>            .num_leaves();
-<a href=#820 id=820 data-nosnippet>820</a>        <span class="macro">assert_eq!</span>(
-<a href=#821 id=821 data-nosnippet>821</a>            num_txns_in_li, num_txns_in_speculative_accumulator <span class="kw">as </span>Version,
-<a href=#822 id=822 data-nosnippet>822</a>            <span class="string">"Number of transactions in ledger info ({}) does not match number of transactions \
-<a href=#823 id=823 data-nosnippet>823</a>             in accumulator ({})."</span>,
-<a href=#824 id=824 data-nosnippet>824</a>            num_txns_in_li, num_txns_in_speculative_accumulator,
-<a href=#825 id=825 data-nosnippet>825</a>        );
-<a href=#826 id=826 data-nosnippet>826</a>
-<a href=#827 id=827 data-nosnippet>827</a>        <span class="kw">let </span>num_txns_to_keep = txns_to_keep.len() <span class="kw">as </span>u64;
-<a href=#828 id=828 data-nosnippet>828</a>
-<a href=#829 id=829 data-nosnippet>829</a>        <span class="comment">// Skip txns that are already committed to allow failures in state sync
-<a href=#830 id=830 data-nosnippet>830</a>        // process.
-<a href=#831 id=831 data-nosnippet>831</a>        </span><span class="kw">let </span>first_version_to_keep = num_txns_in_li - num_txns_to_keep;
-<a href=#832 id=832 data-nosnippet>832</a>        <span class="macro">assert!</span>(
-<a href=#833 id=833 data-nosnippet>833</a>            first_version_to_keep &lt;= num_persistent_txns,
-<a href=#834 id=834 data-nosnippet>834</a>            <span class="string">"first_version {} in the blocks to commit cannot exceed # of committed txns: {}."</span>,
-<a href=#835 id=835 data-nosnippet>835</a>            first_version_to_keep,
-<a href=#836 id=836 data-nosnippet>836</a>            num_persistent_txns
-<a href=#837 id=837 data-nosnippet>837</a>        );
-<a href=#838 id=838 data-nosnippet>838</a>
-<a href=#839 id=839 data-nosnippet>839</a>        <span class="kw">let </span>num_txns_to_skip = num_persistent_txns - first_version_to_keep;
-<a href=#840 id=840 data-nosnippet>840</a>        <span class="kw">let </span>first_version_to_commit = first_version_to_keep + num_txns_to_skip;
-<a href=#841 id=841 data-nosnippet>841</a>
-<a href=#842 id=842 data-nosnippet>842</a>        <span class="kw">if </span>num_txns_to_skip != <span class="number">0 </span>{
-<a href=#843 id=843 data-nosnippet>843</a>            <span class="macro">diem_debug!</span>(
-<a href=#844 id=844 data-nosnippet>844</a>                LogSchema::new(LogEntry::BlockExecutor)
-<a href=#845 id=845 data-nosnippet>845</a>                    .latest_synced_version(num_persistent_txns - <span class="number">1</span>)
-<a href=#846 id=846 data-nosnippet>846</a>                    .first_version_to_keep(first_version_to_keep)
-<a href=#847 id=847 data-nosnippet>847</a>                    .num_txns_to_keep(num_txns_to_keep)
-<a href=#848 id=848 data-nosnippet>848</a>                    .first_version_to_commit(first_version_to_commit),
-<a href=#849 id=849 data-nosnippet>849</a>                <span class="string">"skip_transactions_when_committing"
-<a href=#850 id=850 data-nosnippet>850</a>            </span>);
-<a href=#851 id=851 data-nosnippet>851</a>        }
-<a href=#852 id=852 data-nosnippet>852</a>
-<a href=#853 id=853 data-nosnippet>853</a>        <span class="comment">// Skip duplicate txns that are already persistent.
-<a href=#854 id=854 data-nosnippet>854</a>        </span><span class="kw">let </span>txns_to_commit = <span class="kw-2">&amp;</span>txns_to_keep[num_txns_to_skip <span class="kw">as </span>usize..];
-<a href=#855 id=855 data-nosnippet>855</a>
-<a href=#856 id=856 data-nosnippet>856</a>        <span class="kw">let </span>num_txns_to_commit = txns_to_commit.len() <span class="kw">as </span>u64;
-<a href=#857 id=857 data-nosnippet>857</a>        {
-<a href=#858 id=858 data-nosnippet>858</a>            <span class="macro">assert_eq!</span>(
-<a href=#859 id=859 data-nosnippet>859</a>                first_version_to_commit,
-<a href=#860 id=860 data-nosnippet>860</a>                num_txns_in_li - num_txns_to_commit
-<a href=#861 id=861 data-nosnippet>861</a>            );
-<a href=#862 id=862 data-nosnippet>862</a>            <span class="macro">fail_point!</span>(<span class="string">"executor::commit_blocks"</span>, |<span class="kw">_</span>| {
-<a href=#863 id=863 data-nosnippet>863</a>                <span class="prelude-val">Err</span>(Error::from(<span class="macro">anyhow::anyhow!</span>(
-<a href=#864 id=864 data-nosnippet>864</a>                    <span class="string">"Injected error in commit_blocks"
-<a href=#865 id=865 data-nosnippet>865</a>                </span>)))
-<a href=#866 id=866 data-nosnippet>866</a>            });
-<a href=#867 id=867 data-nosnippet>867</a>            <span class="self">self</span>.db_with_cache.db.writer.save_transactions(
-<a href=#868 id=868 data-nosnippet>868</a>                txns_to_commit,
-<a href=#869 id=869 data-nosnippet>869</a>                first_version_to_commit,
-<a href=#870 id=870 data-nosnippet>870</a>                <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>ledger_info_with_sigs),
-<a href=#871 id=871 data-nosnippet>871</a>                <span class="prelude-val">Some</span>(pos_state_to_commit),
-<a href=#872 id=872 data-nosnippet>872</a>                committed_blocks,
-<a href=#873 id=873 data-nosnippet>873</a>                signatures_vec,
-<a href=#874 id=874 data-nosnippet>874</a>            )<span class="question-mark">?</span>;
-<a href=#875 id=875 data-nosnippet>875</a>        }
-<a href=#876 id=876 data-nosnippet>876</a>
-<a href=#877 id=877 data-nosnippet>877</a>        <span class="kw">let </span>committed_txns: Vec&lt;Transaction&gt; = txns_to_commit
-<a href=#878 id=878 data-nosnippet>878</a>            .iter()
-<a href=#879 id=879 data-nosnippet>879</a>            .map(|txn| txn.transaction().clone())
-<a href=#880 id=880 data-nosnippet>880</a>            .collect();
-<a href=#881 id=881 data-nosnippet>881</a>
-<a href=#882 id=882 data-nosnippet>882</a>        <span class="comment">// Drop block locks before prune() which needs to re-lock them.
-<a href=#883 id=883 data-nosnippet>883</a>        </span>drop(blocks);
-<a href=#884 id=884 data-nosnippet>884</a>        drop(arc_blocks);
+<a href=#813 id=813 data-nosnippet>813</a>        <span class="kw">let </span>last_block = blocks
+<a href=#814 id=814 data-nosnippet>814</a>            .last()
+<a href=#815 id=815 data-nosnippet>815</a>            .ok_or_else(|| <span class="macro">format_err!</span>(<span class="string">"CommittableBlockBatch is empty"</span>))<span class="question-mark">?</span>;
+<a href=#816 id=816 data-nosnippet>816</a>
+<a href=#817 id=817 data-nosnippet>817</a>        <span class="comment">// Check that the version in ledger info (computed by consensus) matches
+<a href=#818 id=818 data-nosnippet>818</a>        // the version computed by us.
+<a href=#819 id=819 data-nosnippet>819</a>        </span><span class="kw">let </span>num_txns_in_speculative_accumulator = last_block
+<a href=#820 id=820 data-nosnippet>820</a>            .output()
+<a href=#821 id=821 data-nosnippet>821</a>            .executed_trees()
+<a href=#822 id=822 data-nosnippet>822</a>            .txn_accumulator()
+<a href=#823 id=823 data-nosnippet>823</a>            .num_leaves();
+<a href=#824 id=824 data-nosnippet>824</a>        <span class="macro">assert_eq!</span>(
+<a href=#825 id=825 data-nosnippet>825</a>            num_txns_in_li, num_txns_in_speculative_accumulator <span class="kw">as </span>Version,
+<a href=#826 id=826 data-nosnippet>826</a>            <span class="string">"Number of transactions in ledger info ({}) does not match number of transactions \
+<a href=#827 id=827 data-nosnippet>827</a>             in accumulator ({})."</span>,
+<a href=#828 id=828 data-nosnippet>828</a>            num_txns_in_li, num_txns_in_speculative_accumulator,
+<a href=#829 id=829 data-nosnippet>829</a>        );
+<a href=#830 id=830 data-nosnippet>830</a>
+<a href=#831 id=831 data-nosnippet>831</a>        <span class="kw">let </span>num_txns_to_keep = txns_to_keep.len() <span class="kw">as </span>u64;
+<a href=#832 id=832 data-nosnippet>832</a>
+<a href=#833 id=833 data-nosnippet>833</a>        <span class="comment">// Skip txns that are already committed to allow failures in state sync
+<a href=#834 id=834 data-nosnippet>834</a>        // process.
+<a href=#835 id=835 data-nosnippet>835</a>        </span><span class="kw">let </span>first_version_to_keep = num_txns_in_li - num_txns_to_keep;
+<a href=#836 id=836 data-nosnippet>836</a>        <span class="macro">assert!</span>(
+<a href=#837 id=837 data-nosnippet>837</a>            first_version_to_keep &lt;= num_persistent_txns,
+<a href=#838 id=838 data-nosnippet>838</a>            <span class="string">"first_version {} in the blocks to commit cannot exceed # of committed txns: {}."</span>,
+<a href=#839 id=839 data-nosnippet>839</a>            first_version_to_keep,
+<a href=#840 id=840 data-nosnippet>840</a>            num_persistent_txns
+<a href=#841 id=841 data-nosnippet>841</a>        );
+<a href=#842 id=842 data-nosnippet>842</a>
+<a href=#843 id=843 data-nosnippet>843</a>        <span class="kw">let </span>num_txns_to_skip = num_persistent_txns - first_version_to_keep;
+<a href=#844 id=844 data-nosnippet>844</a>        <span class="kw">let </span>first_version_to_commit = first_version_to_keep + num_txns_to_skip;
+<a href=#845 id=845 data-nosnippet>845</a>
+<a href=#846 id=846 data-nosnippet>846</a>        <span class="kw">if </span>num_txns_to_skip != <span class="number">0 </span>{
+<a href=#847 id=847 data-nosnippet>847</a>            <span class="macro">diem_debug!</span>(
+<a href=#848 id=848 data-nosnippet>848</a>                LogSchema::new(LogEntry::BlockExecutor)
+<a href=#849 id=849 data-nosnippet>849</a>                    .latest_synced_version(num_persistent_txns - <span class="number">1</span>)
+<a href=#850 id=850 data-nosnippet>850</a>                    .first_version_to_keep(first_version_to_keep)
+<a href=#851 id=851 data-nosnippet>851</a>                    .num_txns_to_keep(num_txns_to_keep)
+<a href=#852 id=852 data-nosnippet>852</a>                    .first_version_to_commit(first_version_to_commit),
+<a href=#853 id=853 data-nosnippet>853</a>                <span class="string">"skip_transactions_when_committing"
+<a href=#854 id=854 data-nosnippet>854</a>            </span>);
+<a href=#855 id=855 data-nosnippet>855</a>        }
+<a href=#856 id=856 data-nosnippet>856</a>
+<a href=#857 id=857 data-nosnippet>857</a>        <span class="comment">// Skip duplicate txns that are already persistent.
+<a href=#858 id=858 data-nosnippet>858</a>        </span><span class="kw">let </span>txns_to_commit = <span class="kw-2">&amp;</span>txns_to_keep[num_txns_to_skip <span class="kw">as </span>usize..];
+<a href=#859 id=859 data-nosnippet>859</a>
+<a href=#860 id=860 data-nosnippet>860</a>        <span class="kw">let </span>num_txns_to_commit = txns_to_commit.len() <span class="kw">as </span>u64;
+<a href=#861 id=861 data-nosnippet>861</a>        {
+<a href=#862 id=862 data-nosnippet>862</a>            <span class="macro">assert_eq!</span>(
+<a href=#863 id=863 data-nosnippet>863</a>                first_version_to_commit,
+<a href=#864 id=864 data-nosnippet>864</a>                num_txns_in_li - num_txns_to_commit
+<a href=#865 id=865 data-nosnippet>865</a>            );
+<a href=#866 id=866 data-nosnippet>866</a>            <span class="macro">fail_point!</span>(<span class="string">"executor::commit_blocks"</span>, |<span class="kw">_</span>| {
+<a href=#867 id=867 data-nosnippet>867</a>                <span class="prelude-val">Err</span>(Error::from(<span class="macro">anyhow::anyhow!</span>(
+<a href=#868 id=868 data-nosnippet>868</a>                    <span class="string">"Injected error in commit_blocks"
+<a href=#869 id=869 data-nosnippet>869</a>                </span>)))
+<a href=#870 id=870 data-nosnippet>870</a>            });
+<a href=#871 id=871 data-nosnippet>871</a>            <span class="self">self</span>.db_with_cache.db.writer.save_transactions(
+<a href=#872 id=872 data-nosnippet>872</a>                txns_to_commit,
+<a href=#873 id=873 data-nosnippet>873</a>                first_version_to_commit,
+<a href=#874 id=874 data-nosnippet>874</a>                <span class="prelude-val">Some</span>(<span class="kw-2">&amp;</span>ledger_info_with_sigs),
+<a href=#875 id=875 data-nosnippet>875</a>                <span class="prelude-val">Some</span>(pos_state_to_commit),
+<a href=#876 id=876 data-nosnippet>876</a>                committed_blocks,
+<a href=#877 id=877 data-nosnippet>877</a>                signatures_vec,
+<a href=#878 id=878 data-nosnippet>878</a>            )<span class="question-mark">?</span>;
+<a href=#879 id=879 data-nosnippet>879</a>        }
+<a href=#880 id=880 data-nosnippet>880</a>
+<a href=#881 id=881 data-nosnippet>881</a>        <span class="kw">let </span>committed_txns: Vec&lt;Transaction&gt; = txns_to_commit
+<a href=#882 id=882 data-nosnippet>882</a>            .iter()
+<a href=#883 id=883 data-nosnippet>883</a>            .map(|txn| txn.transaction().clone())
+<a href=#884 id=884 data-nosnippet>884</a>            .collect();
 <a href=#885 id=885 data-nosnippet>885</a>
-<a href=#886 id=886 data-nosnippet>886</a>        <span class="kw">let </span>old_committed_block = <span class="self">self</span>.db_with_cache.prune(
-<a href=#887 id=887 data-nosnippet>887</a>            ledger_info_with_sigs.ledger_info(),
-<a href=#888 id=888 data-nosnippet>888</a>            committed_txns.clone(),
-<a href=#889 id=889 data-nosnippet>889</a>        )<span class="question-mark">?</span>;
-<a href=#890 id=890 data-nosnippet>890</a>        <span class="self">self</span>.db_with_cache
-<a href=#891 id=891 data-nosnippet>891</a>            .db
-<a href=#892 id=892 data-nosnippet>892</a>            .writer
-<a href=#893 id=893 data-nosnippet>893</a>            .delete_pos_state_by_block(<span class="kw-2">&amp;</span>old_committed_block)<span class="question-mark">?</span>;
-<a href=#894 id=894 data-nosnippet>894</a>
-<a href=#895 id=895 data-nosnippet>895</a>        <span class="prelude-val">Ok</span>(committed_txns)
-<a href=#896 id=896 data-nosnippet>896</a>    }
-<a href=#897 id=897 data-nosnippet>897</a>}
+<a href=#886 id=886 data-nosnippet>886</a>        <span class="comment">// Drop block locks before prune() which needs to re-lock them.
+<a href=#887 id=887 data-nosnippet>887</a>        </span>drop(blocks);
+<a href=#888 id=888 data-nosnippet>888</a>        drop(arc_blocks);
+<a href=#889 id=889 data-nosnippet>889</a>
+<a href=#890 id=890 data-nosnippet>890</a>        <span class="kw">let </span>old_committed_block = <span class="self">self</span>.db_with_cache.prune(
+<a href=#891 id=891 data-nosnippet>891</a>            ledger_info_with_sigs.ledger_info(),
+<a href=#892 id=892 data-nosnippet>892</a>            committed_txns.clone(),
+<a href=#893 id=893 data-nosnippet>893</a>        )<span class="question-mark">?</span>;
+<a href=#894 id=894 data-nosnippet>894</a>        <span class="self">self</span>.db_with_cache
+<a href=#895 id=895 data-nosnippet>895</a>            .db
+<a href=#896 id=896 data-nosnippet>896</a>            .writer
+<a href=#897 id=897 data-nosnippet>897</a>            .delete_pos_state_by_block(<span class="kw-2">&amp;</span>old_committed_block)<span class="question-mark">?</span>;
+<a href=#898 id=898 data-nosnippet>898</a>
+<a href=#899 id=899 data-nosnippet>899</a>        <span class="prelude-val">Ok</span>(committed_txns)
+<a href=#900 id=900 data-nosnippet>900</a>    }
+<a href=#901 id=901 data-nosnippet>901</a>}
 </code></pre></div></section></main></body></html>

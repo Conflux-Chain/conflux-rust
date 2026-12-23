@@ -27,18 +27,19 @@
 <a href=#27 id=27 data-nosnippet>27</a>    </span><span class="kw">pub </span>timestamp: U64,
 <a href=#28 id=28 data-nosnippet>28</a>    <span class="doccomment">///
 <a href=#29 id=29 data-nosnippet>29</a>    </span><span class="kw">pub </span>pivot_decision: <span class="prelude-ty">Option</span>&lt;Decision&gt;,
-<a href=#30 id=30 data-nosnippet>30</a>    <span class="doccomment">///
-<a href=#31 id=31 data-nosnippet>31</a>    </span><span class="kw">pub </span>signatures: Vec&lt;Signature&gt;,
-<a href=#32 id=32 data-nosnippet>32</a>}
-<a href=#33 id=33 data-nosnippet>33</a>
-<a href=#34 id=34 data-nosnippet>34</a><span class="attr">#[derive(Debug, Serialize, Clone)]
-<a href=#35 id=35 data-nosnippet>35</a>#[serde(rename_all = <span class="string">"camelCase"</span>)]
-<a href=#36 id=36 data-nosnippet>36</a></span><span class="kw">pub struct </span>Signature {
-<a href=#37 id=37 data-nosnippet>37</a>    <span class="doccomment">///
-<a href=#38 id=38 data-nosnippet>38</a>    </span><span class="kw">pub </span>account: H256,
-<a href=#39 id=39 data-nosnippet>39</a>    <span class="doccomment">///
-<a href=#40 id=40 data-nosnippet>40</a>    </span><span class="comment">// pub signature: String,
-<a href=#41 id=41 data-nosnippet>41</a>    </span><span class="doccomment">///
-<a href=#42 id=42 data-nosnippet>42</a>    </span><span class="kw">pub </span>votes: U64,
-<a href=#43 id=43 data-nosnippet>43</a>}
+<a href=#30 id=30 data-nosnippet>30</a>    <span class="doccomment">/// Voters certifying this block. A local certificate may be shown until
+<a href=#31 id=31 data-nosnippet>31</a>    /// a child in the same epoch commits and supplies the recorded voter set.
+<a href=#32 id=32 data-nosnippet>32</a>    </span><span class="kw">pub </span>signatures: Vec&lt;Signature&gt;,
+<a href=#33 id=33 data-nosnippet>33</a>}
+<a href=#34 id=34 data-nosnippet>34</a>
+<a href=#35 id=35 data-nosnippet>35</a><span class="attr">#[derive(Debug, Serialize, Clone)]
+<a href=#36 id=36 data-nosnippet>36</a>#[serde(rename_all = <span class="string">"camelCase"</span>)]
+<a href=#37 id=37 data-nosnippet>37</a></span><span class="kw">pub struct </span>Signature {
+<a href=#38 id=38 data-nosnippet>38</a>    <span class="doccomment">///
+<a href=#39 id=39 data-nosnippet>39</a>    </span><span class="kw">pub </span>account: H256,
+<a href=#40 id=40 data-nosnippet>40</a>    <span class="doccomment">///
+<a href=#41 id=41 data-nosnippet>41</a>    </span><span class="comment">// pub signature: String,
+<a href=#42 id=42 data-nosnippet>42</a>    </span><span class="doccomment">///
+<a href=#43 id=43 data-nosnippet>43</a>    </span><span class="kw">pub </span>votes: U64,
+<a href=#44 id=44 data-nosnippet>44</a>}
 </code></pre></div></section></main></body></html>
