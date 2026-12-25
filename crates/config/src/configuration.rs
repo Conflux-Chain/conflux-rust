@@ -124,7 +124,7 @@ build_config! {
         (log_conf, (Option<String>), None)
         (log_file, (Option<String>), None)
         (max_block_size_in_bytes, (usize), MAX_BLOCK_SIZE_IN_BYTES)
-        (tx_rlp_size_transition_height, (Option<u64>), Some(164_436_100))
+        (tx_rlp_size_transition_height, (Option<u64>), Some(164_540_000))
         (evm_transaction_block_ratio,(u64),EVM_TRANSACTION_BLOCK_RATIO)
         (evm_transaction_gas_ratio,(u64),EVM_TRANSACTION_GAS_RATIO)
         (metrics_enabled, (bool), false)
@@ -199,7 +199,7 @@ build_config! {
         (c2_fix_transition_height, (Option<u64>), Some(118580000))
         // V3.0
         (eoa_code_transition_height, (Option<u64>), Some(129680000))
-        (bls12_curve_check_transition_height, (Option<u64>), Some(164_436_100))
+        (bls12_curve_check_transition_height, (Option<u64>), Some(164_540_000))
         (cip151_transition_height, (Option<u64>), None)
         (cip645_transition_height, (Option<u64>), None)
         (cip145_fix_transition_height, (Option<u64>), None)
@@ -223,8 +223,8 @@ build_config! {
         (max_finalize_confirmation_guard, (Option<u64>), Some(600))
 
         // V3.3
-        (warm_skipped_call_delegation_transition_height, (Option<u64>), Some(164_436_100))
-        (cip107_refund_fix_transition_height, (Option<u64>), Some(164_436_100))
+        (warm_skipped_call_delegation_transition_height, (Option<u64>), Some(164_540_000))
+        (cip107_refund_fix_transition_height, (Option<u64>), Some(164_540_000))
 
         // Mining section.
         (mining_author, (Option<String>), None)
