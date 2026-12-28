@@ -145,6 +145,14 @@ where
         self.in_flight.write().remove(&key);
     }
 
+    /// Filter both collections under the same lock order as `sync`.
+    pub fn retain_requests(&self, keep: impl Fn(&Key) -> bool) {
+        let mut in_flight = self.in_flight.write();
+        let mut waiting = self.waiting.write();
+        in_flight.retain(|key, _| keep(key));
+        waiting.retain(keep);
+    }
+
     #[inline]
     pub fn insert_waiting<I>(&self, items: I)
     where I: Iterator<Item = Item> {

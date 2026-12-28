@@ -47,6 +47,17 @@ where
         }
     }
 
+    pub(super) fn retain(&mut self, keep: impl Fn(&K) -> bool) {
+        self.values.retain(|value| {
+            let key = value.key();
+            if keep(&key) {
+                return true;
+            }
+            assert!(self.keys.remove(&key));
+            false
+        });
+    }
+
     #[inline]
     pub fn pop(&mut self) -> Option<V> {
         match self.values.pop() {

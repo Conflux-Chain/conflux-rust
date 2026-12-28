@@ -190,8 +190,9 @@ impl Witnesses {
                 // The verifier always restarts at a range boundary, even
                 // when it cannot select a replacement yet.
                 state.latest = state.latest.min(first.saturating_sub(1));
-                for (height, _) in state.pending.split_off(&first) {
-                    self.sync_manager.remove_in_flight(&height);
+                if !state.pending.split_off(&first).is_empty() {
+                    // Retire queued and in-flight work before acknowledging.
+                    self.sync_manager.retain_requests(|height| *height < first);
                 }
                 self.decisions.rewind_applied();
             }
@@ -210,8 +211,7 @@ impl Witnesses {
                 state.pending.insert(height, (first, hash));
                 state.latest = first;
                 if hash.is_some() {
-                    // A queued request for this height may have been sent
-                    // after the rewind. A new assignment needs a fresh ID.
+                    // A new assignment needs a fresh ID.
                     self.sync_manager.remove_in_flight(&height);
                     self.sync_manager.insert_waiting(std::iter::once(
                         MissingWitness::new(height),
@@ -583,6 +583,25 @@ mod root_serving_tests {
             .unwrap();
         w.update_witness(BlameVerification::Unblamed(SECOND));
         assert_roots(&w, 1, [10, 5, 6]);
+    }
+
+    #[test]
+    fn rewind_cancels_waiting_witness_before_dispatch() {
+        let db = tempfile::tempdir().unwrap();
+        let (w, _) = setup(&db);
+        let decisions = w.decisions.take_receiver();
+        request(&w, START, FIRST);
+        assert_eq!(w.sync_manager.num_waiting(), 1);
+
+        w.decisions.send(BlameVerification::RevertFrom(START));
+        w.update_witness(decisions.try_recv().unwrap());
+        w.sync_manager.sync(1, 1, |_, heights| {
+            panic!("dispatched retired witnesses {heights:?}")
+        });
+        assert_eq!(w.sync_manager.num_waiting(), 0);
+
+        request(&w, START, FIRST);
+        dispatch(&w, FIRST, 1);
     }
 
     #[test]
