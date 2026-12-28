@@ -2,6 +2,12 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
+use crate::{
+    channel::BlameVerificationChannel,
+    light_protocol::error::{ClonableError, Error},
+};
+use cfx_parameters::light::CACHE_TIMEOUT;
+use futures::FutureExt;
 use lru_time_cache::LruCache;
 use parking_lot::RwLock;
 use std::{
@@ -20,8 +26,6 @@ pub enum PendingItem<Item, Err> {
 
 impl<Item, Err> PendingItem<Item, Err> {
     pub fn pending() -> Self { Self::Pending(vec![]) }
-
-    pub fn ready(item: Item) -> Self { Self::Ready(item) }
 
     pub fn clear_error(&mut self) {
         if let Self::Error(_) = self {
@@ -130,14 +134,150 @@ where
     }
 }
 
+// A successful proof is reusable only on the pivot history that verified it.
+// Block/transaction bodies keyed by their own hash use FutureItem directly.
+type Verified<V> = PendingItem<(u64, V), ClonableError>;
+
+pub struct WitnessCache<K, V> {
+    entries: Arc<RwLock<LruCache<K, Verified<V>>>>,
+    decisions: Arc<BlameVerificationChannel>,
+}
+
+impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
+    pub fn new(decisions: Arc<BlameVerificationChannel>) -> Self {
+        Self {
+            entries: Arc::new(RwLock::new(LruCache::with_expiry_duration(
+                *CACHE_TIMEOUT,
+            ))),
+            decisions,
+        }
+    }
+
+    pub fn len(&self) -> usize { self.entries.read().len() }
+
+    pub fn get(&self, key: &K) -> Option<V> {
+        match self.entries.write().get(key) {
+            Some(PendingItem::Ready((rev, value)))
+                if *rev == self.decisions.revision() =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn request(
+        &self, key: K, send: &dyn Fn(),
+    ) -> impl Future<Output = Result<V, Error>> {
+        let mut cache = self.entries.write();
+        let decisions = self.decisions.clone();
+        let revision = decisions.revision();
+        let needed = match cache.get(&key) {
+            Some(PendingItem::Pending(_)) => false,
+            Some(PendingItem::Ready((rev, _))) => *rev != revision,
+            _ => true,
+        };
+        if needed {
+            cache.insert(key.clone(), PendingItem::pending());
+            drop(cache);
+            send();
+        }
+        FutureItem::new(key, self.entries.clone()).map(move |result| {
+            let (verified, value) = result.map_err(Into::<Error>::into)?;
+            if verified != revision || decisions.revision() != revision {
+                return Err(Error::InternalError(
+                    "Pivot changed during light query".into(),
+                ));
+            }
+            Ok(value)
+        })
+    }
+
+    pub fn validate_and_store(
+        &self, key: K, verify: impl FnOnce() -> Result<V, Error>,
+    ) -> Result<(), Error> {
+        let revision = self.decisions.revision();
+        let result = verify();
+        let mut cache = self.entries.write();
+        let entry = cache.entry(key).or_insert(PendingItem::pending());
+        let result = if revision == self.decisions.revision() {
+            result
+        } else {
+            Err(Error::InternalError(
+                "Pivot changed during light verification".into(),
+            ))
+        };
+        match result {
+            Ok(value) => {
+                entry.set((revision, value));
+                Ok(())
+            }
+            Err(error) => {
+                let error = ClonableError::from(error);
+                entry.set_error(error.clone());
+                Err(error.into())
+            }
+        }
+    }
+
+    pub fn clean_up(&self)
+    where K: Default {
+        self.entries.write().get(&K::default());
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{FutureItem, PendingItem};
-    use futures::future::join3;
+    use super::{FutureItem, PendingItem, WitnessCache};
+    use crate::{channel::BlameVerification, Notifications};
+    use futures::{future::join3, FutureExt};
     use lru_time_cache::LruCache;
     use parking_lot::RwLock;
     use std::{sync::Arc, time::Duration};
     use tokio::{runtime::Runtime, time::sleep};
+
+    #[test]
+    fn cached_answers_do_not_cross_a_rewind() {
+        let decisions =
+            Notifications::init().blame_verification_results.clone();
+        let cache = WitnessCache::new(decisions.clone());
+        cache.validate_and_store(7u64, || Ok(45u64)).unwrap();
+        let read = cache.request(7, &|| panic!("expected cached value"));
+        decisions.send(BlameVerification::RevertFrom(7));
+        decisions.rewind_applied();
+        assert!(read.now_or_never().unwrap().is_err());
+        assert_eq!(cache.get(&7), None);
+
+        let requests = std::cell::Cell::new(0);
+        let send = || requests.set(requests.get() + 1);
+        let first = cache.request(7, &send);
+        let second = cache.request(7, &send);
+        assert_eq!(requests.get(), 1);
+        cache.validate_and_store(7, || Ok(52)).unwrap();
+        for answer in [first, second] {
+            assert_eq!(answer.now_or_never().unwrap().unwrap(), 52);
+        }
+        assert_eq!(cache.get(&7), Some(52));
+    }
+
+    #[test]
+    fn a_rewind_during_verification_allows_a_fresh_request() {
+        let decisions =
+            Notifications::init().blame_verification_results.clone();
+        let cache = WitnessCache::new(decisions.clone());
+        let read = cache.request(7u64, &|| {});
+        let result = cache.validate_and_store(7, || {
+            decisions.send(BlameVerification::RevertFrom(7));
+            decisions.rewind_applied();
+            Ok(45u64)
+        });
+        assert!(result.is_err());
+        assert!(read.now_or_never().unwrap().is_err());
+        assert_eq!(cache.get(&7), None);
+        let retry = cache.request(7, &|| {});
+        cache.validate_and_store(7, || Ok(52)).unwrap();
+        assert_eq!(retry.now_or_never().unwrap().unwrap(), 52);
+    }
 
     #[test]
     fn test_set() {

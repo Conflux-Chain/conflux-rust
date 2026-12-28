@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    common::{FutureItem, PendingItem, SyncManager, TimeOrdered},
+    common::{SyncManager, TimeOrdered, WitnessCache},
     state_roots::StateRoots,
 };
 use crate::{
@@ -19,13 +19,10 @@ use crate::{
     UniqueId,
 };
 use cfx_parameters::light::{
-    CACHE_TIMEOUT, MAX_STATE_ENTRIES_IN_FLIGHT, STATE_ENTRY_REQUEST_BATCH_SIZE,
+    MAX_STATE_ENTRIES_IN_FLIGHT, STATE_ENTRY_REQUEST_BATCH_SIZE,
     STATE_ENTRY_REQUEST_TIMEOUT,
 };
-use futures::future::FutureExt;
-use lru_time_cache::LruCache;
 use network::{node_table::NodeId, NetworkContext};
-use parking_lot::RwLock;
 use primitives::StorageKeyWithSpace;
 use std::{future::Future, sync::Arc};
 
@@ -41,8 +38,6 @@ struct Statistics {
 
 type MissingStateEntry = TimeOrdered<StateKey>;
 
-type PendingStateEntry = PendingItem<StateEntry, ClonableError>;
-
 pub struct StateEntries {
     // series of unique request ids
     request_id_allocator: Arc<UniqueId>,
@@ -54,7 +49,7 @@ pub struct StateEntries {
     sync_manager: SyncManager<StateKey, MissingStateEntry>,
 
     // state entries received from full node
-    verified: Arc<RwLock<LruCache<StateKey, PendingStateEntry>>>,
+    verified: WitnessCache<StateKey, StateEntry>,
 }
 
 impl StateEntries {
@@ -65,8 +60,8 @@ impl StateEntries {
         let sync_manager =
             SyncManager::new(peers.clone(), msgid::GET_STATE_ENTRIES);
 
-        let cache = LruCache::with_expiry_duration(*CACHE_TIMEOUT);
-        let verified = Arc::new(RwLock::new(cache));
+        let verified =
+            WitnessCache::new(state_roots.witnesses.decisions.clone());
 
         StateEntries {
             request_id_allocator,
@@ -81,7 +76,7 @@ impl StateEntries {
         debug!(
             "state entry sync statistics: {:?}",
             Statistics {
-                cached: self.verified.read().len(),
+                cached: self.verified.len(),
                 in_flight: self.sync_manager.num_in_flight(),
                 waiting: self.sync_manager.num_waiting(),
             }
@@ -92,24 +87,14 @@ impl StateEntries {
     pub fn request_now(
         &self, io: &dyn NetworkContext, epoch: u64, key: Vec<u8>,
     ) -> impl Future<Output = Result<StateEntry>> {
-        let mut verified = self.verified.write();
         let key = StateKey { epoch, key };
-
-        if !verified.contains_key(&key) {
+        self.verified.request(key.clone(), &|| {
             let missing = std::iter::once(MissingStateEntry::new(key.clone()));
 
             self.sync_manager.request_now(missing, |peer, keys| {
                 self.send_request(io, peer, keys)
             });
-        }
-
-        verified
-            .entry(key.clone())
-            .or_insert(PendingItem::pending())
-            .clear_error();
-
-        FutureItem::new(key, self.verified.clone())
-            .map(|res| res.map_err(|e| e.into()))
+        })
     }
 
     #[inline]
@@ -138,30 +123,10 @@ impl StateEntries {
     pub fn validate_and_store(
         &self, key: StateKey, entry: Option<Vec<u8>>, proof: StateEntryProof,
     ) -> Result<()> {
-        // validate state entry
-        if let Err(e) =
-            self.validate_state_entry(key.epoch, &key.key, &entry, proof)
-        {
-            // forward error to both rpc caller(s) and sync handler
-            // so we need to make it clonable
-            let e = ClonableError::from(e);
-
-            self.verified
-                .write()
-                .entry(key.clone())
-                .or_insert(PendingItem::pending())
-                .set_error(e.clone());
-
-            bail!(e);
-        }
-
-        // store state entry by state key
-        self.verified
-            .write()
-            .entry(key.clone())
-            .or_insert(PendingItem::pending())
-            .set(entry);
-
+        self.verified.validate_and_store(key.clone(), || {
+            self.validate_state_entry(key.epoch, &key.key, &entry, proof)?;
+            Ok(entry)
+        })?;
         self.sync_manager.remove_in_flight(&key);
 
         Ok(())
@@ -176,7 +141,7 @@ impl StateEntries {
         self.sync_manager.insert_waiting(entries.into_iter());
 
         // trigger cache cleanup
-        self.verified.write().get(&Default::default());
+        self.verified.clean_up();
     }
 
     #[inline]

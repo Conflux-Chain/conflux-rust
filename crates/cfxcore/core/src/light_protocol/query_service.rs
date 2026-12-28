@@ -595,6 +595,7 @@ impl QueryService {
 
     pub async fn get_tx_info(&self, hash: H256) -> Result<TxInfo, LightError> {
         debug!("get_tx_info hash={:?}", hash);
+        let revision = self.handler.witnesses.decisions.revision();
 
         // Note: if a transaction does not exist, we fail with timeout, as
         //       peers cannot provide non-existence proofs for transactions.
@@ -614,6 +615,7 @@ impl QueryService {
             .and_then(|e| self.handler.witnesses.root_hashes_of(e).ok())
             .map(|roots| roots.state_root_hash);
 
+        self.check_revision(revision)?;
         Ok(TxInfo {
             tx,
             maybe_block_number,
@@ -752,6 +754,11 @@ impl QueryService {
             .block_hashes_in(epoch)
             .map_err(|e| format!("{}", e))?;
 
+        if hashes.len() != receipts.len() {
+            return Err(format!(
+                "Block and receipt counts differ in epoch {epoch}"
+            ));
+        }
         receipts.reverse();
         hashes.reverse();
 
@@ -912,10 +919,20 @@ impl QueryService {
         }
     }
 
+    fn check_revision(&self, revision: u64) -> Result<(), LightError> {
+        if self.handler.witnesses.decisions.revision() != revision {
+            return Err(LightError::InternalError(
+                "Pivot changed during light query".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn get_logs(
         &self, filter: LogFilter,
     ) -> Result<Vec<LocalizedLogEntry>, LightError> {
         debug!("get_logs filter = {:?}", filter);
+        let revision = self.handler.witnesses.decisions.revision();
 
         // find epochs and blocks to match against
         let (epochs, block_filter) = self
@@ -948,8 +965,8 @@ impl QueryService {
         // TryStream<T> = futures::stream::TryStream<Ok = T, Error = String>
         // TryFuture<T> = futures::future::TryFuture<Ok = T, Error = String>
         let stream =
-            // process epochs one by one
-            stream::iter(epochs)
+            // Genesis has a header but no transaction receipts or logs.
+            stream::iter(epochs.into_iter().filter(|&epoch| epoch != 0))
             // --> Stream<u64>
 
             // retrieve blooms
@@ -1012,17 +1029,13 @@ impl QueryService {
             .buffered(LOG_FILTERING_LOOKAHEAD)
             // --> TryStream<(LocalizedLogEntry, Vec<SignedTransaction>)>
 
-            .map_ok(|(mut log, txs)| {
+            .and_then(|(mut log, txs)| async move {
                 debug!("processing log = {:?} txs = {:?}", log, txs);
-
-                // at this point, we're trying to retrieve a block tx based on verified
-                // bloom, receipt, and tx information. if all the verifications passed
-                // before, then we must have the corresponding tx in this block.
-                assert!(log.transaction_index < txs.len());
-
-                // set tx hash
-                log.transaction_hash = txs[log.transaction_index].hash();
-                log
+                let tx = txs.get(log.transaction_index).ok_or_else(|| {
+                    LightError::InternalError("Receipt does not match block transactions".into())
+                })?;
+                log.transaction_hash = tx.hash();
+                Ok(log)
             })
             // Limit logs can return
             .take(self.consensus.config().get_logs_filter_max_limit.unwrap_or(usize::MAX - 1) + 1)
@@ -1030,6 +1043,7 @@ impl QueryService {
         // --> TryFuture<Vec<LocalizedLogEntry>>
 
         let mut matching: Vec<_> = stream.await?;
+        self.check_revision(revision)?;
         matching.reverse();
         debug!("Collected matching logs = {:?}", matching);
         Ok(matching)

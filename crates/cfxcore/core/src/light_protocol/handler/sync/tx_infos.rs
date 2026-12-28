@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    common::{FutureItem, PendingItem, SyncManager, TimeOrdered},
+    common::{SyncManager, TimeOrdered, WitnessCache},
     Witnesses,
 };
 use crate::{
@@ -20,14 +20,10 @@ use crate::{
     UniqueId,
 };
 use cfx_parameters::light::{
-    CACHE_TIMEOUT, MAX_TX_INFOS_IN_FLIGHT, TX_INFO_REQUEST_BATCH_SIZE,
-    TX_INFO_REQUEST_TIMEOUT,
+    MAX_TX_INFOS_IN_FLIGHT, TX_INFO_REQUEST_BATCH_SIZE, TX_INFO_REQUEST_TIMEOUT,
 };
 use cfx_types::{H256, U256};
-use futures::future::FutureExt;
-use lru_time_cache::LruCache;
 use network::{node_table::NodeId, NetworkContext};
-use parking_lot::RwLock;
 use primitives::{
     Receipt, SignedTransaction, TransactionIndex, TransactionStatus,
 };
@@ -52,8 +48,6 @@ pub struct TxInfoValidated {
     pub prior_gas_used: U256,
 }
 
-type PendingTxInfo = PendingItem<TxInfoValidated, ClonableError>;
-
 pub struct TxInfos {
     // helper API for retrieving ledger information
     ledger: LedgerInfo,
@@ -65,7 +59,7 @@ pub struct TxInfos {
     sync_manager: SyncManager<H256, MissingTxInfo>,
 
     // block txs received from full node
-    verified: Arc<RwLock<LruCache<H256, PendingTxInfo>>>,
+    verified: WitnessCache<H256, TxInfoValidated>,
 
     // witness sync manager
     pub witnesses: Arc<Witnesses>,
@@ -79,8 +73,7 @@ impl TxInfos {
         let ledger = LedgerInfo::new(consensus.clone());
         let sync_manager = SyncManager::new(peers.clone(), msgid::GET_TX_INFOS);
 
-        let cache = LruCache::with_expiry_duration(*CACHE_TIMEOUT);
-        let verified = Arc::new(RwLock::new(cache));
+        let verified = WitnessCache::new(witnesses.decisions.clone());
 
         TxInfos {
             ledger,
@@ -96,7 +89,7 @@ impl TxInfos {
         debug!(
             "tx info sync statistics: {:?}",
             Statistics {
-                cached: self.verified.read().len(),
+                cached: self.verified.len(),
                 in_flight: self.sync_manager.num_in_flight(),
                 waiting: self.sync_manager.num_waiting(),
             }
@@ -107,23 +100,13 @@ impl TxInfos {
     pub fn request_now(
         &self, io: &dyn NetworkContext, hash: H256,
     ) -> impl Future<Output = Result<TxInfoValidated>> {
-        let mut verified = self.verified.write();
-
-        if !verified.contains_key(&hash) {
+        self.verified.request(hash, &|| {
             let missing = std::iter::once(MissingTxInfo::new(hash));
 
             self.sync_manager.request_now(missing, |peer, hashes| {
                 self.send_request(io, peer, hashes)
             });
-        }
-
-        verified
-            .entry(hash)
-            .or_insert(PendingItem::pending())
-            .clear_error();
-
-        FutureItem::new(hash, self.verified.clone())
-            .map(|res| res.map_err(|e| e.into()))
+        })
     }
 
     #[inline]
@@ -149,28 +132,11 @@ impl TxInfos {
 
     #[inline]
     fn validate_and_store(&self, info: TxInfo) -> Result<()> {
-        let tx_hash = info.tx.hash();
-
-        // validate bloom
-        if let Err(e) = self.validate_and_store_tx_info(info) {
-            // forward error to both rpc caller(s) and sync handler
-            // so we need to make it clonable
-            let e = ClonableError::from(e);
-
-            self.verified
-                .write()
-                .entry(tx_hash)
-                .or_insert(PendingItem::pending())
-                .set_error(e.clone());
-
-            bail!(e);
-        }
-
-        Ok(())
+        self.verified
+            .validate_and_store(info.tx.hash(), || self.validate_tx_info(info))
     }
 
-    #[inline]
-    fn validate_and_store_tx_info(&self, info: TxInfo) -> Result<()> {
+    fn validate_tx_info(&self, info: TxInfo) -> Result<TxInfoValidated> {
         let TxInfo {
             epoch,
 
@@ -361,18 +327,12 @@ impl TxInfos {
             rpc_index: None,
         };
 
-        self.verified
-            .write()
-            .entry(tx_hash)
-            .or_insert(PendingItem::pending())
-            .set(TxInfoValidated {
-                tx,
-                receipt,
-                tx_index,
-                prior_gas_used,
-            });
-
-        Ok(())
+        Ok(TxInfoValidated {
+            tx,
+            receipt,
+            tx_index,
+            prior_gas_used,
+        })
     }
 
     #[inline]
@@ -384,7 +344,7 @@ impl TxInfos {
         self.sync_manager.insert_waiting(infos.into_iter());
 
         // trigger cache cleanup
-        self.verified.write().get(&Default::default());
+        self.verified.clean_up();
     }
 
     #[inline]

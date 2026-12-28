@@ -85,7 +85,7 @@ pub struct Witnesses {
     data_man: Arc<BlockDataManager>,
 
     state: RwLock<WitnessState>,
-    decisions: Arc<BlameVerificationChannel>,
+    pub(in crate::light_protocol) decisions: Arc<BlameVerificationChannel>,
 
     // helper API for retrieving ledger information
     ledger: LedgerInfo,

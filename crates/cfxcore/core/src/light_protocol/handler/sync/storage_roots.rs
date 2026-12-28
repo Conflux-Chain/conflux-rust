@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    common::{FutureItem, PendingItem, SyncManager, TimeOrdered},
+    common::{SyncManager, TimeOrdered, WitnessCache},
     state_roots::StateRoots,
 };
 use crate::{
@@ -19,14 +19,11 @@ use crate::{
     UniqueId,
 };
 use cfx_parameters::light::{
-    CACHE_TIMEOUT, MAX_STORAGE_ROOTS_IN_FLIGHT,
-    STORAGE_ROOT_REQUEST_BATCH_SIZE, STORAGE_ROOT_REQUEST_TIMEOUT,
+    MAX_STORAGE_ROOTS_IN_FLIGHT, STORAGE_ROOT_REQUEST_BATCH_SIZE,
+    STORAGE_ROOT_REQUEST_TIMEOUT,
 };
 use cfx_types::H160;
-use futures::future::FutureExt;
-use lru_time_cache::LruCache;
 use network::{node_table::NodeId, NetworkContext};
-use parking_lot::RwLock;
 use primitives::{StorageKey, StorageKeyWithSpace, StorageRoot};
 use std::{future::Future, sync::Arc};
 
@@ -40,8 +37,6 @@ struct Statistics {
 
 type MissingStorageRoot = TimeOrdered<StorageRootKey>;
 
-type PendingStorageRoot = PendingItem<StorageRoot, ClonableError>;
-
 pub struct StorageRoots {
     // series of unique request ids
     request_id_allocator: Arc<UniqueId>,
@@ -53,7 +48,7 @@ pub struct StorageRoots {
     sync_manager: SyncManager<StorageRootKey, MissingStorageRoot>,
 
     // state entries received from full node
-    verified: Arc<RwLock<LruCache<StorageRootKey, PendingStorageRoot>>>,
+    verified: WitnessCache<StorageRootKey, StorageRoot>,
 }
 
 impl StorageRoots {
@@ -64,8 +59,8 @@ impl StorageRoots {
         let sync_manager =
             SyncManager::new(peers.clone(), msgid::GET_STORAGE_ROOTS);
 
-        let cache = LruCache::with_expiry_duration(*CACHE_TIMEOUT);
-        let verified = Arc::new(RwLock::new(cache));
+        let verified =
+            WitnessCache::new(state_roots.witnesses.decisions.clone());
 
         StorageRoots {
             request_id_allocator,
@@ -80,7 +75,7 @@ impl StorageRoots {
         debug!(
             "storage root sync statistics: {:?}",
             Statistics {
-                cached: self.verified.read().len(),
+                cached: self.verified.len(),
                 in_flight: self.sync_manager.num_in_flight(),
                 waiting: self.sync_manager.num_waiting(),
             }
@@ -91,24 +86,14 @@ impl StorageRoots {
     pub fn request_now(
         &self, io: &dyn NetworkContext, epoch: u64, address: H160,
     ) -> impl Future<Output = Result<StorageRoot>> {
-        let mut verified = self.verified.write();
         let key = StorageRootKey { epoch, address };
-
-        if !verified.contains_key(&key) {
+        self.verified.request(key.clone(), &|| {
             let missing = std::iter::once(MissingStorageRoot::new(key.clone()));
 
             self.sync_manager.request_now(missing, |peer, keys| {
                 self.send_request(io, peer, keys)
             });
-        }
-
-        verified
-            .entry(key.clone())
-            .or_insert(PendingItem::pending())
-            .clear_error();
-
-        FutureItem::new(key, self.verified.clone())
-            .map(|res| res.map_err(|e| e.into()))
+        })
     }
 
     #[inline]
@@ -132,30 +117,10 @@ impl StorageRoots {
     pub fn validate_and_store(
         &self, key: StorageRootKey, root: StorageRoot, proof: StorageRootProof,
     ) -> Result<()> {
-        // validate storage root
-        if let Err(e) =
-            self.validate_storage_root(key.epoch, key.address, &root, proof)
-        {
-            // forward error to both rpc caller(s) and sync handler
-            // so we need to make it clonable
-            let e = ClonableError::from(e);
-
-            self.verified
-                .write()
-                .entry(key.clone())
-                .or_insert(PendingItem::pending())
-                .set_error(e.clone());
-
-            bail!(e);
-        }
-
-        // store storage root by storage root key
-        self.verified
-            .write()
-            .entry(key.clone())
-            .or_insert(PendingItem::pending())
-            .set(root);
-
+        self.verified.validate_and_store(key.clone(), || {
+            self.validate_storage_root(key.epoch, key.address, &root, proof)?;
+            Ok(root)
+        })?;
         self.sync_manager.remove_in_flight(&key);
 
         Ok(())
@@ -170,7 +135,7 @@ impl StorageRoots {
         self.sync_manager.insert_waiting(roots.into_iter());
 
         // trigger cache cleanup
-        self.verified.write().get(&Default::default());
+        self.verified.clean_up();
     }
 
     #[inline]

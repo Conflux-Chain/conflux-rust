@@ -133,8 +133,14 @@ pub enum BlameVerification {
 pub struct BlameVerificationChannel {
     sender: std_mpsc::Sender<BlameVerification>,
     receiver: Mutex<Option<std_mpsc::Receiver<BlameVerification>>>,
-    // Outstanding rewinds and the highest header still safe to serve.
-    rewinds: RwLock<(usize, u64)>,
+    rewinds: RwLock<Rewinds>,
+}
+
+struct Rewinds {
+    pending: usize,
+    height_limit: u64,
+    // Unlike the temporary limit, this survives the worker's acknowledgement.
+    revision: u64,
 }
 
 impl BlameVerificationChannel {
@@ -143,7 +149,11 @@ impl BlameVerificationChannel {
         Self {
             sender,
             receiver: Mutex::new(Some(receiver)),
-            rewinds: RwLock::new((0, u64::MAX)),
+            rewinds: RwLock::new(Rewinds {
+                pending: 0,
+                height_limit: u64::MAX,
+                revision: 0,
+            }),
         }
     }
 
@@ -158,9 +168,11 @@ impl BlameVerificationChannel {
         if let BlameVerification::RevertFrom(first) = decision {
             // Limit reads before enqueueing. A stopped worker cannot
             // acknowledge the rewind, so the revoked roots stay hidden.
-            let (count, limit) = &mut *self.rewinds.write();
-            *count += 1;
-            *limit = (*limit).min(first.saturating_sub(1));
+            let mut state = self.rewinds.write();
+            state.pending += 1;
+            state.height_limit =
+                state.height_limit.min(first.saturating_sub(1));
+            state.revision += 1;
         }
         if self.sender.send(decision).is_err() {
             warn!("Witness worker stopped receiving blame decisions");
@@ -168,14 +180,16 @@ impl BlameVerificationChannel {
     }
 
     pub fn rewind_applied(&self) {
-        let (count, limit) = &mut *self.rewinds.write();
-        *count -= 1;
-        if *count == 0 {
-            *limit = u64::MAX;
+        let mut state = self.rewinds.write();
+        state.pending -= 1;
+        if state.pending == 0 {
+            state.height_limit = u64::MAX;
         }
     }
 
-    pub fn height_limit(&self) -> u64 { self.rewinds.read().1 }
+    pub fn height_limit(&self) -> u64 { self.rewinds.read().height_limit }
+
+    pub fn revision(&self) -> u64 { self.rewinds.read().revision }
 }
 
 pub struct Notifications {
