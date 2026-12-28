@@ -123,10 +123,11 @@ impl StateEntries {
     pub fn validate_and_store(
         &self, key: StateKey, entry: Option<Vec<u8>>, proof: StateEntryProof,
     ) -> Result<()> {
-        self.verified.validate_and_store(key.clone(), || {
-            self.validate_state_entry(key.epoch, &key.key, &entry, proof)?;
-            Ok(entry)
-        })?;
+        self.verified
+            .validate_and_store(key.clone(), key.epoch, || {
+                self.validate_state_entry(key.epoch, &key.key, &entry, proof)?;
+                Ok(entry)
+            })?;
         self.sync_manager.remove_in_flight(&key);
 
         Ok(())

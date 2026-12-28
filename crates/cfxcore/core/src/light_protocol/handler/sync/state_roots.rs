@@ -125,7 +125,7 @@ impl StateRoots {
     pub fn validate_and_store(
         &self, epoch: u64, state_root: StateRoot,
     ) -> Result<()> {
-        self.verified.validate_and_store(epoch, || {
+        self.verified.validate_and_store(epoch, epoch, || {
             self.validate_state_root(epoch, &state_root)?;
             Ok(state_root)
         })?;

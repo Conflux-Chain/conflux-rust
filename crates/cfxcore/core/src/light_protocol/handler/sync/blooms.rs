@@ -110,7 +110,7 @@ impl Blooms {
 
     #[inline]
     pub fn validate_and_store(&self, epoch: u64, bloom: Bloom) -> Result<()> {
-        self.verified.validate_and_store(epoch, || {
+        self.verified.validate_and_store(epoch, epoch, || {
             self.validate_bloom(epoch, bloom)?;
             Ok(bloom)
         })?;

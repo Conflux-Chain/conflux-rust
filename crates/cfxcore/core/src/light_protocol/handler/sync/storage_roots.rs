@@ -117,10 +117,16 @@ impl StorageRoots {
     pub fn validate_and_store(
         &self, key: StorageRootKey, root: StorageRoot, proof: StorageRootProof,
     ) -> Result<()> {
-        self.verified.validate_and_store(key.clone(), || {
-            self.validate_storage_root(key.epoch, key.address, &root, proof)?;
-            Ok(root)
-        })?;
+        self.verified
+            .validate_and_store(key.clone(), key.epoch, || {
+                self.validate_storage_root(
+                    key.epoch,
+                    key.address,
+                    &root,
+                    proof,
+                )?;
+                Ok(root)
+            })?;
         self.sync_manager.remove_in_flight(&key);
 
         Ok(())

@@ -7,7 +7,7 @@ use cfx_types::H256;
 use log::warn;
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{mpsc as std_mpsc, Arc},
     time::Duration,
 };
@@ -136,11 +136,15 @@ pub struct BlameVerificationChannel {
     rewinds: RwLock<Rewinds>,
 }
 
+// Retain only a bounded window. Older readers must revalidate.
+const REWIND_HISTORY: usize = 64;
+
 struct Rewinds {
     pending: usize,
     height_limit: u64,
     // Unlike the temporary limit, this survives the worker's acknowledgement.
     revision: u64,
+    first_heights: VecDeque<u64>,
 }
 
 impl BlameVerificationChannel {
@@ -153,6 +157,7 @@ impl BlameVerificationChannel {
                 pending: 0,
                 height_limit: u64::MAX,
                 revision: 0,
+                first_heights: VecDeque::new(),
             }),
         }
     }
@@ -173,6 +178,10 @@ impl BlameVerificationChannel {
             state.height_limit =
                 state.height_limit.min(first.saturating_sub(1));
             state.revision += 1;
+            if state.first_heights.len() == REWIND_HISTORY {
+                state.first_heights.pop_front();
+            }
+            state.first_heights.push_back(first);
         }
         if self.sender.send(decision).is_err() {
             warn!("Witness worker stopped receiving blame decisions");
@@ -190,6 +199,21 @@ impl BlameVerificationChannel {
     pub fn height_limit(&self) -> u64 { self.rewinds.read().height_limit }
 
     pub fn revision(&self) -> u64 { self.rewinds.read().revision }
+
+    /// Did every rewind since `revision` leave `height` in the verified prefix?
+    pub fn unchanged_through(&self, revision: u64, height: u64) -> bool {
+        let state = self.rewinds.read();
+        let Some(count) = state.revision.checked_sub(revision) else {
+            return false;
+        };
+        count <= state.first_heights.len() as u64
+            && state
+                .first_heights
+                .iter()
+                .rev()
+                .take(count as usize)
+                .all(|&first| height < first)
+    }
 }
 
 pub struct Notifications {
@@ -216,6 +240,21 @@ mod tests {
     use futures::future::join3;
     use rand::Rng;
     use tokio::runtime::Runtime;
+
+    #[test]
+    fn expired_rewind_history_requires_revalidation() {
+        let channel = super::BlameVerificationChannel::new();
+        let start = channel.revision();
+        for _ in 0..super::REWIND_HISTORY {
+            channel.send(super::BlameVerification::RevertFrom(20));
+            channel.rewind_applied();
+        }
+        assert!(channel.unchanged_through(start, 19));
+        assert!(!channel.unchanged_through(start, 20));
+        channel.send(super::BlameVerification::RevertFrom(21));
+        assert!(!channel.unchanged_through(start, 19));
+        assert!(channel.unchanged_through(start + 1, 19));
+    }
 
     #[test]
     fn test_sync() {

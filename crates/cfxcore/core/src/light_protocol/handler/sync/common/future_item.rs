@@ -6,7 +6,9 @@ use crate::{
     channel::BlameVerificationChannel,
     light_protocol::error::{ClonableError, Error},
 };
-use cfx_parameters::light::CACHE_TIMEOUT;
+use cfx_parameters::{
+    consensus::DEFERRED_STATE_EPOCH_COUNT, light::CACHE_TIMEOUT,
+};
 use futures::FutureExt;
 use lru_time_cache::LruCache;
 use parking_lot::RwLock;
@@ -136,10 +138,15 @@ where
 
 // A successful proof is reusable only on the pivot history that verified it.
 // Block/transaction bodies keyed by their own hash use FutureItem directly.
-type Verified<V> = PendingItem<(u64, V), ClonableError>;
+#[derive(Clone)]
+struct Verified<V> {
+    revision: u64,
+    height: u64,
+    value: V,
+}
 
 pub struct WitnessCache<K, V> {
-    entries: Arc<RwLock<LruCache<K, Verified<V>>>>,
+    entries: Arc<RwLock<LruCache<K, PendingItem<Verified<V>, ClonableError>>>>,
     decisions: Arc<BlameVerificationChannel>,
 }
 
@@ -157,10 +164,12 @@ impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
 
     pub fn get(&self, key: &K) -> Option<V> {
         match self.entries.write().get(key) {
-            Some(PendingItem::Ready((rev, value)))
-                if *rev == self.decisions.revision() =>
+            Some(PendingItem::Ready(item))
+                if self
+                    .decisions
+                    .unchanged_through(item.revision, item.height) =>
             {
-                Some(value.clone())
+                Some(item.value.clone())
             }
             _ => None,
         }
@@ -174,7 +183,10 @@ impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
         let revision = decisions.revision();
         let needed = match cache.get(&key) {
             Some(PendingItem::Pending(_)) => false,
-            Some(PendingItem::Ready((rev, _))) => *rev != revision,
+            Some(PendingItem::Ready(item)) => {
+                item.revision != revision
+                    && !decisions.unchanged_through(item.revision, item.height)
+            }
             _ => true,
         };
         if needed {
@@ -183,24 +195,29 @@ impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
             send();
         }
         FutureItem::new(key, self.entries.clone()).map(move |result| {
-            let (verified, value) = result.map_err(Into::<Error>::into)?;
-            if verified != revision || decisions.revision() != revision {
+            let item = result.map_err(Into::<Error>::into)?;
+            // Both the request and its answer must survive each intervening
+            // rewind.
+            if !decisions
+                .unchanged_through(revision.min(item.revision), item.height)
+            {
                 return Err(Error::InternalError(
                     "Pivot changed during light query".into(),
                 ));
             }
-            Ok(value)
+            Ok(item.value)
         })
     }
 
     pub fn validate_and_store(
-        &self, key: K, verify: impl FnOnce() -> Result<V, Error>,
+        &self, key: K, epoch: u64, verify: impl FnOnce() -> Result<V, Error>,
     ) -> Result<(), Error> {
+        let height = epoch.saturating_add(DEFERRED_STATE_EPOCH_COUNT);
         let revision = self.decisions.revision();
         let result = verify();
         let mut cache = self.entries.write();
         let entry = cache.entry(key).or_insert(PendingItem::pending());
-        let result = if revision == self.decisions.revision() {
+        let result = if self.decisions.unchanged_through(revision, height) {
             result
         } else {
             Err(Error::InternalError(
@@ -209,7 +226,11 @@ impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
         };
         match result {
             Ok(value) => {
-                entry.set((revision, value));
+                entry.set(Verified {
+                    revision,
+                    height,
+                    value,
+                });
                 Ok(())
             }
             Err(error) => {
@@ -241,7 +262,7 @@ mod tests {
         let decisions =
             Notifications::init().blame_verification_results.clone();
         let cache = WitnessCache::new(decisions.clone());
-        cache.validate_and_store(7u64, || Ok(45u64)).unwrap();
+        cache.validate_and_store(7u64, 7, || Ok(45u64)).unwrap();
         let read = cache.request(7, &|| panic!("expected cached value"));
         decisions.send(BlameVerification::RevertFrom(7));
         decisions.rewind_applied();
@@ -253,7 +274,7 @@ mod tests {
         let first = cache.request(7, &send);
         let second = cache.request(7, &send);
         assert_eq!(requests.get(), 1);
-        cache.validate_and_store(7, || Ok(52)).unwrap();
+        cache.validate_and_store(7, 7, || Ok(52)).unwrap();
         for answer in [first, second] {
             assert_eq!(answer.now_or_never().unwrap().unwrap(), 52);
         }
@@ -266,7 +287,7 @@ mod tests {
             Notifications::init().blame_verification_results.clone();
         let cache = WitnessCache::new(decisions.clone());
         let read = cache.request(7u64, &|| {});
-        let result = cache.validate_and_store(7, || {
+        let result = cache.validate_and_store(7, 7, || {
             decisions.send(BlameVerification::RevertFrom(7));
             decisions.rewind_applied();
             Ok(45u64)
@@ -275,8 +296,35 @@ mod tests {
         assert!(read.now_or_never().unwrap().is_err());
         assert_eq!(cache.get(&7), None);
         let retry = cache.request(7, &|| {});
-        cache.validate_and_store(7, || Ok(52)).unwrap();
+        cache.validate_and_store(7, 7, || Ok(52)).unwrap();
         assert_eq!(retry.now_or_never().unwrap().unwrap(), 52);
+    }
+
+    #[test]
+    fn only_rewinds_reaching_the_proof_height_invalidate_answers() {
+        let decisions =
+            Notifications::init().blame_verification_results.clone();
+        let rewind = |first| {
+            decisions.send(BlameVerification::RevertFrom(first));
+            decisions.rewind_applied();
+        };
+        let height = 7 + super::DEFERRED_STATE_EPOCH_COUNT;
+        let cache = WitnessCache::new(decisions.clone());
+        let pending = cache.request(42u64, &|| {});
+        cache
+            .validate_and_store(42, 7, || {
+                rewind(height + 1);
+                Ok(55u64)
+            })
+            .unwrap();
+        assert_eq!(pending.now_or_never().unwrap().unwrap(), 55);
+        rewind(height + 2);
+        assert_eq!(cache.get(&42), Some(55));
+        let read = cache.request(42, &|| panic!("unaffected cache miss"));
+        rewind(height);
+        rewind(height + 3);
+        assert!(read.now_or_never().unwrap().is_err());
+        assert_eq!(cache.get(&42), None);
     }
 
     #[test]

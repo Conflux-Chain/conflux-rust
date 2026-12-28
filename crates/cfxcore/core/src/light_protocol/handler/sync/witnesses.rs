@@ -184,9 +184,9 @@ impl Witnesses {
     }
 
     pub fn update_witness(&self, decision: BlameVerification) {
-        let mut state = self.state.write();
         match decision {
             BlameVerification::RevertFrom(first) => {
+                let mut state = self.state.write();
                 // The verifier always restarts at a range boundary, even
                 // when it cannot select a replacement yet.
                 state.latest = state.latest.min(first.saturating_sub(1));
@@ -197,10 +197,15 @@ impl Witnesses {
                 self.decisions.rewind_applied();
             }
             BlameVerification::Unblamed(height) => {
+                // This worker publishes heights in order. Until publication
+                // the new height is invisible, so old readers need not wait
+                // for the database write.
                 self.data_man.remove_blamed_header_verified_roots(height);
-                state.latest = height;
+                self.state.write().latest = height;
             }
-            BlameVerification::CoveredThrough(height) => state.latest = height,
+            BlameVerification::CoveredThrough(height) => {
+                self.state.write().latest = height
+            }
             BlameVerification::Witness { first, header } => {
                 let height = header.height();
                 let blame = u64::from(header.blame());
@@ -208,6 +213,7 @@ impl Witnesses {
                 let hash = Self::lowest_blamed_height(height, blame)
                     .filter(|&start| start <= first)
                     .map(|_| header.hash());
+                let mut state = self.state.write();
                 state.pending.insert(height, (first, hash));
                 state.latest = first;
                 if hash.is_some() {

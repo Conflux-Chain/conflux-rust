@@ -601,6 +601,7 @@ impl QueryService {
         //       peers cannot provide non-existence proofs for transactions.
         // FIXME: is there a better way?
         let TxInfoValidated {
+            epoch,
             tx,
             receipt,
             tx_index,
@@ -615,7 +616,7 @@ impl QueryService {
             .and_then(|e| self.handler.witnesses.root_hashes_of(e).ok())
             .map(|roots| roots.state_root_hash);
 
-        self.check_revision(revision)?;
+        self.check_revision(revision, epoch)?;
         Ok(TxInfo {
             tx,
             maybe_block_number,
@@ -919,8 +920,16 @@ impl QueryService {
         }
     }
 
-    fn check_revision(&self, revision: u64) -> Result<(), LightError> {
-        if self.handler.witnesses.decisions.revision() != revision {
+    fn check_revision(
+        &self, revision: u64, epoch: u64,
+    ) -> Result<(), LightError> {
+        let height = epoch.saturating_add(DEFERRED_STATE_EPOCH_COUNT);
+        if !self
+            .handler
+            .witnesses
+            .decisions
+            .unchanged_through(revision, height)
+        {
             return Err(LightError::InternalError(
                 "Pivot changed during light query".into(),
             ));
@@ -939,6 +948,8 @@ impl QueryService {
             .get_filter_epochs(&filter)
             .map_err(|e| format!("{}", e))?;
 
+        // Both filter variants return epochs in descending order.
+        let highest = epochs.first().copied();
         debug!("Executing filter on epochs {:?}", epochs);
 
         // construct blooms for matching epochs
@@ -1043,7 +1054,9 @@ impl QueryService {
         // --> TryFuture<Vec<LocalizedLogEntry>>
 
         let mut matching: Vec<_> = stream.await?;
-        self.check_revision(revision)?;
+        if let Some(epoch) = highest {
+            self.check_revision(revision, epoch)?;
+        }
         matching.reverse();
         debug!("Collected matching logs = {:?}", matching);
         Ok(matching)
