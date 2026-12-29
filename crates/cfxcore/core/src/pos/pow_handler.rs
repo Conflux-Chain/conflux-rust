@@ -12,12 +12,15 @@ use parking_lot::RwLock;
 use pow_types::{PowInterface, StakingEvent};
 use std::{
     sync::{atomic::Ordering, Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
 
 // TODO(lpl): Decide the value.
 pub const POS_TERM_EPOCHS: u64 = 60;
+
+/// Interval of progress logs while PoS waits for PoW to catch up.
+const WAIT_POW_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 pub struct PowHandler {
     executor: Handle,
@@ -237,23 +240,51 @@ impl PowInterface for PowHandler {
             tokio::time::sleep(Duration::from_millis(200)).await
         }
         // TODO(lpl): Wait for last_decision is stable?
+        let wait_start = Instant::now();
+        let mut last_progress_log = wait_start;
         loop {
             // Check epoch hash set to see if last_decision is processed and is
             // on the pivot chain. Note that for full nodes, there
             // is no other persisted data to check for old blocks.
             {
-                if self
+                let pow_consensus = self
                     .pow_consensus
                     .read()
                     .as_ref()
                     .unwrap()
                     .upgrade()
-                    .unwrap()
+                    .unwrap();
+                if pow_consensus
                     .inner
                     .read()
                     .pivot_block_processed(&last_decision)
                 {
+                    let waited = wait_start.elapsed();
+                    if waited >= WAIT_POW_PROGRESS_LOG_INTERVAL {
+                        info!(
+                            "PoS catch-up: PoW has processed pivot decision {:?}, \
+                             PoS waited {:?}",
+                            last_decision, waited
+                        );
+                    }
                     return;
+                }
+                // PoS catch-up is blocked here until PoW syncs to this
+                // pivot decision, so log it to explain why both look idle.
+                if last_progress_log.elapsed() >= WAIT_POW_PROGRESS_LOG_INTERVAL
+                {
+                    last_progress_log = Instant::now();
+                    info!(
+                        "PoS catch-up: waiting for PoW to process pivot decision \
+                         {:?} (height {}), PoW best epoch {}, waited {:?}",
+                        last_decision,
+                        pow_consensus
+                            .data_man
+                            .block_height_by_hash(&last_decision)
+                            .map_or("unknown".to_string(), |h| h.to_string()),
+                        pow_consensus.best_epoch_number(),
+                        wait_start.elapsed(),
+                    );
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await

@@ -11,7 +11,7 @@ use std::{
         Arc,
     },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cfx_parameters::consensus_internal::ELASTICITY_MULTIPLIER;
@@ -61,6 +61,8 @@ const BLOCK_INVALID: u8 = 0;
 const BLOCK_HEADER_ONLY: u8 = 1;
 const BLOCK_HEADER_GRAPH_READY: u8 = 2;
 const BLOCK_GRAPH_READY: u8 = 3;
+/// Interval of progress logs while recovering block headers from db.
+const RECOVER_PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 fn verify_parent_timestamp(
     parent_timestamp: u64, timestamp: u64,
@@ -1327,7 +1329,21 @@ impl SynchronizationGraph {
         // era but are missed in db. The missed blocks will be fetched from
         // peers.
         let mut missed_hashes = HashSet::new();
+        let recover_start = Instant::now();
+        let mut last_progress_log = recover_start;
+        let mut recovered_header_count: usize = 0;
         while let Some(hash) = queue.pop_front() {
+            if last_progress_log.elapsed() >= RECOVER_PROGRESS_LOG_INTERVAL {
+                last_progress_log = Instant::now();
+                info!(
+                    "Recovering block headers from db: {} headers loaded, \
+                     {} in queue, {} missing, elapsed {:?}",
+                    recovered_header_count,
+                    queue.len(),
+                    missed_hashes.len(),
+                    recover_start.elapsed(),
+                );
+            }
             if hash == genesis_hash {
                 // Genesis block is already in consensus graph.
                 continue;
@@ -1359,6 +1375,7 @@ impl SynchronizationGraph {
                     true,  /* insert_to_consensus */
                     false, /* persistent */
                 );
+                recovered_header_count += 1;
                 let parent = block_header.parent_hash().clone();
                 let referees = block_header.referee_hashes().clone();
                 if !visited_blocks.contains(&parent) {
@@ -1381,7 +1398,15 @@ impl SynchronizationGraph {
             self.inner.read().not_ready_blocks_frontier.get_frontier()
         );
 
-        info!("Finish reconstructing the pivot chain of length {}, start to sync from peers", self.consensus.best_epoch_number());
+        info!(
+            "Finish reconstructing the pivot chain of length {}, start to sync from peers. \
+             {} headers loaded from db in {:?}, {} missing; \
+             the consensus worker may still be processing them",
+            self.consensus.best_epoch_number(),
+            recovered_header_count,
+            recover_start.elapsed(),
+            missed_hashes.len(),
+        );
     }
 
     /// Only headers already in the arena can receive a block body.
@@ -2044,6 +2069,7 @@ impl SynchronizationGraph {
     /// Return `true` if we do not need to reconstruct consensus, or all blocks
     /// in the new consensus graph already have bodies.
     pub fn complete_filling_block_bodies(&self) -> bool {
+        let start = Instant::now();
         {
             let inner = &mut *self.inner.write();
 
@@ -2058,6 +2084,10 @@ impl SynchronizationGraph {
                         && inner.arena[*index].block_ready
                 })
                 .collect();
+            info!(
+                "Block bodies are filled, start verifying {} received block bodies",
+                received.len()
+            );
             let mut invalid_frontier = Vec::new();
             for index in received {
                 if let Err(e) = inner
@@ -2074,6 +2104,11 @@ impl SynchronizationGraph {
             let invalid_set =
                 self.propagate_graph_status(inner, invalid_frontier);
             inner.process_invalid_blocks(&invalid_set);
+            info!(
+                "Finish verifying received block bodies in {:?}, {} invalid blocks",
+                start.elapsed(),
+                invalid_set.len()
+            );
 
             // Iterating over `hash_to_arena_indices` might be more efficient
             // than iterating over `arena`.
@@ -2137,8 +2172,20 @@ impl SynchronizationGraph {
                 }
             }
         }
+        info!(
+            "Start constructing pivot chain state. This may execute many \
+             epochs and take a long time; see `construct_pivot_state` logs \
+             for progress"
+        );
+        let construct_start = Instant::now();
         self.consensus.construct_pivot_state();
         self.inner.write().locked_for_catchup = false;
+        info!(
+            "Finish constructing pivot chain state in {:?}, \
+             completing block bodies took {:?} in total",
+            construct_start.elapsed(),
+            start.elapsed()
+        );
         true
     }
 

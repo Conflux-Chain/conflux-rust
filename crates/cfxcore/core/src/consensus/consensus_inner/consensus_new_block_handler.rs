@@ -31,6 +31,7 @@ use std::{
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     slice::Iter,
     sync::Arc,
+    time::Instant,
 };
 
 pub struct ConsensusNewBlockHandler {
@@ -2028,6 +2029,24 @@ impl ConsensusNewBlockHandler {
         );
 
         let confirmed_epoch_num = meter.get_confirmed_epoch_num();
+        let first_compute_pivot_index =
+            max(start_compute_epoch_pivot_index, start_pivot_index + 1);
+        let compute_epoch_count =
+            end_index.saturating_sub(first_compute_pivot_index);
+        if compute_epoch_count > 0 {
+            info!(
+                "construct_pivot_state: start computing {} epochs from height {} to {}, \
+                 pivot chain height from {} to {}",
+                compute_epoch_count,
+                inner.arena[inner.pivot_chain[first_compute_pivot_index]].height,
+                inner.arena[inner.pivot_chain[end_index - 1]].height,
+                inner.arena[inner.pivot_chain[start_pivot_index]].height,
+                inner.arena[inner.pivot_chain[inner.pivot_chain.len() - 1]]
+                    .height,
+            );
+        }
+        let construct_start = Instant::now();
+        let mut computed_epoch_count: usize = 0;
         for pivot_index in start_pivot_index + 1..end_index {
             let pivot_arena_index = inner.pivot_chain[pivot_index];
             let pivot_hash = inner.arena[pivot_arena_index].hash;
@@ -2052,11 +2071,18 @@ impl ConsensusNewBlockHandler {
             }
 
             info!(
-                "construct_pivot_state: index {} height {} compute_epoch {}.",
-                pivot_index, height, compute_epoch,
+                "construct_pivot_state: index {} height {} compute_epoch {}. \
+                 computed {}/{} epochs, elapsed {:?}",
+                pivot_index,
+                height,
+                compute_epoch,
+                computed_epoch_count,
+                compute_epoch_count,
+                construct_start.elapsed(),
             );
 
             if compute_epoch {
+                computed_epoch_count += 1;
                 let reward_execution_info = self
                     .executor
                     .get_reward_execution_info(inner, pivot_arena_index);
@@ -2115,6 +2141,14 @@ impl ConsensusNewBlockHandler {
                         ));
                 }
             }
+        }
+
+        if compute_epoch_count > 0 {
+            info!(
+                "construct_pivot_state: finish computing {} epochs in {:?}",
+                computed_epoch_count,
+                construct_start.elapsed(),
+            );
         }
 
         inner

@@ -94,6 +94,8 @@ const EPOCH_SYNC_MAX_RETRY_COUNT: u64 = 20;
 const EPOCH_SYNC_RESTART_TIMEOUT_S: u64 = 60 * 10;
 const EPOCH_SYNC_MAX_INFLIGHT: u64 = 300;
 const EPOCH_SYNC_BATCH_SIZE: u64 = 30;
+/// Log a phase update that keeps `phase_manager_lock` longer than this.
+const SLOW_PHASE_UPDATE_LOG_THRESHOLD: Duration = Duration::from_secs(5);
 
 fn peer_epoch_request_until(until: u64, best_epoch: u64) -> u64 {
     if best_epoch < until {
@@ -364,6 +366,10 @@ pub struct SynchronizationProtocolHandler {
     #[ignore_malloc_size_of = "only stores reference to others"]
     pub phase_manager: SynchronizationPhaseManager,
     pub phase_manager_lock: Mutex<u32>,
+    /// When the in-progress `update_sync_phase` round acquired
+    /// `phase_manager_lock`. Used only for logging long-running phase work.
+    #[ignore_malloc_size_of = "only used for logging"]
+    phase_update_started_at: Mutex<Option<Instant>>,
 
     // Worker task queue for recover public
     #[ignore_malloc_size_of = "channels are not handled in MallocSizeOf"]
@@ -471,6 +477,7 @@ impl SynchronizationProtocolHandler {
                 consensus,
             ),
             phase_manager_lock: Mutex::new(0),
+            phase_update_started_at: Mutex::new(None),
             recover_public_queue,
             local_message: AsyncTaskQueue::new(
                 SyncHandlerWorkType::LocalMessage,
@@ -1661,6 +1668,8 @@ impl SynchronizationProtocolHandler {
     pub fn update_sync_phase(&self, io: &dyn NetworkContext) {
         match self.phase_manager_lock.try_lock() {
             Some(_pm_lock) => {
+                let started_at = Instant::now();
+                *self.phase_update_started_at.lock() = Some(started_at);
                 self.phase_manager.try_initialize(io, self);
                 loop {
                     // Allow multiple phase changes in one round.
@@ -1677,9 +1686,37 @@ impl SynchronizationProtocolHandler {
                         break;
                     }
                 }
+                *self.phase_update_started_at.lock() = None;
+                let elapsed = started_at.elapsed();
+                if elapsed >= SLOW_PHASE_UPDATE_LOG_THRESHOLD {
+                    info!(
+                        "Sync phase update finished after {:?}, current phase: {}",
+                        elapsed,
+                        self.phase_manager.get_current_phase().name()
+                    );
+                }
             }
             None => {
                 debug!("update_sync_phase: phase_manager locked by another IO Worker");
+                // A phase transition may run long synchronous work (e.g.
+                // verifying block bodies and executing all epochs in
+                // `CatchUpFillBlockBodyPhase`). Keep the periodic log alive
+                // so the node does not look stuck. Do not take graph or
+                // consensus locks here because they may be held by that work.
+                let started_at = *self.phase_update_started_at.lock();
+                if let Some(started_at) = started_at {
+                    let elapsed = started_at.elapsed();
+                    if elapsed >= SLOW_PHASE_UPDATE_LOG_THRESHOLD {
+                        info!(
+                            "Catch-up mode: {}, sync phase {} is still processing for {:?} \
+                             (e.g. verifying block bodies or executing epochs), \
+                             see the phase-specific logs for progress",
+                            self.catch_up_mode(),
+                            self.phase_manager.get_current_phase().name(),
+                            elapsed,
+                        );
+                    }
+                }
                 return;
             }
         }
@@ -1699,12 +1736,49 @@ impl SynchronizationProtocolHandler {
                 need_notify.push(*peer);
             }
         }
-        info!(
-            "Catch-up mode: {}, latest epoch: {} missing_bodies: {}",
-            catch_up_mode,
-            self.graph.consensus.best_epoch_number(),
-            self.graph.inner.read().block_to_fill_set.len()
-        );
+        let (missing_bodies, pos_not_ready_blocks, pos_verifier) = {
+            let inner = self.graph.inner.read();
+            (
+                inner.block_to_fill_set.len(),
+                inner.pos_not_ready_blocks_frontier.len(),
+                inner.pos_verifier.clone(),
+            )
+        };
+        if catch_up_mode {
+            let pos_status = match pos_verifier.latest_committed_summary() {
+                Some((epoch, round, pivot_decision)) => format!(
+                    "epoch {} round {} pivot decision height {}",
+                    epoch,
+                    round,
+                    self.graph
+                        .data_man
+                        .block_height_by_hash(&pivot_decision)
+                        .map_or("unknown".to_string(), |h| h.to_string()),
+                ),
+                None => "not started".to_string(),
+            };
+            info!(
+                "Catch-up mode: {}, latest epoch: {} missing_bodies: {}, \
+                 phase: {}, peer median epoch: {}, \
+                 blocks blocked by PoS (frontier): {}, PoS committed: {}",
+                catch_up_mode,
+                self.graph.consensus.best_epoch_number(),
+                missing_bodies,
+                self.phase_manager.get_current_phase().name(),
+                self.syn
+                    .median_epoch_from_normal_peers()
+                    .map_or("unknown".to_string(), |e| e.to_string()),
+                pos_not_ready_blocks,
+                pos_status,
+            );
+        } else {
+            info!(
+                "Catch-up mode: {}, latest epoch: {} missing_bodies: {}",
+                catch_up_mode,
+                self.graph.consensus.best_epoch_number(),
+                missing_bodies,
+            );
+        }
 
         DynamicCapability::NormalPhase(!catch_up_mode)
             .broadcast_with_peers(io, need_notify);

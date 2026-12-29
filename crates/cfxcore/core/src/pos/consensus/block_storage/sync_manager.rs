@@ -144,6 +144,16 @@ impl BlockStore {
         }
 
         if !pending.is_empty() {
+            // Use the `log` crate so PoS catch-up progress also appears in
+            // the main node log, not only in the PoS log.
+            log::info!(
+                "PoS catch-up: fetched {} blocks (round {} to {}), local root round {}, \
+                 executing and committing them",
+                pending.len(),
+                pending.last().map_or(0, |b| b.round()),
+                pending.first().map_or(0, |b| b.round()),
+                self.root().round(),
+            );
             // Execute the blocks in catch_up mode.
             while let Some(block) = pending.pop() {
                 // We may receive more blocks than needed in a batch, so check
