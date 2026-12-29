@@ -15,7 +15,7 @@ mod tests;
 pub use self::{
     archive::V2ArchiveState,
     state::V2State,
-    state_manager::V2StateManager,
+    state_manager::{V2SnapshotRestorer, V2StateManager},
 };
 
 use crate::impls::errors::Result;

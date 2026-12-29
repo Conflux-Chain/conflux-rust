@@ -20,7 +20,8 @@ use super::{
     delta_mpt::{V2DeltaMpt, V2TrieNode},
     flat_state::FlatStateManager,
     rocksdb_store::{
-        RocksDbSnapshotMpt, V2RocksDb, META_CURRENT_SNAPSHOT_EPOCH,
+        RocksDbSnapshotMpt, V2RocksDb, CF_FLAT_STATE, CF_SNAPSHOT_KV,
+        CF_SNAPSHOT_MPT, META_CURRENT_SNAPSHOT_EPOCH,
         META_CURRENT_SNAPSHOT_ROOT, META_FLAT_TIP_EPOCH,
         META_SNAPSHOT_ROOT_PREFIX,
     },
@@ -540,6 +541,24 @@ impl V2StateManager {
         Ok(Some(window_epochs[lo].0))
     }
 
+    /// Begin a streaming snapshot restore into v2 RocksDB (`CF_SNAPSHOT_KV`,
+    /// `CF_FLAT_STATE`, and `CF_SNAPSHOT_MPT`).
+    pub fn begin_streaming_snapshot_restore(
+        self: &Arc<Self>, snapshot_epoch_id: EpochId,
+        expected_merkle_root: MerkleHash,
+    ) -> Result<V2SnapshotRestorer> {
+        let _guard = self.snapshot_transition_lock.lock();
+        self.db.clear_cf(CF_SNAPSHOT_MPT)?;
+        self.db.clear_cf(CF_SNAPSHOT_KV)?;
+        self.db.clear_cf(CF_FLAT_STATE)?;
+        Ok(V2SnapshotRestorer {
+            manager: self.clone(),
+            snapshot_epoch_id,
+            expected_merkle_root,
+            staged_kvs: Vec::new(),
+        })
+    }
+
     pub fn graceful_shutdown(&self) {
         let (flat_ops, flat_tip) = {
             let mut flat = self.flat_state.write();
@@ -637,6 +656,76 @@ impl V2StateManager {
         // Prevent unused warning on HashSet if pruned later.
         let _ = HashSet::<EpochId>::new;
         Ok(epochs)
+    }
+}
+
+/// Streaming snapshot restorer for v2 storage (§4.3.2): writes each verified
+/// chunk directly into `CF_SNAPSHOT_KV` + `CF_FLAT_STATE`, then parallel-sorts
+/// staged keys and constructs `CF_SNAPSHOT_MPT` in-place during `finalize`.
+pub struct V2SnapshotRestorer {
+    manager: Arc<V2StateManager>,
+    snapshot_epoch_id: EpochId,
+    expected_merkle_root: MerkleHash,
+    staged_kvs: Vec<MptKeyValue>,
+}
+
+impl V2SnapshotRestorer {
+    pub fn append_chunk(
+        &mut self, keys: &[Vec<u8>], values: &[Vec<u8>],
+    ) -> Result<()> {
+        self.manager.db.write_snapshot_restore_chunk(keys, values)?;
+        self.staged_kvs.reserve(keys.len());
+        for (k, v) in keys.iter().zip(values.iter()) {
+            self.staged_kvs
+                .push((k.clone(), v.clone().into_boxed_slice()));
+        }
+        Ok(())
+    }
+
+    pub fn finalize(mut self) -> Result<MerkleHash> {
+        let _guard = self.manager.snapshot_transition_lock.lock();
+        if self.staged_kvs.len() >= 256 {
+            self.staged_kvs.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        } else {
+            self.staged_kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        self.staged_kvs.dedup_by(|a, b| a.0 == b.0);
+
+        let mut mpt = RocksDbSnapshotMpt::new(&self.manager.db)?;
+        let computed_root = MptMerger::new(None, &mut mpt)
+            .merge_insertion_deletion_separated(
+                VecDeleteIter {
+                    inner: Vec::new().into_iter(),
+                },
+                VecSetIter {
+                    inner: self.staged_kvs.into_iter(),
+                },
+                false,
+            )?;
+        if computed_root != self.expected_merkle_root {
+            return Err(Error::Msg(format!(
+                "v2 streaming snapshot restore merkle root mismatch: expected {:?}, computed {:?}",
+                self.expected_merkle_root, computed_root
+            )));
+        }
+
+        let (mpt_overlay, _) = mpt.into_changes();
+        self.manager.db.commit_streaming_snapshot_mpt(
+            &self.snapshot_epoch_id,
+            &computed_root,
+            mpt_overlay,
+        )?;
+
+        *self.manager.current_snapshot_epoch.write() = self.snapshot_epoch_id;
+        *self.manager.current_snapshot_root.write() = computed_root;
+        self.manager
+            .snapshot_roots_by_epoch
+            .write()
+            .insert(self.snapshot_epoch_id, computed_root);
+        *self.manager.flat_state.write() =
+            FlatStateManager::new(self.manager.db.clone(), self.snapshot_epoch_id);
+
+        Ok(computed_root)
     }
 }
 

@@ -38,22 +38,6 @@ impl Handleable for GetBlocksResponse {
                 .collect::<Vec<H256>>()
         );
 
-        // TODO Check block size in advance to avoid attacks causing OOM.
-        if ctx.manager.is_block_queue_full() {
-            debug!("recover_public_queue is full, discard GetBlocksResponse");
-            return Ok(());
-        }
-
-        for block in &self.blocks {
-            debug!("transaction received by block: ratio=1");
-            debug!(
-                "new block received: block_header={:?}, tx_count={}, block_size={}",
-                block.block_header,
-                block.transactions.len(),
-                block.size(),
-            );
-        }
-
         let req = ctx.match_request(self.request_id)?;
         let delay = req.delay;
         let requested_blocks: HashSet<H256> = req
@@ -63,7 +47,7 @@ impl Handleable for GetBlocksResponse {
             .cloned()
             .collect();
 
-        ctx.manager.recover_public_queue.dispatch(
+        ctx.manager.enqueue_recover_public_task(
             ctx.io,
             RecoverPublicTask::new(
                 self.blocks,

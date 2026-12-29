@@ -571,6 +571,94 @@ impl V2RocksDb {
             .write_opt(&batch, &default_write_opts())
             .map_err(map_rdb_err)
     }
+
+    pub fn clear_cf(&self, cf_name: &str) -> Result<()> {
+        let cf = self.cf(cf_name);
+        let batch = WriteBatch::default();
+        let mut iter = self.inner.iter_cf_opt(cf, ReadOptions::default());
+        iter.seek(SeekKey::Start).map_err(map_rdb_err)?;
+        let mut has_any = false;
+        while iter.valid().map_err(map_rdb_err)? {
+            batch.delete_cf(cf, iter.key()).map_err(map_rdb_err)?;
+            has_any = true;
+            iter.next().map_err(map_rdb_err)?;
+        }
+        if !has_any {
+            return Ok(());
+        }
+        self.inner
+            .write_opt(&batch, &default_write_opts())
+            .map_err(map_rdb_err)
+    }
+
+    /// Write a verified snapshot sync chunk directly into both `CF_SNAPSHOT_KV`
+    /// and `CF_FLAT_STATE` in one atomic batch.
+    pub fn write_snapshot_restore_chunk(
+        &self, keys: &[Vec<u8>], values: &[Vec<u8>],
+    ) -> Result<()> {
+        if keys.len() != values.len() {
+            return Err(Error::Msg(format!(
+                "v2 snapshot restore chunk length mismatch: {} keys vs {} values",
+                keys.len(),
+                values.len()
+            )));
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let cf_kv = self.cf(CF_SNAPSHOT_KV);
+        let cf_flat = self.cf(CF_FLAT_STATE);
+        let batch = WriteBatch::default();
+        for (k, v) in keys.iter().zip(values.iter()) {
+            batch.put_cf(cf_kv, k, v).map_err(map_rdb_err)?;
+            batch.put_cf(cf_flat, k, v).map_err(map_rdb_err)?;
+        }
+        self.inner
+            .write_opt(&batch, &default_write_opts())
+            .map_err(map_rdb_err)
+    }
+
+    /// Atomically commit a streaming-restored `CF_SNAPSHOT_MPT` and its metadata.
+    pub fn commit_streaming_snapshot_mpt(
+        &self,
+        snapshot_epoch_id: &EpochId,
+        snapshot_root: &MerkleHash,
+        mpt_overlay: BTreeMap<Vec<u8>, Option<Box<[u8]>>>,
+    ) -> Result<()> {
+        let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
+        let cf_meta = self.cf(CF_META);
+        let batch = WriteBatch::default();
+
+        for (k, v) in mpt_overlay {
+            match v {
+                Some(bytes) => batch.put_cf(cf_mpt, &k, &bytes).map_err(map_rdb_err)?,
+                None => batch.delete_cf(cf_mpt, &k).map_err(map_rdb_err)?,
+            }
+        }
+        batch
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_EPOCH, snapshot_epoch_id.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, snapshot_root.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(
+                cf_meta,
+                &Self::snapshot_root_meta_key(snapshot_epoch_id),
+                snapshot_root.as_bytes(),
+            )
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_STAGE_PROGRESS, b"snapshot_restored")
+            .map_err(map_rdb_err)?;
+
+        self.inner
+            .write_opt(&batch, &default_write_opts())
+            .map_err(map_rdb_err)
+    }
 }
 
 impl FlatStateStore for V2RocksDb {

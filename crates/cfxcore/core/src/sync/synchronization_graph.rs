@@ -210,9 +210,14 @@ pub struct SynchronizationGraphInner {
     /// The set of blocks that we need to download block bodies in
     /// `CatchUpFillBlockBodyPhase`.
     pub block_to_fill_set: HashSet<H256>,
+    /// Headers received while `locked_for_catchup` is active, replayed once
+    /// catch-up completes instead of being dropped.
+    pub catchup_buffered_headers: VecDeque<BlockHeader>,
     machine: Arc<Machine>,
     pub pos_verifier: Arc<PosVerifier>,
 }
+
+const MAX_CATCHUP_BUFFERED_HEADERS: usize = 4096;
 
 impl MallocSizeOf for SynchronizationGraphInner {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
@@ -250,6 +255,7 @@ impl SynchronizationGraphInner {
             old_era_blocks_frontier: Default::default(),
             old_era_blocks_frontier_set: Default::default(),
             block_to_fill_set: Default::default(),
+            catchup_buffered_headers: Default::default(),
             locked_for_catchup: false,
             machine,
             pos_verifier,
@@ -1634,7 +1640,13 @@ impl SynchronizationGraph {
 
         let inner = &mut *self.inner.write();
         if inner.locked_for_catchup {
-            // Ignore received headers when we are downloading block bodies.
+            // Buffer received headers while downloading block bodies so they
+            // can be replayed immediately after catch-up completes.
+            if inner.catchup_buffered_headers.len()
+                < MAX_CATCHUP_BUFFERED_HEADERS
+            {
+                inner.catchup_buffered_headers.push_back(header.clone());
+            }
             return (BlockHeaderInsertionResult::TemporarySkipped, Vec::new());
         }
 
@@ -2258,11 +2270,21 @@ impl SynchronizationGraph {
         );
         let construct_start = Instant::now();
         self.consensus.construct_pivot_state();
-        self.inner.write().locked_for_catchup = false;
+        let buffered_headers = {
+            let mut inner = self.inner.write();
+            inner.locked_for_catchup = false;
+            std::mem::take(&mut inner.catchup_buffered_headers)
+        };
+        let buffered_count = buffered_headers.len();
+        for mut header in buffered_headers {
+            self.insert_block_header(&mut header, true, false, false, true);
+        }
         info!(
             "Finish constructing pivot chain state in {:?}, \
+             replayed {} buffered headers, \
              completing block bodies took {:?} in total",
             construct_start.elapsed(),
+            buffered_count,
             start.elapsed()
         );
         true

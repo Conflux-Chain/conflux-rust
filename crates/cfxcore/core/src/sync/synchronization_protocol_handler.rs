@@ -21,7 +21,7 @@ use crate::{
         synchronization_graph::BlockHeaderInsertionResult,
         synchronization_phases::{SyncPhaseType, SynchronizationPhaseManager},
         synchronization_state::PeerFilter,
-        StateSyncConfiguration,
+        EraCheckpointConfig, StateSyncConfiguration,
         SYNCHRONIZATION_PROTOCOL_OLD_VERSIONS_TO_SUPPORT,
         SYNCHRONIZATION_PROTOCOL_VERSION, SYNC_PROTO_V1, SYNC_PROTO_V2,
     },
@@ -92,8 +92,9 @@ const EPOCH_SYNC_MAX_RETRY_COUNT: u64 = 20;
 /// If not future epochs can be requested because of `EPOCH_SYNC_MAX_GAP`,
 /// after waiting this timeout we'll request from `best_epoch` again.
 const EPOCH_SYNC_RESTART_TIMEOUT_S: u64 = 60 * 10;
-const EPOCH_SYNC_MAX_INFLIGHT: u64 = 1200;
+const EPOCH_SYNC_MAX_INFLIGHT: u64 = 2000;
 const EPOCH_SYNC_BATCH_SIZE: u64 = 128;
+const MAX_RECOVER_PUBLIC_OVERFLOW_TASKS: usize = 64;
 /// Log a phase update that keeps `phase_manager_lock` longer than this.
 const SLOW_PHASE_UPDATE_LOG_THRESHOLD: Duration = Duration::from_secs(5);
 
@@ -188,6 +189,11 @@ impl<T: TaskSize> AsyncTaskQueue<T> {
     }
 
     fn size(&self) -> usize { self.inner.read().size }
+
+    pub fn is_above_ratio(&self, num: usize, denom: usize) -> bool {
+        self.inner.read().size.saturating_mul(denom)
+            >= self.max_capacity.saturating_mul(num)
+    }
 
     pub fn is_full(&self) -> bool { self.size() >= self.max_capacity }
 
@@ -375,6 +381,10 @@ pub struct SynchronizationProtocolHandler {
     #[ignore_malloc_size_of = "channels are not handled in MallocSizeOf"]
     pub recover_public_queue: Arc<AsyncTaskQueue<RecoverPublicTask>>,
 
+    // Bounded overflow buffer to avoid dropping responses under transient spikes
+    #[ignore_malloc_size_of = "bounded transient overflow queue"]
+    recover_public_overflow: Mutex<VecDeque<RecoverPublicTask>>,
+
     // Worker task queue for local message
     #[ignore_malloc_size_of = "channels are not handled in MallocSizeOf"]
     local_message: AsyncTaskQueue<LocalMessageTask>,
@@ -433,6 +443,7 @@ pub struct ProtocolConfiguration {
     pub check_status_genesis: bool,
 
     pub pos_started_as_voter: bool,
+    pub era_checkpoint: Option<EraCheckpointConfig>,
 }
 
 impl SynchronizationProtocolHandler {
@@ -460,6 +471,29 @@ impl SynchronizationProtocolHandler {
             sync_graph.data_man.clone(),
         ));
 
+        if let Some(ref ckpt) = protocol_config.era_checkpoint {
+            let era_epoch_count = sync_graph
+                .data_man
+                .storage_manager
+                .get_storage_manager()
+                .storage_conf
+                .consensus_param
+                .era_epoch_count;
+            match ckpt.apply_to_fresh_db(&sync_graph.data_man, era_epoch_count) {
+                Ok(true) => info!(
+                    "Anchored fresh DB to weak-subjectivity era checkpoint epoch={} hash={:?}",
+                    ckpt.era_epoch, ckpt.era_pivot_hash
+                ),
+                Ok(false) => debug!(
+                    "Skipped weak-subjectivity era checkpoint: DB already anchored"
+                ),
+                Err(e) => error!(
+                    "Invalid weak-subjectivity era checkpoint config: {}",
+                    e
+                ),
+            }
+        }
+
         let state_sync = Arc::new(SnapshotChunkSync::new(state_sync_config));
 
         Self {
@@ -479,6 +513,7 @@ impl SynchronizationProtocolHandler {
             phase_manager_lock: Mutex::new(0),
             phase_update_started_at: Mutex::new(None),
             recover_public_queue,
+            recover_public_overflow: Mutex::new(VecDeque::new()),
             local_message: AsyncTaskQueue::new(
                 SyncHandlerWorkType::LocalMessage,
                 10000000000, // TODO: Set a better capacity.
@@ -810,6 +845,10 @@ impl SynchronizationProtocolHandler {
 
     /// Request missing block bodies from random peers in batches.
     pub fn request_block_bodies(&self, io: &dyn NetworkContext) {
+        if self.is_block_queue_high_watermark() {
+            debug!("Pause proactive request_block_bodies due to high backpressure");
+            return;
+        }
         let in_flight_blocks = self.request_manager.in_flight_blocks();
         let to_request_blocks: Vec<_> = self
             .graph
@@ -1190,7 +1229,13 @@ impl SynchronizationProtocolHandler {
             .remove_net_inflight_blocks(received_blocks.iter());
         self.request_manager
             .remove_net_inflight_blocks(task.requested.iter());
-        self.on_blocks_inner(io, task)
+        let res = self.on_blocks_inner(io, task);
+        if !self.is_block_queue_full() {
+            if let Some(buffered) = self.recover_public_overflow.lock().pop_front() {
+                self.recover_public_queue.dispatch(io, buffered);
+            }
+        }
+        res
     }
 
     fn on_local_message_task(&self, io: &dyn NetworkContext) {
@@ -1907,6 +1952,38 @@ impl SynchronizationProtocolHandler {
     pub fn is_block_queue_full(&self) -> bool {
         self.recover_public_queue.is_full()
             || self.graph.consensus.pending_execution_epoch_count() >= 1024
+    }
+
+    pub fn is_block_queue_high_watermark(&self) -> bool {
+        self.recover_public_queue.is_above_ratio(3, 4)
+            || self.graph.consensus.pending_execution_epoch_count() >= 768
+    }
+
+    /// Enqueue a `RecoverPublicTask` immediately when below capacity, or hold
+    /// it in a bounded overflow buffer instead of dropping the response.
+    /// Returns `false` only when even the overflow buffer is full.
+    pub fn enqueue_recover_public_task(
+        &self, io: &dyn NetworkContext, task: RecoverPublicTask,
+    ) -> bool {
+        if !self.is_block_queue_full() {
+            self.recover_public_queue.dispatch(io, task);
+            return true;
+        }
+        let mut overflow = self.recover_public_overflow.lock();
+        if overflow.len() < MAX_RECOVER_PUBLIC_OVERFLOW_TASKS {
+            overflow.push_back(task);
+            debug!(
+                "recover_public_queue full; buffered task in overflow (len={})",
+                overflow.len()
+            );
+            true
+        } else {
+            warn!(
+                "recover_public_queue and overflow buffer ({}) both full; dropping task",
+                MAX_RECOVER_PUBLIC_OVERFLOW_TASKS
+            );
+            false
+        }
     }
 }
 

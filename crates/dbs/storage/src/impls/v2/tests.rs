@@ -700,3 +700,95 @@ fn test_v2_archive_history_index_shard_split() {
     assert_eq!(store.find_first_change_after(&key, total - 1).unwrap(), Some(total));
     assert_eq!(store.find_first_change_after(&key, total).unwrap(), None);
 }
+
+#[test]
+fn test_v2_streaming_snapshot_restore_matches_merkle_root() {
+    use primitives::MERKLE_NULL_NODE;
+
+    // 1. Build reference snapshot via v2 normal execution and capture root + KVs.
+    let d_ref = TempDir::new();
+    let m_ref = make_manager(d_ref.path().to_str().unwrap(), StorageEngine::V2, 10, false);
+    let mut s = m_ref.get_state_for_genesis_write();
+    for i in 0..40u64 {
+        let a = addr_bytes(i);
+        s.set(
+            StorageKey::AccountKey(&a).with_native_space(),
+            format!("acct-val-{}", i).into_bytes().into_boxed_slice(),
+        )
+        .unwrap();
+        let slot = slot_bytes(i % 5);
+        s.set(
+            StorageKey::StorageKey {
+                address_bytes: &a,
+                storage_key: &slot,
+            }
+            .with_native_space(),
+            format!("slot-val-{}", i).into_bytes().into_boxed_slice(),
+        )
+        .unwrap();
+    }
+    let sr_ref = s.compute_state_root().unwrap();
+    let ep1 = epoch_id_from_u64(1);
+    s.commit(ep1).unwrap();
+
+    // Advance snapshot windows through height 22 so snapshot 1 (epoch 10) is
+    // materialized into CF_SNAPSHOT_KV/MPT.
+    let mut parent = ep1;
+    let mut cur_sr = sr_ref;
+    for h in 2..=22u64 {
+        let mut st = m_ref
+            .get_state_for_next_epoch(
+                StateIndex::new_for_next_epoch(&parent, &cur_sr, h - 1, 10),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        cur_sr = st.compute_state_root().unwrap();
+        let ep = epoch_id_from_u64(h);
+        st.commit(ep).unwrap();
+        parent = ep;
+    }
+
+    let v2_ref = m_ref.get_v2_manager().unwrap();
+    let snap_root = *v2_ref.current_snapshot_root.read();
+    let snap_epoch = *v2_ref.current_snapshot_epoch.read();
+    assert_ne!(snap_root, MERKLE_NULL_NODE);
+    let all_kvs = v2_ref.db.scan_snapshot_kv_range(&[], None).unwrap();
+    assert!(!all_kvs.is_empty());
+
+    // 2. Stream those KVs in out-of-order chunks into a brand-new v2 manager.
+    let d_new = TempDir::new();
+    let m_new = make_manager(d_new.path().to_str().unwrap(), StorageEngine::V2, 10, false);
+    let v2_new = m_new.get_v2_manager().unwrap();
+    let mut restorer = v2_new
+        .begin_streaming_snapshot_restore(snap_epoch, snap_root)
+        .unwrap();
+
+    let mid = all_kvs.len() / 2;
+    let (part1, part2) = all_kvs.split_at(mid);
+    // Feed second half first to verify parallel sorting in finalize.
+    let keys2: Vec<Vec<u8>> = part2.iter().map(|(k, _)| k.clone()).collect();
+    let vals2: Vec<Vec<u8>> = part2.iter().map(|(_, v)| v.to_vec()).collect();
+    restorer.append_chunk(&keys2, &vals2).unwrap();
+
+    let keys1: Vec<Vec<u8>> = part1.iter().map(|(k, _)| k.clone()).collect();
+    let vals1: Vec<Vec<u8>> = part1.iter().map(|(_, v)| v.to_vec()).collect();
+    restorer.append_chunk(&keys1, &vals1).unwrap();
+
+    let restored_root = restorer.finalize().unwrap();
+    assert_eq!(restored_root, snap_root);
+    assert_eq!(*v2_new.current_snapshot_epoch.read(), snap_epoch);
+    assert_eq!(*v2_new.current_snapshot_root.read(), snap_root);
+    for (k, v) in &all_kvs {
+        assert_eq!(v2_new.db.get_snapshot_kv(k).unwrap().as_deref(), Some(v.as_ref()));
+        assert_eq!(v2_new.db.get_flat(k).unwrap().as_deref(), Some(v.as_ref()));
+    }
+
+    // 3. Wrong expected root must return Err.
+    let bad_root = MerkleHash::from_low_u64_be(0xdead_beef);
+    let mut bad_restorer = v2_new
+        .begin_streaming_snapshot_restore(snap_epoch, bad_root)
+        .unwrap();
+    bad_restorer.append_chunk(&keys1, &vals1).unwrap();
+    assert!(bad_restorer.finalize().is_err());
+}

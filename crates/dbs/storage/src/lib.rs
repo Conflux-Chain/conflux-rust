@@ -246,7 +246,7 @@ pub use self::{
             snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
             sqlite::SqliteConnection,
         },
-        v2::{V2ArchiveState, V2State, V2StateManager},
+        v2::{V2ArchiveState, V2SnapshotRestorer, V2State, V2StateManager},
     },
     replicated_state::ReplicatedState,
     state::{

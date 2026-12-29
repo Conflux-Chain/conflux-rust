@@ -265,7 +265,7 @@ build_config! {
 
         // Network parameters section.
         (blocks_request_timeout_ms, (u64), 20_000)
-        (check_request_period_ms, (u64), 1_000)
+        (check_request_period_ms, (u64), 200)
         (chunk_size_byte, (u64), DEFAULT_CHUNK_SIZE)
         (demote_peer_for_timeout, (bool), false)
         (dev_allow_phase_change_without_peer, (bool), false)
@@ -279,7 +279,7 @@ build_config! {
         (inflight_pending_tx_index_maintain_timeout_ms, (u64), 30_000)
         (max_allowed_timeout_in_observing_period, (u64), 10)
         (max_chunk_number_in_manifest, (usize), 500)
-        (max_downloading_chunks, (usize), 8)
+        (max_downloading_chunks, (usize), 64)
         (max_downloading_chunk_attempts, (usize), 5)
         (max_downloading_manifest_attempts, (usize), 5)
         (max_handshakes, (usize), 64)
@@ -372,6 +372,10 @@ build_config! {
         (strict_tx_index_gc, (bool), true)
         (sync_state_starting_epoch, (Option<u64>), None)
         (sync_state_epoch_gap, (Option<u64>), None)
+        (weak_subjectivity_era_epoch, (Option<u64>), None)
+        (weak_subjectivity_era_hash, (Option<String>), None)
+        (weak_subjectivity_stable_hash, (Option<String>), None)
+        (weak_subjectivity_trusted_blame_block, (Option<String>), None)
         (target_difficulties_cache_size_in_count, (usize), DEFAULT_TARGET_DIFFICULTIES_CACHE_SIZE_IN_COUNT)
 
         // General/Unclassified section.
@@ -890,6 +894,47 @@ impl Configuration {
         }
     }
 
+    pub fn era_checkpoint_config(
+        &self,
+    ) -> Option<cfxcore::sync::EraCheckpointConfig> {
+        let era_epoch = self.raw_conf.weak_subjectivity_era_epoch?;
+        let era_hash_str = self
+            .raw_conf
+            .weak_subjectivity_era_hash
+            .as_deref()
+            .expect(
+                "weak_subjectivity_era_hash must be set when weak_subjectivity_era_epoch is configured",
+            );
+        let stable_hash_str = self
+            .raw_conf
+            .weak_subjectivity_stable_hash
+            .as_deref()
+            .expect(
+                "weak_subjectivity_stable_hash must be set when weak_subjectivity_era_epoch is configured",
+            );
+        let era_pivot_hash = parse_hex_string(era_hash_str).expect(
+            "weak_subjectivity_era_hash should be 64-digit hex string",
+        );
+        let stable_hash = parse_hex_string(stable_hash_str).expect(
+            "weak_subjectivity_stable_hash should be 64-digit hex string",
+        );
+        let trusted_blame_block = self
+            .raw_conf
+            .weak_subjectivity_trusted_blame_block
+            .as_deref()
+            .map(|s| {
+                parse_hex_string(s).expect(
+                    "weak_subjectivity_trusted_blame_block should be 64-digit hex string",
+                )
+            });
+        Some(cfxcore::sync::EraCheckpointConfig {
+            era_epoch,
+            era_pivot_hash,
+            stable_hash,
+            trusted_blame_block,
+        })
+    }
+
     pub fn protocol_config(&self) -> ProtocolConfiguration {
         ProtocolConfiguration {
             is_consortium: self.raw_conf.is_consortium,
@@ -989,6 +1034,7 @@ impl Configuration {
                 .expect("set to genesis if none"),
             check_status_genesis: self.raw_conf.check_status_genesis,
             pos_started_as_voter: self.raw_conf.pos_started_as_voter,
+            era_checkpoint: self.era_checkpoint_config(),
         }
     }
 

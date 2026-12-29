@@ -485,3 +485,40 @@ fn catch_up_body_is_checked_against_parent_before_promotion() {
     }
     fs::remove_dir_all(db_dir).unwrap();
 }
+
+#[test]
+fn test_locked_for_catchup_buffers_and_replays_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sync, genesis) = test_sync_graph(&dir);
+    let mut buffered_header =
+        test_header(&sync, genesis, 1, U256::zero(), GENESIS_GAS_LIMIT);
+    let buffered_hash = buffered_header.hash();
+
+    sync.inner.write().locked_for_catchup = true;
+    let (res, _) = sync.insert_block_header(
+        &mut buffered_header,
+        true,
+        false,
+        false,
+        true,
+    );
+    assert!(matches!(
+        res,
+        crate::sync::synchronization_graph::BlockHeaderInsertionResult::TemporarySkipped
+    ));
+    assert_eq!(sync.inner.read().catchup_buffered_headers.len(), 1);
+    assert!(
+        !sync
+            .inner
+            .read()
+            .hash_to_arena_indices
+            .contains_key(&buffered_hash)
+    );
+
+    assert!(sync.complete_filling_block_bodies());
+
+    let inner = sync.inner.read();
+    assert!(!inner.locked_for_catchup);
+    assert!(inner.catchup_buffered_headers.is_empty());
+    assert!(inner.hash_to_arena_indices.contains_key(&buffered_hash));
+}

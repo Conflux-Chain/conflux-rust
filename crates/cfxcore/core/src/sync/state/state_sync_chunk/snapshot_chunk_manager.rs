@@ -28,6 +28,7 @@ pub struct SnapshotChunkManager {
     downloading_chunks: HashMap<ChunkKey, DownloadingChunkStatus>,
     downloading_attempts: HashMap<ChunkKey, usize>,
     num_downloaded: usize,
+    current_window: usize,
     config: SnapshotChunkConfig,
 
     restorer: Restorer,
@@ -65,6 +66,17 @@ impl SnapshotChunkManager {
         )?;
 
         restorer.initialize_verifier(verifier);
+        if let Some(v2_manager) =
+            ctx.manager.graph.data_man.storage_manager.get_v2_manager()
+        {
+            let v2_restorer = v2_manager.begin_streaming_snapshot_restore(
+                *snapshot_candidate.get_snapshot_epoch_id(),
+                snapshot_info.merkle_root,
+            )?;
+            restorer.initialize_v2_restorer(v2_restorer);
+        }
+        let initial_window =
+            Self::initial_aimd_window(config.max_downloading_chunks);
         let chunks =
             RangedManifest::convert_boundaries_to_chunks(chunk_boundaries);
         let mut chunk_manager = Self {
@@ -76,6 +88,7 @@ impl SnapshotChunkManager {
             downloading_chunks: Default::default(),
             downloading_attempts: Default::default(),
             num_downloaded: 0,
+            current_window: initial_window,
             config,
             restorer,
             intermediate_trie_root_merkle,
@@ -108,7 +121,9 @@ impl SnapshotChunkManager {
         if !self.restorer.append(chunk_key.clone(), chunk) {
             warn!("Receive invalid chunk during appending {:?}", chunk_key);
             self.pending_chunks.push_back(chunk_key);
-            self.note_failure(&ctx.node_id)
+            self.note_failure(&ctx.node_id);
+        } else {
+            self.on_aimd_success();
         }
 
         // begin to restore if all chunks downloaded
@@ -160,13 +175,14 @@ impl SnapshotChunkManager {
 
     /// Request multiple chunks from random peers.
     fn request_chunks(&mut self, ctx: &Context) {
+        let limit = self.current_window.min(self.config.max_downloading_chunks);
+        let to_request = limit.saturating_sub(self.downloading_chunks.len());
+        if to_request == 0 {
+            return;
+        }
         let chosen_peers = PeerFilter::new(msgid::GET_SNAPSHOT_CHUNK)
             .choose_from(&self.active_peers)
-            .select_n(
-                self.config.max_downloading_chunks
-                    - self.downloading_chunks.len(),
-                &ctx.manager.syn,
-            );
+            .select_n(to_request, &ctx.manager.syn);
         for peer in chosen_peers {
             if self.request_chunk_from_peer(ctx, &peer).is_none() {
                 break;
@@ -182,6 +198,9 @@ impl SnapshotChunkManager {
                 self.active_peers.remove(&status.peer);
                 timeout_chunks.push(chunk_key.clone());
             }
+        }
+        if !timeout_chunks.is_empty() {
+            self.on_aimd_backoff();
         }
         for timeout_key in timeout_chunks {
             self.downloading_attempts
@@ -215,6 +234,21 @@ impl SnapshotChunkManager {
 
     fn note_failure(&mut self, node_id: &NodeId) {
         self.active_peers.remove(node_id);
+        self.on_aimd_backoff();
+    }
+
+    fn initial_aimd_window(max_downloading_chunks: usize) -> usize {
+        16usize.min(max_downloading_chunks.max(1))
+    }
+
+    fn on_aimd_success(&mut self) {
+        let cap = self.config.max_downloading_chunks.max(1);
+        self.current_window = (self.current_window + 2).min(cap);
+    }
+
+    fn on_aimd_backoff(&mut self) {
+        let floor = 4usize.min(self.config.max_downloading_chunks.max(1));
+        self.current_window = (self.current_window / 2).max(floor);
     }
 }
 
@@ -241,4 +275,67 @@ struct DownloadingChunkStatus {
 pub struct SnapshotChunkConfig {
     pub max_downloading_chunks: usize,
     pub chunk_request_timeout: Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use primitives::MERKLE_NULL_NODE;
+
+    fn dummy_manager(max_downloading_chunks: usize) -> SnapshotChunkManager {
+        let epoch_id = Default::default();
+        let candidate = SnapshotSyncCandidate::FullSync {
+            height: 0,
+            snapshot_epoch_id: epoch_id,
+        };
+        let snapshot_info = SnapshotInfo::genesis_snapshot_info();
+        SnapshotChunkManager {
+            snapshot_candidate: candidate,
+            snapshot_info,
+            parent_snapshot_info: None,
+            active_peers: HashSet::new(),
+            pending_chunks: VecDeque::new(),
+            downloading_chunks: HashMap::new(),
+            downloading_attempts: HashMap::new(),
+            num_downloaded: 0,
+            current_window: SnapshotChunkManager::initial_aimd_window(
+                max_downloading_chunks,
+            ),
+            config: SnapshotChunkConfig {
+                max_downloading_chunks,
+                chunk_request_timeout: Duration::from_secs(30),
+            },
+            restorer: Restorer::new(epoch_id, MERKLE_NULL_NODE),
+            intermediate_trie_root_merkle: MERKLE_NULL_NODE,
+        }
+    }
+
+    #[test]
+    fn test_snapshot_chunk_aimd_window() {
+        let mut mgr = dummy_manager(64);
+        assert_eq!(mgr.current_window, 16);
+
+        mgr.on_aimd_success();
+        assert_eq!(mgr.current_window, 18);
+
+        for _ in 0..30 {
+            mgr.on_aimd_success();
+        }
+        assert_eq!(mgr.current_window, 64);
+
+        mgr.on_aimd_backoff();
+        assert_eq!(mgr.current_window, 32);
+
+        for _ in 0..10 {
+            mgr.on_aimd_backoff();
+        }
+        assert_eq!(mgr.current_window, 4);
+
+        let mut small = dummy_manager(3);
+        assert_eq!(small.current_window, 3);
+        small.on_aimd_backoff();
+        assert_eq!(small.current_window, 3);
+        small.on_aimd_success();
+        assert_eq!(small.current_window, 3);
+    }
 }
