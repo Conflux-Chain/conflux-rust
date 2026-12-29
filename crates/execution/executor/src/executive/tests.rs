@@ -2454,3 +2454,276 @@ fn test_tload() {
         U256::from(0x1234)
     );
 }
+
+mod revm_dual_diff_tests {
+    use super::{
+        pre_checked_executive::{compare_frame_results, exec_vm_with_engine},
+        *,
+    };
+    use crate::{
+        machine::VmEngine,
+        stack::{FrameResult, FrameReturn},
+        state::State,
+    };
+    use cfx_vm_types::{ReturnData, Spec};
+    use keccak_hash::keccak;
+    use std::sync::Arc;
+
+    fn make_espace_cancun_spec() -> Spec {
+        let mut spec = Spec::new_spec_for_test();
+        spec.cip645.eip1108 = true;
+        spec.cip645.eip1884 = true;
+        spec.cip645.eip2028 = true;
+        spec.cip645.eip_sstore_and_refund_gas = true;
+        spec.cip645.eip2565 = true;
+        spec.cip645.eip_cold_warm_access = true;
+        spec.cip645.fix_eip684 = true;
+        spec.cip645.fix_extcodehash = true;
+        spec.cip645.eip3860 = true;
+        spec.cip645.fix_eip5656 = true;
+        spec.cip645.blockhash_gas = true;
+        spec.cip119 = true;
+        spec.cip1559 = true;
+        spec.cancun_opcodes = true;
+        spec.cip154 = true;
+        spec.cip150 = true;
+        spec.cip151 = true;
+        spec.cip_c2_fix = true;
+        spec.align_evm = true;
+        spec
+    }
+
+    fn make_env() -> Env {
+        let mut env = Env::default();
+        env.number = 10;
+        env.epoch_height = 10;
+        env.timestamp = 1_700_000_000;
+        env.difficulty = U256::from(0x1234u64);
+        env.gas_limit = U256::from(30_000_000u64);
+        env.transaction_hash = MOCK_TX_HASH;
+        env.chain_id.insert(Space::Native, 1029);
+        env.chain_id.insert(Space::Ethereum, 1030);
+        env
+    }
+
+    fn run_dual_diff(
+        state: &mut State, env: &Env, spec: &Spec, params: ActionParams,
+    ) -> (FrameResult, FrameResult) {
+        let machine = make_byzantium_machine(1024);
+
+        state.checkpoint();
+        let revm_res = {
+            let mut ex = ExecutiveContext::new(state, env, &machine, spec);
+            let mut tracer = ();
+            exec_vm_with_engine(
+                &mut ex,
+                params.clone(),
+                &mut tracer,
+                Some(VmEngine::Revm),
+            )
+            .expect("no db error")
+        };
+        state.revert_to_checkpoint();
+
+        state.checkpoint();
+        let legacy_res = {
+            let mut ex = ExecutiveContext::new(state, env, &machine, spec);
+            let mut tracer = ();
+            exec_vm_with_engine(
+                &mut ex,
+                params.clone(),
+                &mut tracer,
+                Some(VmEngine::Legacy),
+            )
+            .expect("no db error")
+        };
+        state.revert_to_checkpoint();
+
+        compare_frame_results(&legacy_res, &revm_res, &params);
+        (legacy_res, revm_res)
+    }
+
+    fn setup_contract(state: &mut State, addr: Address, code: Vec<u8>) {
+        let ws = addr.with_evm_space();
+        state.new_contract_with_code(&ws, U256::zero()).unwrap();
+        state
+            .init_code(&ws, code, Address::zero(), MOCK_TX_HASH)
+            .unwrap();
+    }
+
+    fn call_params(sender: Address, target: Address, code: Vec<u8>) -> ActionParams {
+        ActionParams {
+            space: Space::Ethereum,
+            code_address: target,
+            code_hash: keccak(&code),
+            address: target,
+            sender,
+            original_sender: sender,
+            storage_owner: sender,
+            gas: U256::from(500_000u64),
+            gas_price: U256::from(1u64),
+            value: ActionValue::Transfer(U256::zero()),
+            code: Some(Arc::new(code)),
+            data: Some(Vec::new()),
+            call_type: CallType::Call,
+            create_type: CreateType::None,
+            params_type: vm::ParamsType::Separate,
+        }
+    }
+
+    #[test]
+    fn dual_diff_arithmetic_sstore_revert_call_create() {
+        let sender = Address::from_low_u64_be(0x1001);
+        let contract = Address::from_low_u64_be(0x2001);
+        let callee = Address::from_low_u64_be(0x3001);
+        let spec = make_espace_cancun_spec();
+        let env = make_env();
+
+        let mut state = get_state_for_genesis_write();
+        state
+            .add_balance(&sender.with_evm_space(), &U256::from(1_000_000_000u64))
+            .unwrap();
+
+        // 1. Arithmetic + MSTORE + RETURN (2 + 3 = 5)
+        let arith_code = vec![
+            0x60, 0x02, 0x60, 0x03, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60,
+            0x00, 0xf3,
+        ];
+        setup_contract(&mut state, contract, arith_code.clone());
+        let (l, r) = run_dual_diff(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, contract, arith_code),
+        );
+        assert_eq!(U256::from_big_endian(&l.unwrap().return_data), U256::from(5u64));
+        assert_eq!(U256::from_big_endian(&r.unwrap().return_data), U256::from(5u64));
+
+        // 2. SSTORE write + clear refund check
+        let sstore_addr = Address::from_low_u64_be(0x2002);
+        // Set slot 0 = 7, then slot 0 = 0 (no refund on 0->7->0? wait: sets refund for restoring clean 0!)
+        let sstore_code = vec![
+            0x60, 0x07, 0x60, 0x00, 0x55, // SSTORE(0, 7)
+            0x60, 0x00, 0x60, 0x00, 0x55, // SSTORE(0, 0)
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_contract(&mut state, sstore_addr, sstore_code.clone());
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, sstore_addr, sstore_code),
+        );
+        assert!(l.unwrap().substate.unwrap().refund_gas > 0);
+
+        // 3. REVERT with payload
+        let revert_addr = Address::from_low_u64_be(0x2003);
+        let revert_code = vec![
+            0x60, 0xaa, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xfd,
+        ];
+        setup_contract(&mut state, revert_addr, revert_code.clone());
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, revert_addr, revert_code),
+        );
+        let l = l.unwrap();
+        assert!(!l.apply_state);
+        assert_eq!(&l.return_data[..], &[0xaa]);
+
+        // 4. Nested CALL returning 0x2a
+        let callee_code = vec![
+            0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_contract(&mut state, callee, callee_code);
+        let caller_addr = Address::from_low_u64_be(0x2004);
+        let caller_code = vec![
+            0x60, 0x20, // retSize
+            0x60, 0x00, // retOffset
+            0x60, 0x00, // argsSize
+            0x60, 0x00, // argsOffset
+            0x60, 0x00, // value
+            0x61, 0x30, 0x01, // callee = 0x3001
+            0x62, 0x01, 0x00, 0x00, // gas = 65536
+            0xf1, // CALL
+            0x50, // POP success flag
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN mem[0..32]
+        ];
+        setup_contract(&mut state, caller_addr, caller_code.clone());
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, caller_addr, caller_code),
+        );
+        assert_eq!(U256::from_big_endian(&l.unwrap().return_data), U256::from(0x2au64));
+
+        // 5. CREATE deploying 1-byte runtime code (0x00 = STOP)
+        let creator_addr = Address::from_low_u64_be(0x2005);
+        // Initcode: PUSH1 1, PUSH1 0, RETURN (returns 1 zero byte from mem[0])
+        // Bytecode: 60 01 60 00 f3 (5 bytes)
+        let creator_code = vec![
+            0x64, 0x60, 0x01, 0x60, 0x00, 0xf3, // PUSH5 initcode
+            0x60, 0x00, 0x52, // MSTORE at 0 (right-aligned at offset 27..32)
+            0x60, 0x05, // size = 5
+            0x60, 0x1b, // offset = 27
+            0x60, 0x00, // value = 0
+            0xf0, // CREATE
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_contract(&mut state, creator_addr, creator_code.clone());
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, creator_addr, creator_code),
+        );
+        assert_ne!(U256::from_big_endian(&l.unwrap().return_data), U256::zero());
+    }
+
+    #[test]
+    #[should_panic(expected = "DualDiff mismatch")]
+    fn compare_frame_results_panics_on_gas_mismatch() {
+        let params = call_params(
+            Address::from_low_u64_be(1),
+            Address::from_low_u64_be(2),
+            Vec::new(),
+        );
+        let mk = |gas: u64| {
+            Ok(FrameReturn {
+                space: Space::Ethereum,
+                gas_left: U256::from(gas),
+                apply_state: true,
+                return_data: ReturnData::empty(),
+                create_address: None,
+                substate: Some(Substate::new()),
+            })
+        };
+        compare_frame_results(&mk(100), &mk(99), &params);
+    }
+
+    #[test]
+    #[should_panic(expected = "DualDiff mismatch")]
+    fn compare_frame_results_panics_on_refund_mismatch() {
+        let params = call_params(
+            Address::from_low_u64_be(1),
+            Address::from_low_u64_be(2),
+            Vec::new(),
+        );
+        let mk = |refund: i128| {
+            let mut s = Substate::new();
+            s.refund_gas = refund;
+            Ok(FrameReturn {
+                space: Space::Ethereum,
+                gas_left: U256::from(100u64),
+                apply_state: true,
+                return_data: ReturnData::empty(),
+                create_address: None,
+                substate: Some(s),
+            })
+        };
+        compare_frame_results(&mk(4800), &mk(9600), &params);
+    }
+}

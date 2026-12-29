@@ -12,7 +12,7 @@ use cfx_config::Configuration;
 use cfx_execute_helper::{observer::Observer, tx_outcome::geth_traces};
 use cfx_executor::{
     executive::{ExecutionOutcome, ExecutiveContext, TransactOptions},
-    machine::Machine,
+    machine::{Machine, VmEngine},
     state::State,
 };
 use cfx_vm_types::Env;
@@ -28,12 +28,13 @@ pub struct UnitTester {
     unit: StateTestUnit,
     config: Arc<Configuration>,
     print_trace: bool,
+    vm_engine: VmEngine,
 }
 
 impl UnitTester {
     pub fn new(
         path: &String, name: String, unit: StateTestUnit,
-        config: Arc<Configuration>, print_trace: bool,
+        config: Arc<Configuration>, print_trace: bool, vm_engine: VmEngine,
     ) -> Self {
         UnitTester {
             path: path.clone(),
@@ -41,6 +42,7 @@ impl UnitTester {
             unit,
             config,
             print_trace,
+            vm_engine,
         }
     }
 
@@ -69,8 +71,11 @@ impl UnitTester {
             return Ok(0);
         };
 
-        let (machine, verification) =
-            pre_transact::make_machine_verify_conf(self.config.clone(), spec);
+        let (machine, verification) = pre_transact::make_machine_verify_conf(
+            self.config.clone(),
+            spec,
+            self.vm_engine,
+        );
 
         let mut transact_cnt = 0;
         // running each test

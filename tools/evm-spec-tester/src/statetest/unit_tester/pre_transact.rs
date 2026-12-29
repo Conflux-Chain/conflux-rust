@@ -7,7 +7,7 @@ use cfx_config::Configuration;
 use cfx_execute_helper::observer::Observer;
 use cfx_executor::{
     executive::{ChargeCollateral, TransactOptions, TransactSettings},
-    machine::{Machine, VmFactory},
+    machine::{Machine, VmEngine, VmFactory},
     state::State,
 };
 use cfx_rpc_eth_types::{
@@ -40,12 +40,12 @@ use std::{
 };
 
 pub fn make_machine_verify_conf(
-    raw_config: Arc<Configuration>, spec: &SpecName,
+    raw_config: Arc<Configuration>, spec: &SpecName, vm_engine: VmEngine,
 ) -> (Arc<Machine>, VerificationConfig) {
     let mut config = raw_config.as_ref().clone();
     set_cips_according_to_spec(&mut config, spec);
     let machine = {
-        let vm_factory = VmFactory::new(1024 * 32);
+        let vm_factory = VmFactory::new_with_engine(1024 * 32, vm_engine);
         Arc::new(Machine::new_with_builtin(
             config.common_params(),
             vm_factory,

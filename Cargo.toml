@@ -32,6 +32,7 @@ members = [
     "crates/dbs/statedb",
     "crates/dbs/storage",
     "crates/execution/vm-interpreter",
+    "crates/execution/revm-adapter",
     "crates/execution/vm-types",
     "crates/util/cfx_math",
     "crates/execution/cfx-vm-tracer-derive",
@@ -173,6 +174,7 @@ cfx-execute-helper = { path = "./crates/execution/execute-helper" }
 cfx-executor = { path = "./crates/execution/executor" }
 cfx-packing-pool = { path = "./crates/cfxcore/packing-pool" }
 cfx-vm-interpreter = { path = "./crates/execution/vm-interpreter" }
+cfx-revm-adapter = { path = "./crates/execution/revm-adapter" }
 geth-tracer = { path = "./crates/execution/geth-tracer" }
 cfx-vm-types = { path = "./crates/execution/vm-types" }
 cfx-internal-common = { path = "./crates/cfxcore/internal_common" }

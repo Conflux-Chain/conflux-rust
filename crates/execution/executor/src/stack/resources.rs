@@ -1,5 +1,6 @@
 use crate::{
-    executive_observer::TracerTrait, stack::CallStackInfo, state::State,
+    executive_observer::TracerTrait, machine::VmEngine, stack::CallStackInfo,
+    state::State,
 };
 
 /// The global resources and utilities shared across all frames.
@@ -15,6 +16,10 @@ pub struct RuntimeRes<'a> {
     /// The data captured by the tracer is not used for consensus-critical
     /// operations.
     pub tracer: &'a mut dyn TracerTrait,
+
+    /// Optional per-execution override used by tx-level `DualDiff` shadow
+    /// runs so nested frames also execute on the same engine.
+    pub vm_engine_override: Option<VmEngine>,
 }
 
 #[cfg(test)]
@@ -46,6 +51,7 @@ pub mod runtime_res_test {
                 state: &mut self.state,
                 callstack: &mut self.callstack,
                 tracer: &mut self.tracer,
+                vm_engine_override: None,
             }
         }
     }

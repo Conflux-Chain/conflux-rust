@@ -8,6 +8,7 @@ use super::{
 use crate::{
     executive::ExecutionOutcome,
     executive_observer::{AddressPocket, ExecutiveObserver, TracerTrait},
+    machine::VmEngine,
     stack::{
         accrue_substate, exec_main_frame, CallStackInfo, FrameResult,
         FrameReturn, FreshFrame, RuntimeRes,
@@ -277,6 +278,13 @@ pub(super) fn exec_vm<'a>(
     context: &mut ExecutiveContext<'a>, params: ActionParams,
     tracer: &mut dyn TracerTrait,
 ) -> DbResult<FrameResult> {
+    exec_vm_with_engine(context, params, tracer, None)
+}
+
+pub(super) fn exec_vm_with_engine<'a>(
+    context: &mut ExecutiveContext<'a>, params: ActionParams,
+    tracer: &mut dyn TracerTrait, vm_engine_override: Option<VmEngine>,
+) -> DbResult<FrameResult> {
     let main_frame = FreshFrame::new(
         params,
         context.env,
@@ -290,8 +298,100 @@ pub(super) fn exec_vm<'a>(
         state: &mut context.state,
         callstack: &mut callstack,
         tracer: &mut *tracer,
+        vm_engine_override,
     };
     exec_main_frame(main_frame, resources)
+}
+
+pub(crate) fn compare_frame_results(
+    legacy: &FrameResult, revm: &FrameResult, params: &ActionParams,
+) {
+    match (legacy, revm) {
+        (Ok(l), Ok(r)) => {
+            let substate_match = match (&l.substate, &r.substate) {
+                (None, None) => true,
+                (Some(ls), Some(rs)) => {
+                    ls.refund_gas == rs.refund_gas
+                        && ls.logs == rs.logs
+                        && ls.suicides == rs.suicides
+                        && ls.contracts_created() == rs.contracts_created()
+                        && ls.storage_collateralized
+                            == rs.storage_collateralized
+                        && ls.storage_released == rs.storage_released
+                }
+                _ => false,
+            };
+
+            if l.apply_state != r.apply_state
+                || l.gas_left != r.gas_left
+                || &l.return_data[..] != &r.return_data[..]
+                || l.create_address != r.create_address
+                || !substate_match
+            {
+                error!(
+                    "DualDiff mismatch for space={:?} sender={:?} addr={:?}: \
+                     legacy=(apply={}, gas_left={}, ret_len={}, create={:?}, substate={:?}) \
+                     revm=(apply={}, gas_left={}, ret_len={}, create={:?}, substate={:?})",
+                    params.space,
+                    params.sender,
+                    params.address,
+                    l.apply_state,
+                    l.gas_left,
+                    l.return_data.len(),
+                    l.create_address,
+                    l.substate,
+                    r.apply_state,
+                    r.gas_left,
+                    r.return_data.len(),
+                    r.create_address,
+                    r.substate,
+                );
+                panic!(
+                    "DualDiff mismatch: space={:?} sender={:?} addr={:?} \
+                     legacy_gas={} revm_gas={} legacy_apply={} revm_apply={} \
+                     legacy_ret_len={} revm_ret_len={} substate_match={}",
+                    params.space,
+                    params.sender,
+                    params.address,
+                    l.gas_left,
+                    r.gas_left,
+                    l.apply_state,
+                    r.apply_state,
+                    l.return_data.len(),
+                    r.return_data.len(),
+                    substate_match,
+                );
+            }
+        }
+        (Err(le), Err(re)) => {
+            if std::mem::discriminant(le) != std::mem::discriminant(re) {
+                error!(
+                    "DualDiff error variant mismatch for space={:?} sender={:?} addr={:?}: legacy={:?}, revm={:?}",
+                    params.space, params.sender, params.address, le, re
+                );
+                panic!(
+                    "DualDiff error variant mismatch: legacy={:?}, revm={:?}",
+                    le, re
+                );
+            }
+            if le != re {
+                debug!(
+                    "DualDiff error payload detail diff (same variant): legacy={:?}, revm={:?}",
+                    le, re
+                );
+            }
+        }
+        (l, r) => {
+            error!(
+                "DualDiff Ok/Err mismatch for space={:?} sender={:?} addr={:?}: legacy={:?}, revm={:?}",
+                params.space, params.sender, params.address, l, r
+            );
+            panic!(
+                "DualDiff Ok/Err mismatch: legacy={:?}, revm={:?}",
+                l, r
+            );
+        }
+    }
 }
 
 impl<'a, O: ExecutiveObserver> PreCheckedExecutive<'a, O> {
@@ -302,16 +402,40 @@ impl<'a, O: ExecutiveObserver> PreCheckedExecutive<'a, O> {
             self.context.state.collateral_for_storage(&params.sender)?
                 + self.cost.storage_cost;
 
+        let engine = self.context.machine.vm_factory_ref().engine();
+        let shadow_revm_res = if engine == VmEngine::DualDiff {
+            self.context.state.checkpoint();
+            let mut noop_tracer = ();
+            let revm_res = exec_vm_with_engine(
+                &mut self.context,
+                params.clone(),
+                &mut noop_tracer,
+                Some(VmEngine::Revm),
+            )?;
+            self.context.state.revert_to_checkpoint();
+            Some(revm_res)
+        } else {
+            None
+        };
+
         // Initialize the checkpoint for transaction execution. This checkpoint
         // can be reverted by "not enough balance for storage".
         self.context.state.checkpoint();
         self.observer.as_tracer().trace_checkpoint();
 
-        let res = exec_vm(
+        let res = exec_vm_with_engine(
             &mut self.context,
             params.clone(),
             &mut *self.observer.as_tracer(),
+            if shadow_revm_res.is_some() {
+                Some(VmEngine::Legacy)
+            } else {
+                None
+            },
         )?;
+        if let Some(revm_res) = &shadow_revm_res {
+            compare_frame_results(&res, revm_res, &params);
+        }
         let mut res = self.settle_collateral(res, total_storage_limit)?;
 
         // Charge collateral and process the checkpoint.

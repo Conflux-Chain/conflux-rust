@@ -1,0 +1,29 @@
+[package]
+description = "Conflux REVM Adapter"
+homepage = "https://www.confluxnetwork.org"
+license = "GPL-3.0"
+name = "cfx-revm-adapter"
+version = "2.0.2"
+edition = "2021"
+
+[dependencies]
+alloy-primitives = { workspace = true }
+cfx-bytes = { workspace = true }
+cfx-types = { workspace = true }
+cfx-vm-types = { workspace = true }
+keccak-hash = { workspace = true }
+log = { workspace = true }
+lru-cache = { workspace = true }
+parking_lot = { workspace = true }
+primitives = { workspace = true }
+revm-bytecode = { workspace = true }
+revm-context-interface = { workspace = true }
+revm-interpreter = { workspace = true }
+revm-primitives = { workspace = true }
+
+[dev-dependencies]
+cfx-db-errors = { workspace = true }
+cfx-vm-types = { workspace = true, features = ["testonly_code"] }
+
+[features]
+align_evm = ["cfx-vm-types/align_evm"]

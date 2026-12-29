@@ -1692,6 +1692,7 @@ dependencies = [
  "cfx-math",
  "cfx-parameters",
  "cfx-parity-trace-types",
+ "cfx-revm-adapter",
  "cfx-rpc-eth-types",
  "cfx-statedb",
  "cfx-storage",
@@ -1819,6 +1820,26 @@ dependencies = [
  "rlp-derive",
  "serde",
  "strum_macros 0.26.4",
+]
+
+[[package]]
+name = "cfx-revm-adapter"
+version = "2.0.2"
+dependencies = [
+ "alloy-primitives",
+ "cfx-bytes",
+ "cfx-db-errors",
+ "cfx-types",
+ "cfx-vm-types",
+ "keccak-hash",
+ "log",
+ "lru-cache",
+ "parking_lot 0.12.1",
+ "primitives",
+ "revm-bytecode",
+ "revm-context-interface",
+ "revm-interpreter",
+ "revm-primitives",
 ]
 
 [[package]]

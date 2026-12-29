@@ -1,7 +1,7 @@
 use super::{FrameLocal, Resumable};
 use crate::{
     builtin::BuiltinExec, context::Context, executive_observer::TracerTrait,
-    internal_contract::InternalContractExec,
+    internal_contract::InternalContractExec, machine::VmEngine,
 };
 use cfx_statedb::Result as DbResult;
 use cfx_types::{AddressSpaceUtil, U256};
@@ -46,7 +46,7 @@ use ExecutableOutcome::*;
 /// contracts, simple transfers, or the execution of EVM bytecode.
 pub fn make_executable<'a>(
     frame_local: &FrameLocal<'a>, params: ActionParams,
-    tracer: &mut dyn TracerTrait,
+    tracer: &mut dyn TracerTrait, vm_engine_override: Option<VmEngine>,
 ) -> Box<dyn 'a + Executable> {
     let is_create = frame_local.create_address.is_some();
     let code_address = params.code_address.with_space(params.space);
@@ -80,7 +80,13 @@ pub fn make_executable<'a>(
         tracer.initialize_interp(params.gas.clone());
 
         let factory = frame_local.machine.vm_factory_ref();
-        Box::new(factory.create(params, frame_local.spec, frame_local.depth))
+        let engine = vm_engine_override.unwrap_or_else(|| factory.engine());
+        Box::new(factory.create_with_engine(
+            engine,
+            params,
+            frame_local.spec,
+            frame_local.depth,
+        ))
     } else {
         trace!("Transfer");
         Box::new(NoopExec { gas: params.gas })

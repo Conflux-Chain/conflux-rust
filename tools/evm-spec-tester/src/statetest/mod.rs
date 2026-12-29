@@ -6,6 +6,7 @@ mod utils;
 pub use error::TestError;
 
 use cfx_config::Configuration;
+use cfx_executor::machine::VmEngine;
 use eest_types::StateTestSuite;
 use itertools::Itertools;
 use std::{path::PathBuf, sync::Arc};
@@ -72,7 +73,12 @@ impl StateTestCmd {
             }
 
             let (success_cnt, skipped_cnt, transact_cnt, errors) =
-                match SuiteTester::load(&path, self.config.clone(), self.json) {
+                match SuiteTester::load(
+                    &path,
+                    self.config.clone(),
+                    self.json,
+                    self.vm_engine.into(),
+                ) {
                     Ok(tester) => tester.run(self.matches.as_deref()),
                     Err(err_msg) => {
                         warn!(
@@ -120,11 +126,13 @@ struct SuiteTester {
     suite: StateTestSuite,
     config: Arc<Configuration>,
     print_trace: bool,
+    vm_engine: VmEngine,
 }
 
 impl SuiteTester {
     pub fn load(
         path: &PathBuf, config: Arc<Configuration>, print_trace: bool,
+        vm_engine: VmEngine,
     ) -> Result<Self, String> {
         let s = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         let suite: StateTestSuite =
@@ -136,6 +144,7 @@ impl SuiteTester {
             suite,
             config,
             print_trace,
+            vm_engine,
         })
     }
 
@@ -159,6 +168,7 @@ impl SuiteTester {
                 unit,
                 self.config.clone(),
                 self.print_trace,
+                self.vm_engine,
             );
             match unit_tester.run(matches) {
                 Ok(cnt) => {

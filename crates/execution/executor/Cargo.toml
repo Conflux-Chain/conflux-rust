@@ -19,6 +19,7 @@ cfx-statedb = { workspace = true }
 cfx-types = { workspace = true }
 cfx-vm-types = { workspace = true }
 cfx-vm-interpreter = { workspace = true }
+cfx-revm-adapter = { workspace = true }
 cfx-util-macros = { workspace = true }
 keccak-hash = { workspace = true }
 lazy_static = { workspace = true }
@@ -53,4 +54,4 @@ cfx-vm-types = { workspace = true, features = ["testonly_code"]}
 
 [features]
 testonly_code = []
-align_evm = ["cfx-vm-interpreter/align_evm"]
+align_evm = ["cfx-vm-interpreter/align_evm", "cfx-revm-adapter/align_evm"]
