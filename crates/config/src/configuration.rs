@@ -364,6 +364,9 @@ build_config! {
         (storage_single_mpt_cache_start_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_CACHE_START_SIZE * 2)
         (storage_single_mpt_slab_idle_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_SLAB_IDLE_SIZE * 2)
         (storage_engine, (String), "v1".to_string())
+        (storage_profile, (Option<String>), None)
+        (prune_old_era_metadata, (bool), false)
+        (prune_old_era_headers, (bool), false)
         (v2_staged_sync_window, (bool), false)
         (v2_archive_history, (bool), false)
         (enable_static_files, (bool), false)
@@ -804,21 +807,66 @@ impl Configuration {
         }
     }
 
+    fn parsed_storage_profile(&self) -> Option<&'static str> {
+        match self.raw_conf.storage_profile.as_deref() {
+            None => None,
+            Some(raw) => match raw.to_ascii_lowercase().as_str() {
+                "minimal" => Some("minimal"),
+                "full" => Some("full"),
+                "archive" => Some("archive"),
+                other => panic!(
+                    "invalid storage_profile {:?}; expected one of: minimal, full, archive",
+                    other
+                ),
+            },
+        }
+    }
+
     pub fn storage_config(&self, node_type: &NodeType) -> StorageConfiguration {
         let conflux_data_path = Path::new(&self.raw_conf.conflux_data_dir);
-        let storage_engine = self
+        let profile = self.parsed_storage_profile();
+        let mut storage_engine: StorageEngine = self
             .raw_conf
             .storage_engine
             .parse()
             .expect("invalid storage_engine configuration");
-        let v2_archive_history = self.raw_conf.v2_archive_history
+        if profile.is_some() && self.raw_conf.storage_engine == "v1" {
+            storage_engine = StorageEngine::V2;
+        }
+        let mut additional_maintained_snapshot_count = self
+            .raw_conf
+            .additional_maintained_snapshot_count;
+        let mut v2_staged_sync_window = self.raw_conf.v2_staged_sync_window;
+        let mut v2_archive_history = self.raw_conf.v2_archive_history
             || (storage_engine == StorageEngine::V2
                 && matches!(node_type, NodeType::Archive)
                 && self.raw_conf.enable_single_mpt_storage);
+        let mut keep_era_genesis_snapshot =
+            self.raw_conf.keep_era_genesis_snapshot;
+        let mut keep_snapshot_before_stable_checkpoint = self
+            .raw_conf
+            .keep_snapshot_before_stable_checkpoint;
+        match profile {
+            Some("minimal") => {
+                if additional_maintained_snapshot_count == 1 {
+                    additional_maintained_snapshot_count = 0;
+                }
+                v2_staged_sync_window = true;
+                v2_archive_history = false;
+                keep_era_genesis_snapshot = false;
+                keep_snapshot_before_stable_checkpoint = false;
+            }
+            Some("full") => {
+                v2_archive_history = false;
+            }
+            Some("archive") => {
+                v2_archive_history = self.raw_conf.v2_archive_history
+                    || storage_engine == StorageEngine::V2;
+            }
+            _ => {}
+        }
         StorageConfiguration {
-            additional_maintained_snapshot_count: self
-                .raw_conf
-                .additional_maintained_snapshot_count,
+            additional_maintained_snapshot_count,
             consensus_param: ConsensusParam {
                 snapshot_epoch_count: if self.is_test_mode() {
                     self.raw_conf.dev_snapshot_epoch_count
@@ -877,19 +925,17 @@ impl Configuration {
                 .raw_conf
                 .cip90_transition_height
                 .unwrap_or(self.raw_conf.hydra_transition_height.unwrap_or(0)),
-            keep_snapshot_before_stable_checkpoint: self
-                .raw_conf
-                .keep_snapshot_before_stable_checkpoint,
+            keep_snapshot_before_stable_checkpoint,
             use_isolated_db_for_mpt_table: self
                 .raw_conf
                 .use_isolated_db_for_mpt_table,
             use_isolated_db_for_mpt_table_height: self
                 .raw_conf
                 .use_isolated_db_for_mpt_table_height,
-            keep_era_genesis_snapshot: self.raw_conf.keep_era_genesis_snapshot,
+            keep_era_genesis_snapshot,
             backup_mpt_snapshot: self.raw_conf.backup_mpt_snapshot,
             storage_engine,
-            v2_staged_sync_window: self.raw_conf.v2_staged_sync_window,
+            v2_staged_sync_window,
             v2_archive_history,
         }
     }
@@ -1057,6 +1103,7 @@ impl Configuration {
     }
 
     pub fn data_mananger_config(&self) -> DataManagerConfiguration {
+        let profile = self.parsed_storage_profile();
         let mut conf = DataManagerConfiguration {
             persist_tx_index: self.raw_conf.persist_tx_index,
             persist_block_number_index: self
@@ -1103,11 +1150,39 @@ impl Configuration {
                 None
             },
             static_files_era_epoch_count: self.raw_conf.era_epoch_count,
+            prune_old_era_metadata: self.raw_conf.prune_old_era_metadata,
+            prune_old_era_headers: self.raw_conf.prune_old_era_headers,
         };
 
+        match profile {
+            Some("minimal") => {
+                conf.prune_old_era_metadata = true;
+                conf.prune_old_era_headers = true;
+                conf.persist_block_number_index = false;
+            }
+            Some("full") => {
+                conf.prune_old_era_metadata = true;
+            }
+            Some("archive") => {
+                conf.enable_static_files = true;
+                if conf.static_files_dir.is_none() {
+                    let db_dir: PathBuf = match &self.raw_conf.block_db_dir {
+                        Some(dir) => dir.into(),
+                        None => Path::new(&self.raw_conf.conflux_data_dir)
+                            .join(BLOCK_DB_DIR_NAME),
+                    };
+                    conf.static_files_dir = Some(db_dir.join("static_files"));
+                }
+            }
+            _ => {}
+        }
+
         // By default, we do not keep the block data for additional period,
-        // but `node_type = "archive"` is a shortcut for keeping all them.
-        if !matches!(self.raw_conf.node_type, Some(NodeType::Archive)) {
+        // but `node_type = "archive"` (or `storage_profile = "archive"`) is a
+        // shortcut for keeping all them.
+        if !matches!(self.raw_conf.node_type, Some(NodeType::Archive))
+            && profile != Some("archive")
+        {
             if conf.additional_maintained_block_body_epoch_count.is_none() {
                 conf.additional_maintained_block_body_epoch_count = Some(0);
             }
@@ -1132,7 +1207,13 @@ impl Configuration {
                 conf.additional_maintained_trace_epoch_count = Some(0);
             }
         }
-        if conf.additional_maintained_transaction_index_epoch_count != Some(0) {
+        if profile == Some("minimal") {
+            conf.persist_tx_index = conf
+                .additional_maintained_transaction_index_epoch_count
+                != Some(0);
+        } else if conf.additional_maintained_transaction_index_epoch_count
+            != Some(0)
+        {
             conf.persist_tx_index = true;
         }
         conf
@@ -1775,5 +1856,80 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn test_storage_profile_presets() {
+        use cfx_storage::StorageEngine;
+        use cfxcore::NodeType;
+
+        // Default (None): preserves legacy v1 default & no old-era pruning.
+        let default_conf = super::Configuration::default();
+        let default_storage = default_conf.storage_config(&NodeType::Full);
+        assert_eq!(default_storage.storage_engine, StorageEngine::V1);
+        let default_dm = default_conf.data_mananger_config();
+        assert!(!default_dm.prune_old_era_metadata);
+        assert!(!default_dm.prune_old_era_headers);
+
+        // minimal
+        let mut minimal_conf = super::Configuration::default();
+        minimal_conf.raw_conf.storage_profile = Some("minimal".to_string());
+        minimal_conf.raw_conf.persist_tx_index = true;
+        minimal_conf.raw_conf.persist_block_number_index = true;
+        let minimal_storage = minimal_conf.storage_config(&NodeType::Full);
+        assert_eq!(minimal_storage.storage_engine, StorageEngine::V2);
+        assert_eq!(minimal_storage.additional_maintained_snapshot_count, 0);
+        assert!(minimal_storage.v2_staged_sync_window);
+        assert!(!minimal_storage.v2_archive_history);
+        assert!(!minimal_storage.keep_era_genesis_snapshot);
+        assert!(!minimal_storage.keep_snapshot_before_stable_checkpoint);
+        let minimal_dm = minimal_conf.data_mananger_config();
+        assert!(minimal_dm.prune_old_era_metadata);
+        assert!(minimal_dm.prune_old_era_headers);
+        assert!(!minimal_dm.persist_block_number_index);
+        assert!(!minimal_dm.persist_tx_index);
+        assert_eq!(
+            minimal_dm.additional_maintained_block_body_epoch_count,
+            Some(0)
+        );
+
+        // full
+        let mut full_conf = super::Configuration::default();
+        full_conf.raw_conf.storage_profile = Some("FULL".to_string());
+        let full_storage = full_conf.storage_config(&NodeType::Full);
+        assert_eq!(full_storage.storage_engine, StorageEngine::V2);
+        assert!(!full_storage.v2_archive_history);
+        let full_dm = full_conf.data_mananger_config();
+        assert!(full_dm.prune_old_era_metadata);
+        assert!(!full_dm.prune_old_era_headers);
+
+        // archive
+        let mut archive_conf = super::Configuration::default();
+        archive_conf.raw_conf.storage_profile = Some("archive".to_string());
+        let archive_storage = archive_conf.storage_config(&NodeType::Archive);
+        assert_eq!(archive_storage.storage_engine, StorageEngine::V2);
+        assert!(archive_storage.v2_archive_history);
+        let archive_dm = archive_conf.data_mananger_config();
+        assert!(archive_dm.enable_static_files);
+        assert!(archive_dm.static_files_dir.is_some());
+        assert_eq!(archive_dm.additional_maintained_block_body_epoch_count, None);
+        assert_eq!(
+            archive_dm.additional_maintained_execution_result_epoch_count,
+            None
+        );
+        assert_eq!(
+            archive_dm.additional_maintained_transaction_index_epoch_count,
+            None
+        );
+        assert_eq!(archive_dm.additional_maintained_reward_epoch_count, None);
+        assert_eq!(archive_dm.additional_maintained_trace_epoch_count, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid storage_profile")]
+    fn test_invalid_storage_profile_panics() {
+        let mut conf = super::Configuration::default();
+        conf.raw_conf.storage_profile = Some("ultra_invalid".to_string());
+        let _ = conf.storage_config(&cfxcore::NodeType::Full);
     }
 }

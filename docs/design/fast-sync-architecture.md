@@ -318,6 +318,26 @@ flowchart LR
 | **Phase 2** | 跨 Epoch 异步 Prefetch（含 `storage_keys`）、Rayon 并行 Merkle、细粒度存储锁、并行化 SQLite Snapshot 合并 | `consensus_executor/epoch_execution.rs`、`dbs/statedb`、`dbs/storage/src/impls/{delta_mpt,merkle_patricia_trie,storage_db}` | 中 | **再提 2x～5x** | 2,000-epoch 窗口切换无明显硬停顿；并发/并行 Merkle 与原实现逐 epoch root 0 差异；`sync_bench` 较 Phase 1 再提 ≥2x |
 | **Phase 3** | v2 存储：`flat_state`、大端 key 纯内存 DeltaMPT + Staged Sync、RocksDB/MDBX 原地 Path-MPT、`ChangeSets`+Bitmap Archive、Era `StaticFiles` | `dbs/storage`（新增 `v2/`）、`cfxcore/core/src/consensus/consensus_inner/consensus_executor`、`crates/config` | 中～高 | **再提 5x～10x** | 完整 Genesis→tip（Testnet/Mainnet）`StateRoot` 0 分叉；无 SQLite 整目录拷贝；Archive 查询延迟与磁盘显著优于 `SingleMptState` |
 | **Phase 4** | Weak-Subjectivity PoS/Era Checkpoint 引导、64–128 并发流式 Snapshot 还原、解除 `locked_for_catchup` 丢 header | `cfxcore/core/src/sync/synchronization_phases.rs`、`cfxcore/core/src/sync/state/*`、`consensus/pivot_hint` | 中 | **Full Node 冷启动 → 分钟/小时级** | 从 0 启动 Full Node 跳过历史 Header PoW，实网冷启动追平 tip 耗时达标且后续正常跟块 |
+| **Phase 5** | 存储空间压降：v2 DeltaMPT DAG 去重序列化、RocksDB 分级 Lz4/Zstd 压缩、单份 `CF_FLAT_STATE` + 有界 `CF_REVERSE_DIFF`、StaticFiles `CFXSF002` 64 KiB 分帧 deflate 压缩（兼容 V1）、`storage_profile`（`minimal`/`full`/`archive`）与旧 Era 元数据/Header GC | `dbs/kvdb-rocksdb`、`dbs/storage/src/impls/v2/*`、`cfxcore/core/src/block_data_manager/*`、`crates/config` | 低～中 | **磁盘降 65%–81%（优于 v1）** | `sync_bench` `mixed 600` 与 `storage 1200` 实测大幅瘦身，`StateRoot` 0 差异，全仓单测全绿 |
+
+---
+
+## 五点五、Phase 5：存储空间压降实测记录
+
+1. **核心根因与优化措施**
+   - **5.1 DAG 去重序列化 + RocksDB 分级压缩 + Post-Prune Compact**：修复 `V2DeltaMpt::serialize_node` 未向递归子节点传递 `seen_nodes` 导致的 O(E × N) 平方级写放大（`mixed 600` 的单个 SST 文件曾达 117 MiB）；在 `kvdb-rocksdb` 启用分级压缩 `No,No,Lz4,Lz4,Lz4,Zstd,Zstd`、`bottommost_compression(Zstd)` 与 `level_compaction_dynamic_level_bytes(true)`；在 `sync_bench` 新增磁盘占用统计。
+   - **5.2 消除 `CF_SNAPSHOT_KV` 双份拷贝 & 限制 `CF_REVERSE_DIFF` 增长**：收敛 `V2RocksDb` 磁盘不变量为单份 `CF_FLAT_STATE`（等于 `current_snapshot_epoch`），仅在内存中维护 tip overlay 并在优雅停机时持久化到 `CF_META`；`CF_REVERSE_DIFF` 仅保留 `2 + additional_maintained_snapshot_count` 个 epoch，超出即原子删除并定期触发 `compact_cf`；v2 快照恢复完成后自动清理旧 v1 SQLite snapshot 目录。
+   - **5.3 StaticFiles `CFXSF002` / `CFXSI002` 分帧压缩**：引入 64 KiB 分帧 deflate 压缩（`flate2` `Compression::fast()`，单帧解压缓存）以大幅降低归档段体积，同时在 `SegmentReader::open` / `get` 中保持对旧版 `CFXSF001` / `CFXSI001` 的透明向后兼容。
+   - **5.4 存储档位预设（`storage_profile`）与旧 Era 元数据/Header GC**：新增 `storage_profile`（`minimal` / `full` / `archive`）及 `prune_old_era_metadata` / `prune_old_era_headers` 配置；在 `gc_base_epoch` 清理早于 `2 * era_len` 的历史元数据（保护创世块与当前 Era genesis/stable 检查点），并在跨越 Era 边界时自动触发 `compact_pruned_tables()`。
+
+2. **实测磁盘与吞吐对比（Release `sync_bench`）**
+
+| 阶段 | `mixed 600` v1 磁盘 | `mixed 600` v2 磁盘 | `mixed 600` `v2_rocksdb` | `mixed 600` v2 耗时 / 吞吐 | `storage 1200` v2 `--staged-sync` 磁盘 | `storage 1200` `v2_rocksdb` | `storage 1200` 耗时 / 吞吐 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Phase 5.0 基线 | 26.53 MiB | 132.09 MiB (4.98×) | 117.50 MiB | 510.19 ms / 1,112.83 Mgas/s | 182.02 MiB | 136.79 MiB | 1,479.60 ms / 853.63 Mgas/s |
+| Phase 5.1 (DAG 去重 + Lz4/Zstd) | 26.53 MiB | **24.95 MiB (-81.1%, 0.94×)** | **10.36 MiB (-91.2%)** | 544.07 ms / 1,043.53 Mgas/s | **63.87 MiB (-64.9%)** | **18.55 MiB (-86.4%)** | 1,271.32 ms / 993.47 Mgas/s |
+| Phase 5.2 (单份 `CF_FLAT_STATE` + 有界 diff) | 26.53 MiB | **25.02 MiB (0.94×)** | **10.43 MiB** | **501.25 ms / 1,132.68 Mgas/s** | **62.77 MiB (-65.5%)** | **17.57 MiB (-87.2%)** | **1,155.22 ms / 1,093.32 Mgas/s** |
+| Phase 5.4 (`--staged-sync` 终测，含 5.3/5.4) | 26.53 MiB | **23.74 MiB (-82.0%, 0.89×)** | **9.15 MiB (-92.2%)** | **505.78 ms / 1,122.53 Mgas/s** | **62.71 MiB (-65.5%)** | **17.57 MiB (-87.2%)** | **1,184.16 ms / 1,066.60 Mgas/s** |
 
 ---
 

@@ -319,6 +319,13 @@ impl DBManager {
         )
     }
 
+    pub fn remove_hash_by_block_number_from_db(&self, block_number: u64) {
+        self.remove_from_db(
+            DBTable::HashByBlockNumber,
+            &block_number.to_be_bytes(),
+        );
+    }
+
     /// Store block info to db. Block info includes block status and
     /// the sequence number when the block enters consensus graph.
     /// The db key is the block hash plus one extra byte, so we can get better
@@ -345,6 +352,10 @@ impl DBManager {
             DBTable::Blocks,
             &local_block_info_key(block_hash),
         )
+    }
+
+    pub fn remove_local_block_info_from_db(&self, block_hash: &H256) {
+        self.remove_from_db(DBTable::Blocks, &local_block_info_key(block_hash));
     }
 
     pub fn insert_blamed_header_verified_roots_to_db(
@@ -530,6 +541,17 @@ impl DBManager {
             DBTable::EpochNumbers,
             &skipped_epoch_set_key(epoch)[0..9],
         )
+    }
+
+    pub fn remove_all_epoch_set_hashes_from_db(&self, epoch: u64) {
+        self.remove_from_db(
+            DBTable::EpochNumbers,
+            &executed_epoch_set_key(epoch)[0..9],
+        );
+        self.remove_from_db(
+            DBTable::EpochNumbers,
+            &skipped_epoch_set_key(epoch)[0..9],
+        );
     }
 
     pub fn insert_terminals_to_db(&self, terminals: &Vec<H256>) {
