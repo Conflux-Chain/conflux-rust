@@ -201,6 +201,7 @@ impl ConsensusExecutionHandler {
         };
 
         let mut accounts = BTreeSet::new();
+        let mut storage_keys_set = BTreeSet::new();
         for block in epoch_blocks.iter() {
             for transaction in block.transactions.iter() {
                 let space = transaction.space();
@@ -209,8 +210,16 @@ impl ConsensusExecutionHandler {
                     accounts.insert(address.with_space(space));
                 }
                 if let Some(access_list) = transaction.access_list() {
-                    for AccessListItem { address, .. } in access_list.iter() {
-                        accounts.insert(address.with_space(space));
+                    for AccessListItem {
+                        address,
+                        storage_keys,
+                    } in access_list.iter()
+                    {
+                        let addr_with_space = address.with_space(space);
+                        accounts.insert(addr_with_space);
+                        for key in storage_keys {
+                            storage_keys_set.insert((addr_with_space, *key));
+                        }
                     }
                 }
             }
@@ -218,7 +227,11 @@ impl ConsensusExecutionHandler {
         // Due to an existing bug and special handling of the genesis account,
         // it can not be prefetched.
         accounts.remove(&GENESIS_ACCOUNT_ADDRESS.with_native_space());
-        let res = state.prefetch_accounts(accounts, pool);
+        let res = state.prefetch_accounts_and_storage(
+            accounts,
+            storage_keys_set,
+            pool,
+        );
         if let Err(e) = res {
             warn!("Fail to prefetch account {:?}", e);
         }

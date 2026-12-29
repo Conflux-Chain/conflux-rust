@@ -6,7 +6,7 @@ mod epoch_execution;
 
 use core::convert::TryFrom;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     convert::From,
     fmt::{Debug, Formatter},
     sync::{
@@ -235,7 +235,12 @@ pub struct ConsensusExecutor {
     sender: Mutex<Sender<ExecutionTask>>,
 
     /// The state indicating whether the thread should be stopped
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
+
+    /// Number of in-flight cross-epoch lookahead prefetch jobs on the
+    /// prefetcher pool. Drained on `stop()` so no readonly state handles
+    /// outlive executor shutdown.
+    in_flight_lookahead: Arc<AtomicUsize>,
 
     /// The handler to provide functions to handle `ExecutionTask` and execute
     /// transactions It is used both asynchronously by `self.thread` and
@@ -274,10 +279,13 @@ impl ConsensusExecutor {
         ));
         let (sender, receiver) = channel();
 
+        let stopped = Arc::new(AtomicBool::new(false));
+        let in_flight_lookahead = Arc::new(AtomicUsize::new(0));
         let executor_raw = ConsensusExecutor {
             thread: Mutex::new(None),
             sender: Mutex::new(sender),
-            stopped: AtomicBool::new(false),
+            stopped: stopped.clone(),
+            in_flight_lookahead: in_flight_lookahead.clone(),
             handler: handler.clone(),
             enqueued_state_valid: Mutex::new(HashSet::new()),
             pending_execution_epochs,
@@ -288,63 +296,251 @@ impl ConsensusExecutor {
         // It receives blocks hashes from on_new_block and execute them
         let handle = thread::Builder::new()
             .name("Consensus Execution Worker".into())
-            .spawn(move || loop {
-                if executor_thread.stopped.load(Relaxed) {
-                    // The thread should be stopped. The rest tasks in the queue
-                    // will be discarded.
-                    break;
-                }
+            .spawn(move || {
+                let mut pending_tasks: VecDeque<ExecutionTask> =
+                    VecDeque::new();
+                let mut lookahead_submitted: HashSet<H256> = HashSet::new();
 
-                let get_optimistic_task = || {
-                    let mut inner = consensus_inner.try_write()?;
-
-                    let task = executor_thread
-                        .get_optimistic_execution_task(&mut *inner)?;
-
-                    debug!("Get optimistic_execution_task {:?}", task);
-                    Some(ExecutionTask::ExecuteEpoch(task))
-                };
-
-                let maybe_task = {
-                    // Here we use `try_write` because some thread
-                    // may wait for execution results while holding the
-                    // Consensus Inner lock, if we wait on
-                    // inner lock here we may get deadlock.
-                    match receiver.try_recv() {
-                        Ok(task) => Some(task),
-                        Err(TryRecvError::Empty) => {
-                            // The channel is empty, so we try to optimistically
-                            // get later epochs to execute.
-                            get_optimistic_task()
-                        }
-                        Err(TryRecvError::Disconnected) => {
-                            info!("Channel disconnected, stop thread");
-                            break;
-                        }
+                loop {
+                    if executor_thread.stopped.load(Relaxed) {
+                        // The thread should be stopped. The rest tasks in the
+                        // queue will be discarded.
+                        break;
                     }
-                };
-                let task = match maybe_task {
-                    Some(task) => task,
-                    None => {
-                        //  Even optimistic tasks are all finished, so we block
-                        // and wait for  new execution
-                        // tasks.  New optimistic tasks
-                        // will only exist if pivot_chain changes,
-                        //  and new tasks will be sent to `receiver` in this
-                        // case, so this waiting will
-                        // not prevent new optimistic tasks from being executed.
-                        match receiver.recv() {
-                            Ok(task) => task,
-                            Err(RecvError) => {
-                                info!("Channel receive error, stop thread");
+
+                    // Drain up to 64 queued tasks so lookahead prefetch can
+                    // inspect upcoming epochs.
+                    while pending_tasks.len() < 64 {
+                        match receiver.try_recv() {
+                            Ok(t) => pending_tasks.push_back(t),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                if pending_tasks.is_empty() {
+                                    info!("Channel disconnected, stop thread");
+                                    return;
+                                }
                                 break;
                             }
                         }
                     }
-                };
-                if !handler.handle_execution_work(task) {
-                    // `task` is `Stop`, so just stop.
-                    break;
+
+                    let get_optimistic_task = || {
+                        let mut inner = consensus_inner.try_write()?;
+
+                        let task = executor_thread
+                            .get_optimistic_execution_task(&mut *inner)?;
+
+                        debug!("Get optimistic_execution_task {:?}", task);
+                        Some(ExecutionTask::ExecuteEpoch(task))
+                    };
+
+                    let task = match pending_tasks.pop_front() {
+                        Some(t) => t,
+                        None => match get_optimistic_task() {
+                            Some(t) => t,
+                            None => {
+                                // Even optimistic tasks are all finished, so we
+                                // block and wait for new execution tasks.
+                                match receiver.recv() {
+                                    Ok(t) => t,
+                                    Err(RecvError) => {
+                                        info!("Channel receive error, stop thread");
+                                        break;
+                                    }
+                                }
+                            }
+                        },
+                    };
+
+                    if let ExecutionTask::ExecuteEpoch(ref cur_task) = task {
+                        if let Some(pool) =
+                            handler.execution_state_prefetcher.as_ref()
+                        {
+                            if in_flight_lookahead.load(Relaxed) < 2
+                                && !pending_tasks.is_empty()
+                            {
+                                if lookahead_submitted.len() > 2048 {
+                                    lookahead_submitted.clear();
+                                }
+                                let mut upcoming_blocks: Vec<H256> = Vec::new();
+                                let mut lookahead_epochs = 0usize;
+                                for upcoming in pending_tasks.iter() {
+                                    if lookahead_epochs >= 4 {
+                                        break;
+                                    }
+                                    if let ExecutionTask::ExecuteEpoch(t) =
+                                        upcoming
+                                    {
+                                        if lookahead_submitted
+                                            .insert(t.epoch_hash)
+                                        {
+                                            upcoming_blocks.extend(
+                                                t.epoch_block_hashes
+                                                    .iter()
+                                                    .copied(),
+                                            );
+                                            lookahead_epochs += 1;
+                                        }
+                                    }
+                                }
+                                if !upcoming_blocks.is_empty() {
+                                    if let Some(base_parent_hash) = handler
+                                        .data_man
+                                        .block_header_by_hash(
+                                            &cur_task.epoch_hash,
+                                        )
+                                        .map(|h| *h.parent_hash())
+                                    {
+                                        let data_man = handler.data_man.clone();
+                                        let stopped = stopped.clone();
+                                        let counter =
+                                            in_flight_lookahead.clone();
+                                        counter.fetch_add(1, Relaxed);
+                                        pool.spawn(move || {
+                                            struct LookaheadGuard(
+                                                Arc<AtomicUsize>,
+                                            );
+                                            impl Drop for LookaheadGuard {
+                                                fn drop(&mut self) {
+                                                    self.0.fetch_sub(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
+                                                }
+                                            }
+                                            let _guard =
+                                                LookaheadGuard(counter);
+                                            if stopped.load(Relaxed) {
+                                                return;
+                                            }
+                                            let Some(blocks) = data_man
+                                                .blocks_by_hash_list(
+                                                    &upcoming_blocks,
+                                                    true,
+                                                )
+                                            else {
+                                                return;
+                                            };
+                                            if stopped.load(Relaxed) {
+                                                return;
+                                            }
+                                            let mut seen_accounts =
+                                                HashSet::new();
+                                            let mut seen_slots = HashSet::new();
+                                            for block in blocks.iter() {
+                                                for tx in
+                                                    block.transactions.iter()
+                                                {
+                                                    let space = tx.space();
+                                                    seen_accounts.insert(
+                                                        tx.sender
+                                                            .with_space(space),
+                                                    );
+                                                    if let primitives::Action::Call(
+                                                        ref addr,
+                                                    ) = tx.action()
+                                                    {
+                                                        seen_accounts.insert(
+                                                            addr.with_space(
+                                                                space,
+                                                            ),
+                                                        );
+                                                    }
+                                                    if let Some(access_list) =
+                                                        tx.access_list()
+                                                    {
+                                                        for item in
+                                                            access_list.iter()
+                                                        {
+                                                            let addr = item
+                                                                .address
+                                                                .with_space(
+                                                                    space,
+                                                                );
+                                                            seen_accounts
+                                                                .insert(addr);
+                                                            for slot in item
+                                                                .storage_keys
+                                                                .iter()
+                                                            {
+                                                                seen_slots
+                                                                    .insert((
+                                                                        addr,
+                                                                        *slot,
+                                                                    ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (seen_accounts.is_empty()
+                                                && seen_slots.is_empty())
+                                                || stopped.load(Relaxed)
+                                            {
+                                                return;
+                                            }
+                                            let Some(state_root_with_aux_info) =
+                                                data_man
+                                                    .get_epoch_execution_commitment(
+                                                        &base_parent_hash,
+                                                    )
+                                                    .as_ref()
+                                                    .map(|c| {
+                                                        c.state_root_with_aux_info
+                                                            .clone()
+                                                    })
+                                            else {
+                                                return;
+                                            };
+                                            let state_index =
+                                                StateIndex::new_for_readonly(
+                                                    &base_parent_hash,
+                                                    &state_root_with_aux_info,
+                                                );
+                                            let Ok(Some(storage)) = data_man
+                                                .storage_manager
+                                                .get_state_no_commit(
+                                                    state_index,
+                                                    false,
+                                                    None,
+                                                )
+                                            else {
+                                                return;
+                                            };
+                                            for addr in seen_accounts {
+                                                if stopped.load(Relaxed) {
+                                                    return;
+                                                }
+                                                let key =
+                                                    primitives::StorageKey::new_account_key(
+                                                        &addr.address,
+                                                    )
+                                                    .with_space(addr.space);
+                                                let _ = storage.get(key);
+                                            }
+                                            for (addr, slot) in seen_slots {
+                                                if stopped.load(Relaxed) {
+                                                    return;
+                                                }
+                                                let key =
+                                                    primitives::StorageKey::new_storage_key(
+                                                        &addr.address,
+                                                        slot.as_bytes(),
+                                                    )
+                                                    .with_space(addr.space);
+                                                let _ = storage.get(key);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !handler.handle_execution_work(task) {
+                        // `task` is `Stop`, so just stop.
+                        break;
+                    }
                 }
             })
             .expect("Cannot fail");
@@ -1043,6 +1239,13 @@ impl ConsensusExecutor {
             .expect("execution receiver exists");
         if let Some(thread) = self.thread.lock().take() {
             thread.join().ok();
+        }
+        while self
+            .in_flight_lookahead
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            std::thread::yield_now();
         }
     }
 

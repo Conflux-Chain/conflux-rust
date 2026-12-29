@@ -39,7 +39,7 @@ pub struct MaybeOwnedTrieNode<'a> {
 }
 
 type GuardedMaybeOwnedTrieNodeAsCowCallParam<'c> = GuardedValue<
-    Option<MutexGuard<'c, DeltaMptsCacheManager>>,
+    Option<RwLockReadGuard<'c, DeltaMptsCacheManager>>,
     MaybeOwnedTrieNodeAsCowCallParam,
 >;
 
@@ -195,7 +195,7 @@ impl CowNodeRef {
         db: &mut DeltaDbOwnedReadTraitObj,
     ) -> Result<
         GuardedValue<
-            Option<MutexGuard<'c, DeltaMptsCacheManager>>,
+            Option<RwLockReadGuard<'c, DeltaMptsCacheManager>>,
             MaybeOwnedTrieNode<'a>,
         >,
     > {
@@ -360,18 +360,16 @@ impl CowNodeRef {
     }
 
     fn uncached_children_count(
-        &mut self, trie: &DeltaMpt, trie_node: &mut TrieNodeDeltaMpt,
+        &self, trie: &DeltaMpt, trie_node: &TrieNodeDeltaMpt,
     ) -> u32 {
         let node_memory_manager = trie.get_node_memory_manager();
-        let cache_manager = node_memory_manager.get_cache_manager();
+        let cache = node_memory_manager.get_cache_manager().read();
         trie_node
             .children_table
             .iter()
             .map(|(_i, node_ref)| match NodeRefDeltaMpt::from(*node_ref) {
                 NodeRefDeltaMpt::Committed { db_key }
-                    if !cache_manager
-                        .lock()
-                        .is_cached((self.mpt_id, db_key)) =>
+                    if !cache.is_cached((self.mpt_id, db_key)) =>
                 {
                     1
                 }
@@ -386,7 +384,7 @@ impl CowNodeRef {
     /// compressed_path. e.g. parent_node_path_steps_plus_one is 0 for root
     /// node, 1 for root node's direct children.
     pub fn get_or_compute_merkle(
-        &mut self, trie: &DeltaMpt, owned_node_set: &mut OwnedNodeSet,
+        &mut self, trie: &DeltaMpt, owned_node_set: &OwnedNodeSet,
         allocator_ref: AllocatorRefRefDeltaMpt,
         db: &mut DeltaDbOwnedReadTraitObj,
         children_merkle_map: &mut ChildrenMerkleMap,
@@ -439,8 +437,296 @@ impl CowNodeRef {
         }
     }
 
+    /// Parallel variant of `get_or_compute_merkle`.
+    ///
+    /// SAFETY: Within a single DeltaMPT COW snapshot, each dirty node has
+    /// single-parent ownership, so distinct child subtrees mutate disjoint
+    /// `ActualSlabIndex` entries in `allocator_ref`. Committed nodes are
+    /// accessed strictly read-only through `node_as_ref_with_cache_manager`.
+    pub fn get_or_compute_merkle_parallel(
+        &mut self, trie: &DeltaMpt, owned_node_set: &OwnedNodeSet,
+        allocator_ref: AllocatorRefRefDeltaMpt, arc_db: &ArcDeltaDbWrapper,
+        children_merkle_map: &mut ChildrenMerkleMap,
+        parent_node_path_steps_plus_one: u16, par_depth_remaining: u8,
+    ) -> Result<MerkleHash> {
+        struct SyncAllocatorRef<'a>(AllocatorRefRefDeltaMpt<'a>);
+        unsafe impl Sync for SyncAllocatorRef<'_> {}
+
+        if !self.owned {
+            let local_db = arc_db.clone_pinned();
+            let mut owned_read = local_db.to_owned_read()?;
+            let mut load_from_db = false;
+            let trie_node = trie
+                .get_node_memory_manager()
+                .node_as_ref_with_cache_manager(
+                    allocator_ref,
+                    self.node_ref.clone(),
+                    trie.get_node_memory_manager().get_cache_manager(),
+                    &mut *owned_read,
+                    self.mpt_id,
+                    &mut load_from_db,
+                )?;
+            if load_from_db {
+                trie.get_node_memory_manager()
+                    .compute_merkle_db_loads
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(trie_node.get_merkle().clone());
+        }
+
+        let trie_node = unsafe {
+            trie.get_node_memory_manager().dirty_node_as_mut_unchecked(
+                allocator_ref,
+                &mut self.node_ref,
+            )
+        };
+        let node_path_steps = parent_node_path_steps_plus_one
+            + trie_node.compressed_path_ref().path_steps();
+
+        let children_count = trie_node.children_table.get_children_count();
+        if children_count == 0 {
+            let merkle = self.set_merkle(
+                None,
+                (parent_node_path_steps_plus_one % 2) == 1,
+                trie_node,
+            );
+            return Ok(merkle);
+        }
+
+        let dirty_children = trie_node
+            .children_table
+            .iter()
+            .filter(|(_, node_ref)| {
+                matches!(NodeRefDeltaMpt::from(**node_ref), NodeRefDeltaMpt::Dirty { .. })
+            })
+            .count();
+
+        if par_depth_remaining == 0 || dirty_children < 2 {
+            // If we're still near the root and hit a single-child spine, keep
+            // the parallel budget so we can fan out at the first split.
+            if par_depth_remaining > 0
+                && dirty_children == 1
+                && parent_node_path_steps_plus_one < 4
+            {
+                let (known_merkles, record_children_merkles) =
+                    self.load_known_children_merkles(
+                        trie,
+                        owned_node_set,
+                        trie_node,
+                        arc_db,
+                        node_path_steps,
+                    )?;
+                let known = known_merkles.is_some();
+                let known_merkles = known_merkles.unwrap_or_default();
+                let mut merkles = [MERKLE_NULL_NODE; CHILDREN_COUNT];
+                let local_db = arc_db.clone_pinned();
+                let mut owned_read = local_db.to_owned_read()?;
+
+                for (i, maybe_node_ref_mut) in
+                    trie_node.children_table.iter_non_skip()
+                {
+                    if let Some(node_ref_mut) = maybe_node_ref_mut {
+                        let node_ref_mut = NodeRefDeltaMpt::from(*node_ref_mut);
+                        match (known, node_ref_mut) {
+                            (true, NodeRefDeltaMpt::Committed { .. }) => {
+                                merkles[i as usize] = known_merkles
+                                    .get_child(i)
+                                    .unwrap_or_default();
+                            }
+                            (_, child_ref) => {
+                                let mut cow_child_node = Self::new(
+                                    child_ref,
+                                    owned_node_set,
+                                    self.mpt_id,
+                                );
+                                let res = if cow_child_node.owned {
+                                    cow_child_node
+                                        .get_or_compute_merkle_parallel(
+                                            trie,
+                                            owned_node_set,
+                                            allocator_ref,
+                                            arc_db,
+                                            children_merkle_map,
+                                            node_path_steps + 1,
+                                            par_depth_remaining,
+                                        )
+                                } else {
+                                    cow_child_node.get_or_compute_merkle(
+                                        trie,
+                                        owned_node_set,
+                                        allocator_ref,
+                                        &mut *owned_read,
+                                        children_merkle_map,
+                                        node_path_steps + 1,
+                                    )
+                                };
+                                cow_child_node.into_child();
+                                merkles[i as usize] = res?;
+                            }
+                        }
+                    }
+                }
+                if record_children_merkles {
+                    if let NodeRefDeltaMpt::Dirty { index } = self.node_ref {
+                        children_merkle_map.insert(
+                            index,
+                            VanillaChildrenTable::<MerkleHash>::from(merkles),
+                        );
+                    }
+                }
+                let merkle = self.set_merkle(
+                    Some(&merkles),
+                    (parent_node_path_steps_plus_one % 2) == 1,
+                    trie_node,
+                );
+                return Ok(merkle);
+            }
+
+            let local_db = arc_db.clone_pinned();
+            let mut owned_read = local_db.to_owned_read()?;
+            let children_merkles = self.get_or_compute_children_merkles(
+                trie,
+                owned_node_set,
+                trie_node,
+                allocator_ref,
+                &mut *owned_read,
+                children_merkle_map,
+                node_path_steps,
+            )?;
+            let merkle = self.set_merkle(
+                children_merkles.as_ref(),
+                (parent_node_path_steps_plus_one % 2) == 1,
+                trie_node,
+            );
+            return Ok(merkle);
+        }
+
+        let (known_merkles, record_children_merkles) = self
+            .load_known_children_merkles(
+                trie,
+                owned_node_set,
+                trie_node,
+                arc_db,
+                node_path_steps,
+            )?;
+        let known = known_merkles.is_some();
+        let known_merkles = known_merkles.unwrap_or_default();
+        let mut merkles = [MERKLE_NULL_NODE; CHILDREN_COUNT];
+        let mut tasks = Vec::with_capacity(children_count as usize);
+
+        for (i, maybe_node_ref_mut) in trie_node.children_table.iter_non_skip()
+        {
+            if let Some(node_ref_mut) = maybe_node_ref_mut {
+                let node_ref_mut = NodeRefDeltaMpt::from(*node_ref_mut);
+                match (known, node_ref_mut) {
+                    (true, NodeRefDeltaMpt::Committed { .. }) => {
+                        merkles[i as usize] =
+                            known_merkles.get_child(i).unwrap_or_default();
+                    }
+                    (_, child_ref) => {
+                        tasks.push((i, child_ref));
+                    }
+                }
+            }
+        }
+
+        let mpt_id = self.mpt_id;
+        let sync_alloc = SyncAllocatorRef(allocator_ref);
+        let child_results: Vec<Result<(u8, MerkleHash, ChildrenMerkleMap)>> =
+            tasks
+                .into_par_iter()
+                .map(|(i, child_ref)| {
+                    let mut local_map = ChildrenMerkleMap::new();
+                    let mut cow_child_node =
+                        Self::new(child_ref, owned_node_set, mpt_id);
+                    let res = if par_depth_remaining > 1 && cow_child_node.owned
+                    {
+                        cow_child_node.get_or_compute_merkle_parallel(
+                            trie,
+                            owned_node_set,
+                            sync_alloc.0,
+                            arc_db,
+                            &mut local_map,
+                            node_path_steps + 1,
+                            par_depth_remaining - 1,
+                        )
+                    } else {
+                        let local_db = arc_db.clone_pinned();
+                        let mut owned_read = local_db.to_owned_read()?;
+                        cow_child_node.get_or_compute_merkle(
+                            trie,
+                            owned_node_set,
+                            sync_alloc.0,
+                            &mut *owned_read,
+                            &mut local_map,
+                            node_path_steps + 1,
+                        )
+                    };
+                    cow_child_node.into_child();
+                    Ok((i, res?, local_map))
+                })
+                .collect();
+
+        for result in child_results {
+            let (i, child_merkle, local_map) = result?;
+            merkles[i as usize] = child_merkle;
+            if !local_map.is_empty() {
+                children_merkle_map.extend(local_map);
+            }
+        }
+
+        if record_children_merkles {
+            if let NodeRefDeltaMpt::Dirty { index } = self.node_ref {
+                children_merkle_map.insert(
+                    index,
+                    VanillaChildrenTable::<MerkleHash>::from(merkles),
+                );
+            }
+        }
+
+        let merkle = self.set_merkle(
+            Some(&merkles),
+            (parent_node_path_steps_plus_one % 2) == 1,
+            trie_node,
+        );
+        Ok(merkle)
+    }
+
+    fn load_known_children_merkles(
+        &self, trie: &DeltaMpt, owned_node_set: &OwnedNodeSet,
+        trie_node: &TrieNodeDeltaMpt, arc_db: &ArcDeltaDbWrapper,
+        node_path_steps: u16,
+    ) -> Result<(Option<CompactedChildrenTable<MerkleHash>>, bool)> {
+        if !ENABLE_CHILDREN_MERKLES
+            || node_path_steps <= CHILDREN_MERKLE_DEPTH_THRESHOLD
+        {
+            return Ok((None, false));
+        }
+        let num_uncached = self.uncached_children_count(trie, trie_node);
+        let record_children_merkles =
+            num_uncached > CHILDREN_MERKLE_UNCACHED_THRESHOLD;
+        let original_db_key = match self.node_ref {
+            NodeRefDeltaMpt::Dirty { index } => {
+                owned_node_set.get_original_db_key(index)
+            }
+            NodeRefDeltaMpt::Committed { .. } => unreachable!(),
+        };
+        let known_merkles = match original_db_key {
+            Some(original_db_key) if record_children_merkles => {
+                let local_db = arc_db.clone_pinned();
+                let mut owned_read = local_db.to_owned_read()?;
+                trie.get_node_memory_manager().load_children_merkles_from_db(
+                    &mut *owned_read,
+                    original_db_key,
+                )?
+            }
+            _ => None,
+        };
+        Ok((known_merkles, record_children_merkles))
+    }
+
     fn get_or_compute_children_merkles(
-        &mut self, trie: &DeltaMpt, owned_node_set: &mut OwnedNodeSet,
+        &mut self, trie: &DeltaMpt, owned_node_set: &OwnedNodeSet,
         trie_node: &mut TrieNodeDeltaMpt,
         allocator_ref: AllocatorRefRefDeltaMpt,
         db: &mut DeltaDbOwnedReadTraitObj,
@@ -448,7 +734,13 @@ impl CowNodeRef {
     ) -> Result<MaybeMerkleTable> {
         match trie_node.children_table.get_children_count() {
             0 => Ok(None),
-            _ if ENABLE_CHILDREN_MERKLES => {
+            _ if ENABLE_CHILDREN_MERKLES
+                && node_path_steps > CHILDREN_MERKLE_DEPTH_THRESHOLD =>
+            {
+                let num_uncached =
+                    self.uncached_children_count(trie, trie_node);
+                let record_children_merkles =
+                    num_uncached > CHILDREN_MERKLE_UNCACHED_THRESHOLD;
                 let original_db_key = match self.node_ref {
                     NodeRefDeltaMpt::Dirty { index } => {
                         owned_node_set.get_original_db_key(index)
@@ -456,22 +748,12 @@ impl CowNodeRef {
                     NodeRefDeltaMpt::Committed { .. } => unreachable!(),
                 };
                 let known_merkles = match original_db_key {
-                    Some(original_db_key)
-                        if node_path_steps
-                            > CHILDREN_MERKLE_DEPTH_THRESHOLD =>
-                    {
-                        let node_memory_manager =
-                            trie.get_node_memory_manager();
-                        let num_uncached =
-                            self.uncached_children_count(trie, trie_node);
-                        if num_uncached > CHILDREN_MERKLE_UNCACHED_THRESHOLD {
-                            node_memory_manager.load_children_merkles_from_db(
+                    Some(original_db_key) if record_children_merkles => {
+                        trie.get_node_memory_manager()
+                            .load_children_merkles_from_db(
                                 db,
                                 original_db_key,
                             )?
-                        } else {
-                            None
-                        }
                     }
                     _ => None,
                 };
@@ -484,6 +766,7 @@ impl CowNodeRef {
                     children_merkle_map,
                     known_merkles,
                     node_path_steps,
+                    record_children_merkles,
                 )
             }
             _ => self.compute_children_merkles(
@@ -495,27 +778,24 @@ impl CowNodeRef {
                 children_merkle_map,
                 None,
                 node_path_steps,
+                false,
             ),
         }
     }
 
     #[inline]
     fn compute_children_merkles(
-        &mut self, trie: &DeltaMpt, owned_node_set: &mut OwnedNodeSet,
+        &mut self, trie: &DeltaMpt, owned_node_set: &OwnedNodeSet,
         trie_node: &mut TrieNodeDeltaMpt,
         allocator_ref: AllocatorRefRefDeltaMpt,
         db: &mut DeltaDbOwnedReadTraitObj,
         children_merkle_map: &mut ChildrenMerkleMap,
         known_merkles: Option<CompactedChildrenTable<MerkleHash>>,
-        node_path_steps: u16,
+        node_path_steps: u16, record_children_merkles: bool,
     ) -> Result<MaybeMerkleTable> {
         let known = known_merkles.is_some();
         let known_merkles = known_merkles.unwrap_or_default();
         let mut merkles = [MERKLE_NULL_NODE; CHILDREN_COUNT];
-        let record_children_merkles = node_path_steps
-            > CHILDREN_MERKLE_DEPTH_THRESHOLD
-            && self.uncached_children_count(trie, trie_node)
-                > CHILDREN_MERKLE_UNCACHED_THRESHOLD;
 
         for (i, maybe_node_ref_mut) in trie_node.children_table.iter_non_skip()
         {
@@ -972,8 +1252,9 @@ use super::{
     owned_node_set::OwnedNodeSet,
     AtomicCommitTransaction, DeltaMpt, *,
 };
-use parking_lot::MutexGuard;
+use parking_lot::RwLockReadGuard;
 use primitives::{MerkleHash, MptValue, SpaceStorageFilter, MERKLE_NULL_NODE};
+use rayon::prelude::*;
 use rlp::*;
 use std::{
     borrow::BorrowMut, cell::Cell, convert::TryInto, ops::Deref,

@@ -197,7 +197,7 @@ impl SingleMptState {
                     .trie
                     .get_node_memory_manager()
                     .get_cache_manager()
-                    .lock(),
+                    .write(),
                 &allocator,
                 &mut self.children_merkle_map,
             );

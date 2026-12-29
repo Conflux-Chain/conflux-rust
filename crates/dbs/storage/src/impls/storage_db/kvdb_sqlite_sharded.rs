@@ -204,10 +204,11 @@ impl<ValueType> KvdbSqliteSharded<ValueType> {
         connections: &mut Box<[SqliteConnection]>,
         statements: &KvdbSqliteStatements,
     ) -> Result<()> {
-        for connection in connections.iter_mut() {
-            KvdbSqlite::<ValueType>::create_table(connection, statements)?
-        }
-        Ok(())
+        storage_thread_pool().install(|| {
+            connections.par_iter_mut().try_for_each(|connection| {
+                KvdbSqlite::<ValueType>::create_table(connection, statements)
+            })
+        })
     }
 
     pub fn check_if_table_exist(
@@ -229,10 +230,11 @@ impl<ValueType> KvdbSqliteSharded<ValueType> {
         connections: &mut Box<[SqliteConnection]>,
         statements: &KvdbSqliteStatements,
     ) -> Result<()> {
-        for connection in connections.iter_mut() {
-            KvdbSqlite::<ValueType>::drop_table(connection, statements)?;
-        }
-        Ok(())
+        storage_thread_pool().install(|| {
+            connections.par_iter_mut().try_for_each(|connection| {
+                KvdbSqlite::<ValueType>::drop_table(connection, statements)
+            })
+        })
     }
 
     pub fn vacumm_db(
@@ -1189,6 +1191,7 @@ enable_deref_mut_plus_impl_or_borrow_mut_self!(
 
 use crate::{
     impls::{
+        delta_mpt::storage_thread_pool,
         errors::*,
         storage_db::{
             kvdb_sqlite::{
@@ -1218,6 +1221,7 @@ use crate::{
 };
 use fallible_iterator::FallibleIterator;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use rayon::prelude::*;
 use sqlite::Statement;
 use std::{
     any::Any,

@@ -10,12 +10,12 @@ pub struct DeltaDbManagerRocksdb {
 impl DeltaDbManagerRocksdb {
     const DELTA_DB_ROCKSDB_DIR_PREFIX: &'static str = "rocksdb_";
     const ROCKSDB_CONFIG: DatabaseConfig = DatabaseConfig {
-        max_open_files: 512,
-        memory_budget: None,
+        max_open_files: 2048,
+        memory_budget: Some(512),
         compaction: CompactionProfile {
             initial_file_size: 512 * 1048576 as u64,
             block_size: 16 * 1024,
-            write_rate_limit: Some(64 * 1048576 as u64),
+            write_rate_limit: None,
         },
         columns: 1,
         disable_wal: false,

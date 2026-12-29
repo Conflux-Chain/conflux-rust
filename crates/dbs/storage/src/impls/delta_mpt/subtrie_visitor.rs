@@ -33,6 +33,24 @@ impl<'trie> SubTrieVisitor<'trie, 'trie> {
             owned_node_set: ReturnAfterUse::new(owned_node_set),
         })
     }
+
+    pub fn new_with_db(
+        trie_ref: &'trie MerklePatriciaTrie, root: NodeRefDeltaMpt,
+        owned_node_set: &'trie mut Option<OwnedNodeSet>,
+        db: ArcDeltaDbWrapper,
+    ) -> Self {
+        Self {
+            trie_ref,
+            db: ReturnAfterUse::new_from_value(db),
+            phantom: PhantomData,
+            root: CowNodeRef::new(
+                root,
+                owned_node_set.as_ref().unwrap(),
+                trie_ref.get_mpt_id(),
+            ),
+            owned_node_set: ReturnAfterUse::new(owned_node_set),
+        }
+    }
 }
 
 impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
@@ -70,7 +88,7 @@ impl<'trie, 'db: 'trie> SubTrieVisitor<'trie, 'db> {
     ) -> Result<
         Option<
             GuardedValue<
-                Option<MutexGuard<'a, DeltaMptsCacheManager>>,
+                Option<RwLockReadGuard<'a, DeltaMptsCacheManager>>,
                 &'a TrieNodeDeltaMpt,
             >,
         >,
@@ -927,6 +945,6 @@ use super::{
     return_after_use::ReturnAfterUse,
     ChildrenTableDeltaMpt, DeltaMpt, *,
 };
-use parking_lot::MutexGuard;
+use parking_lot::RwLockReadGuard;
 use primitives::{MerkleHash, MptValue, MERKLE_NULL_NODE};
 use std::marker::PhantomData;

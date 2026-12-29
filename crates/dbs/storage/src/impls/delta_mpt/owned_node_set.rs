@@ -63,6 +63,10 @@ impl OwnedNodeSet {
             _ => None,
         }
     }
+
+    pub fn dirty_len(&self) -> usize { self.dirty.len() }
+
+    pub fn len(&self) -> usize { self.dirty.len() + self.committed.len() }
 }
 
 pub struct Iter<'a> {

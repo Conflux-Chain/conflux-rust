@@ -22,28 +22,43 @@ const LEAF_CHILDREN_MERKLE: [MerkleHash; CHILDREN_COUNT] =
 pub fn compute_node_merkle(
     children_merkles: MaybeMerkleTableRef, maybe_value: Option<&[u8]>,
 ) -> MerkleHash {
-    let mut buffer = Vec::with_capacity(
-        1 + std::mem::size_of::<ChildrenMerkleTable>()
-            + maybe_value.map_or(0, |v| 1 + v.len()),
-    );
-    buffer.push('n' as u8);
     let merkles = match children_merkles {
         Some(merkles) => merkles,
         _ => &LEAF_CHILDREN_MERKLE,
     };
-    for i in 0..CHILDREN_COUNT {
-        buffer.extend_from_slice(merkles[i].as_bytes())
-    }
+    const STACK_BUF_SIZE: usize = 1024;
+    let total_len = 1
+        + std::mem::size_of::<ChildrenMerkleTable>()
+        + maybe_value.map_or(0, |v| 1 + v.len());
 
-    match maybe_value {
-        Some(value) => {
-            buffer.push('v' as u8);
+    if total_len <= STACK_BUF_SIZE {
+        let mut buf = [0u8; STACK_BUF_SIZE];
+        buf[0] = b'n';
+        let mut offset = 1;
+        for i in 0..CHILDREN_COUNT {
+            let bytes = merkles[i].as_bytes();
+            buf[offset..offset + bytes.len()].copy_from_slice(bytes);
+            offset += bytes.len();
+        }
+        if let Some(value) = maybe_value {
+            buf[offset] = b'v';
+            offset += 1;
+            buf[offset..offset + value.len()].copy_from_slice(value);
+            offset += value.len();
+        }
+        keccak(&buf[..offset])
+    } else {
+        let mut buffer = Vec::with_capacity(total_len);
+        buffer.push(b'n');
+        for i in 0..CHILDREN_COUNT {
+            buffer.extend_from_slice(merkles[i].as_bytes())
+        }
+        if let Some(value) = maybe_value {
+            buffer.push(b'v');
             buffer.extend_from_slice(value);
         }
-        _ => {}
+        keccak(&buffer)
     }
-
-    keccak(&buffer)
 }
 
 /// Path merkle is stored as one of a children merkles in its parent node.
@@ -79,29 +94,40 @@ fn compute_path_merkle(
 
     // compressed_path is non-empty.
     if compressed_path.path_steps() > 0 {
-        let mut buffer = Vec::with_capacity(
-            1 + compressed_path.path_size() as usize
-                + std::mem::size_of::<MerkleHash>(),
-        );
-        // The path_info_byte is defined as:
-        // Most significant bit = 1
-        // 2nd most significant bit = if the first nibble of the first byte
-        // does not belong to the compressed path;
-        // least significant 6 bits = number of nibbles in the compressed path %
-        // 64.
+        let path_slice = compressed_path.path_slice();
         let path_info_byte = 128u8
             + 64u8 * (without_first_nibble as u8)
             + (compressed_path.path_steps() as u8) % 63u8;
-        buffer.push(path_info_byte);
+        const STACK_BUF_SIZE: usize = 256;
+        let total_len =
+            1 + path_slice.len() + std::mem::size_of::<MerkleHash>();
 
-        buffer.extend_from_slice(compressed_path.path_slice());
-        if without_first_nibble {
-            // Clear out the first nibble.
-            buffer[1] = CompressedPathRaw::second_nibble(buffer[1]);
+        if total_len <= STACK_BUF_SIZE {
+            let mut buf = [0u8; STACK_BUF_SIZE];
+            buf[0] = path_info_byte;
+            let mut offset = 1;
+            buf[offset..offset + path_slice.len()].copy_from_slice(path_slice);
+            offset += path_slice.len();
+            if without_first_nibble {
+                // Clear out the first nibble.
+                buf[1] = CompressedPathRaw::second_nibble(buf[1]);
+            }
+            let merkle_bytes = node_merkle.as_bytes();
+            buf[offset..offset + merkle_bytes.len()]
+                .copy_from_slice(merkle_bytes);
+            offset += merkle_bytes.len();
+            keccak(&buf[..offset])
+        } else {
+            let mut buffer = Vec::with_capacity(total_len);
+            buffer.push(path_info_byte);
+            buffer.extend_from_slice(path_slice);
+            if without_first_nibble {
+                // Clear out the first nibble.
+                buffer[1] = CompressedPathRaw::second_nibble(buffer[1]);
+            }
+            buffer.extend_from_slice(node_merkle.as_bytes());
+            keccak(&buffer)
         }
-        buffer.extend_from_slice(node_merkle.as_bytes());
-
-        keccak(buffer)
     } else {
         *node_merkle
     }
