@@ -46,6 +46,15 @@ impl SystemDB {
         }
         self.key_value.write(tx)
     }
+
+    /// Trigger range compaction on the given column families to reclaim
+    /// deleted keys and tombstones.
+    pub fn compact_columns(&self, cols: &[u32]) -> io::Result<()> {
+        for &col in cols {
+            self.key_value.compact_column(col)?;
+        }
+        Ok(())
+    }
 }
 
 /// db compaction profile

@@ -29,8 +29,8 @@ use std::{
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use rocksdb::{
-    BlockBasedOptions, CFHandle, ColumnFamilyOptions, DBOptions, ReadOptions,
-    Writable, WriteBatch, WriteOptions, DB,
+    BlockBasedOptions, CFHandle, ColumnFamilyOptions, DBCompressionType,
+    DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
 };
 
 use fs_swap::{swap, swap_nonatomic};
@@ -260,6 +260,16 @@ fn col_config(
     let mut opts = ColumnFamilyOptions::default();
 
     opts.set_level_compaction_dynamic_level_bytes(true);
+    opts.compression_per_level(&[
+        DBCompressionType::No,
+        DBCompressionType::No,
+        DBCompressionType::Lz4,
+        DBCompressionType::Lz4,
+        DBCompressionType::Lz4,
+        DBCompressionType::Zstd,
+        DBCompressionType::Zstd,
+    ]);
+    opts.bottommost_compression(DBCompressionType::Zstd);
     opts.set_block_based_table_factory(block_opts);
     opts.optimize_level_style_compaction(config.memory_budget_per_col() as i32);
     opts.set_target_file_size_base(config.compaction.initial_file_size);
@@ -522,6 +532,19 @@ impl Database {
                     column.clear();
                     column.shrink_to_fit();
                 }
+                Ok(())
+            }
+            None => Err(other_io_err("Database is closed")),
+        }
+    }
+
+    /// Trigger full range compaction on a single column family to reclaim
+    /// tombstones after bulk deletions/freezing.
+    pub fn compact_column(&self, col: u32) -> io::Result<()> {
+        match *self.db.read() {
+            Some(ref cfs) => {
+                let cf = cfs.get_cf(col as usize);
+                cfs.db.compact_range_cf(cf, None, None);
                 Ok(())
             }
             None => Err(other_io_err("Database is closed")),

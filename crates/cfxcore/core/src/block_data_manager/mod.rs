@@ -2009,11 +2009,13 @@ impl BlockDataManager {
             return;
         }
         let era_len = self.config.static_files_era_epoch_count;
+        let mut froze_any = false;
         for era_id in next_era..=target_era {
             let start_epoch = era_id * era_len;
             let end_epoch = start_epoch + era_len;
             match self.freeze_epoch_range(era_id, start_epoch, end_epoch, true) {
                 Ok(stats) => {
+                    froze_any = true;
                     info!("Frozen era {} into static files: {:?}", era_id, stats);
                 }
                 Err(e) => {
@@ -2021,6 +2023,9 @@ impl BlockDataManager {
                     break;
                 }
             }
+        }
+        if froze_any {
+            self.db_manager.compact_pruned_tables();
         }
         self.freeze_in_progress.store(false, Ordering::Release);
     }

@@ -504,14 +504,21 @@ fn main() {
         assert_eq!(diffs, 0, "found {} StateRoot/receipt diffs between v1 and v2", diffs);
         println!(
             "\n=== PARITY PASSED: 0 diffs across {} epochs ===\n\
-             v1: {:.2} ms ({:.2} Mgas/s)\n\
-             v2: {:.2} ms ({:.2} Mgas/s) | speedup: {:.2}x",
+             v1: {:.2} ms ({:.2} Mgas/s) | disk: {:.2} MiB\n\
+             v2: {:.2} ms ({:.2} Mgas/s) | disk: {:.2} MiB | speedup: {:.2}x | disk ratio: {:.2}x",
             r_v1.commitments.len(),
             r_v1.wall.as_secs_f64() * 1000.0,
             r_v1.mgas_per_s,
+            r_v1.total_db_bytes as f64 / (1024.0 * 1024.0),
             r_v2.wall.as_secs_f64() * 1000.0,
             r_v2.mgas_per_s,
-            r_v1.wall.as_secs_f64() / r_v2.wall.as_secs_f64()
+            r_v2.total_db_bytes as f64 / (1024.0 * 1024.0),
+            r_v1.wall.as_secs_f64() / r_v2.wall.as_secs_f64(),
+            if r_v1.total_db_bytes > 0 {
+                r_v2.total_db_bytes as f64 / r_v1.total_db_bytes as f64
+            } else {
+                0.0
+            }
         );
     } else {
         let engine: StorageEngine = args
@@ -533,9 +540,29 @@ fn main() {
     }
 }
 
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            total += dir_size_bytes(&entry.path());
+        }
+    }
+    total
+}
+
 struct ReplayResult {
     wall: Duration,
     mgas_per_s: f64,
+    total_db_bytes: u64,
     commitments: Vec<(H256, primitives::StateRoot, H256, H256)>,
 }
 
@@ -890,6 +917,28 @@ fn run_replay(
     drop(data_man);
     storage_manager.get_storage_manager().graceful_shutdown();
     drop(storage_manager);
+
+    let db_path = Path::new(db_dir);
+    let block_db_bytes = dir_size_bytes(&db_path.join("block_db"));
+    let storage_db_bytes = dir_size_bytes(&db_path.join("storage_db"));
+    let v2_rocksdb_bytes =
+        dir_size_bytes(&db_path.join("storage_db").join("v2_rocksdb"));
+    let static_files_bytes =
+        dir_size_bytes(&db_path.join("block_db").join("static_files"));
+    let total_db_bytes = dir_size_bytes(db_path);
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let mib_per_1k = mib(total_db_bytes) * 1000.0 / total_epochs.max(1) as f64;
+    println!(
+        "Disk footprint: total={:.2} MiB ({} B) | block_db={:.2} MiB | storage_db={:.2} MiB | v2_rocksdb={:.2} MiB | static_files={:.2} MiB | {:.2} MiB/1k-epochs",
+        mib(total_db_bytes),
+        total_db_bytes,
+        mib(block_db_bytes),
+        mib(storage_db_bytes),
+        mib(v2_rocksdb_bytes),
+        mib(static_files_bytes),
+        mib_per_1k,
+    );
+
     if !args.keep_db {
         let _ = fs::remove_dir_all(db_dir);
     }
@@ -897,6 +946,7 @@ fn run_replay(
     ReplayResult {
         wall: wall_elapsed,
         mgas_per_s,
+        total_db_bytes,
         commitments,
     }
 }

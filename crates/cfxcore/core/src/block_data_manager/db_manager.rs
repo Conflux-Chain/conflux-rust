@@ -140,6 +140,22 @@ impl DBManager {
     pub fn static_files(&self) -> Option<&Arc<StaticFileStore>> {
         self.static_files.as_ref()
     }
+
+    /// Compact pruned block-data RocksDB column families to physically reclaim
+    /// space from tombstones. No-op when backed by SQLite.
+    pub fn compact_pruned_tables(&self) {
+        if let Some(db) = &self.system_db {
+            if let Err(e) = db.compact_columns(&[
+                COL_BLOCKS,
+                COL_TX_INDEX,
+                COL_EPOCH_NUMBER,
+                COL_BLOCK_TRACES,
+                COL_HASH_BY_BLOCK_NUMBER,
+            ]) {
+                warn!("Failed to compact pruned block_db columns: {:?}", e);
+            }
+        }
+    }
 }
 
 impl DBManager {

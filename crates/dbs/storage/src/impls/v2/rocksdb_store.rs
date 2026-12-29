@@ -14,8 +14,8 @@ use primitives::{EpochId, MerkleHash, MERKLE_NULL_NODE};
 use rlp::{Decodable, Encodable, Rlp};
 use rocksdb::{
     rocksdb_options::ColumnFamilyDescriptor, BlockBasedOptions, CFHandle,
-    ColumnFamilyOptions, DBOptions, ReadOptions, SeekKey, Writable, WriteBatch,
-    WriteOptions, DB,
+    ColumnFamilyOptions, DBCompressionType, DBOptions, ReadOptions, SeekKey,
+    Writable, WriteBatch, WriteOptions, DB,
 };
 
 use super::{FlatStateStore, PathMptStore};
@@ -72,6 +72,17 @@ fn default_cf_options(block_size: usize) -> ColumnFamilyOptions {
     block_opts.set_block_size(block_size);
     block_opts.set_cache_index_and_filter_blocks(true);
     cf_opts.set_block_based_table_factory(&block_opts);
+    cf_opts.set_level_compaction_dynamic_level_bytes(true);
+    cf_opts.compression_per_level(&[
+        DBCompressionType::No,
+        DBCompressionType::No,
+        DBCompressionType::Lz4,
+        DBCompressionType::Lz4,
+        DBCompressionType::Lz4,
+        DBCompressionType::Zstd,
+        DBCompressionType::Zstd,
+    ]);
+    cf_opts.bottommost_compression(DBCompressionType::Zstd);
     cf_opts.set_write_buffer_size(64 * 1024 * 1024);
     cf_opts
 }
@@ -477,6 +488,11 @@ impl V2RocksDb {
                 .flush_cf(self.cf(cf_name), sync)
                 .map_err(map_rdb_err)?;
         }
+        Ok(())
+    }
+
+    pub fn compact_cf(&self, cf_name: &str) -> Result<()> {
+        self.inner.compact_range_cf(self.cf(cf_name), None, None);
         Ok(())
     }
 

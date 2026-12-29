@@ -594,20 +594,12 @@ impl V2StateManager {
         for meta in epochs.values() {
             let delta_row = match &meta.delta_root {
                 None => 0u64,
-                Some(arc) => {
-                    let ptr = Arc::as_ptr(arc) as usize;
-                    if let Some(&r) = seen_nodes.get(&ptr) {
-                        r
-                    } else {
-                        let r = V2DeltaMpt::serialize_node(
-                            arc.as_ref(),
-                            &mut next_row,
-                            &mut node_rows,
-                        );
-                        seen_nodes.insert(ptr, r);
-                        r
-                    }
-                }
+                Some(arc) => V2DeltaMpt::serialize_node(
+                    arc.as_ref(),
+                    &mut next_row,
+                    &mut seen_nodes,
+                    &mut node_rows,
+                ),
             };
             encode_epoch_meta(&mut meta_buf, meta, delta_row);
         }

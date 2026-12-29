@@ -2,7 +2,7 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use primitives::{MerkleHash, MptValue, MERKLE_NULL_NODE};
 use rayon::prelude::*;
@@ -705,13 +705,20 @@ impl V2DeltaMpt {
     /// binary big-endian persistence in `CF_WINDOW_DELTA`.
     pub fn serialize_node(
         node: &V2TrieNode, next_row: &mut u64,
+        seen: &mut HashMap<usize, u64>,
         out: &mut Vec<(u64, Vec<u8>)>,
     ) -> u64 {
+        let ptr = node as *const V2TrieNode as usize;
+        if let Some(&existing_row) = seen.get(&ptr) {
+            return existing_row;
+        }
+
         let mut child_rows = [0u64; CHILDREN_COUNT];
         let mut child_present = 0u16;
         for (i, slot) in node.children.iter().enumerate() {
             if let Some(child) = slot {
-                let row = Self::serialize_node(child.as_ref(), next_row, out);
+                let row =
+                    Self::serialize_node(child.as_ref(), next_row, seen, out);
                 child_rows[i] = row;
                 child_present |= 1u16 << i;
             }
@@ -719,6 +726,7 @@ impl V2DeltaMpt {
 
         let row = *next_row;
         *next_row += 1;
+        seen.insert(ptr, row);
 
         let path_slice = node.compressed_path.path_slice();
         let mut buf = Vec::with_capacity(64 + path_slice.len());
