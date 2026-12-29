@@ -59,6 +59,8 @@ pub const META_FLAT_TIP_EPOCH: &[u8] = b"flat_tip_epoch";
 pub const META_SNAPSHOT_ROOT_PREFIX: &[u8] = b"snapshot_root_";
 pub const META_STAGE_PROGRESS: &[u8] = b"stage_progress";
 pub const META_WINDOW_CHECKPOINT: &[u8] = b"window_checkpoint";
+pub const META_ARCHIVE_MAX_HEIGHT: &[u8] = b"archive_max_h";
+pub const META_ARCHIVE_EP_HEIGHT_PREFIX: &[u8] = b"archive_ep_h_";
 
 fn map_rdb_err(msg: String) -> Error {
     Error::Msg(format!("v2 rocksdb error: {}", msg))
@@ -493,6 +495,78 @@ impl V2RocksDb {
         batch
             .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
             .map_err(map_rdb_err)?;
+        self.inner
+            .write_opt(&batch, &default_write_opts())
+            .map_err(map_rdb_err)
+    }
+
+    /// Seek to the first key `>= start_key` in `cf_name` that starts with `prefix`
+    /// and has exact byte length `expected_len` (when `Some`).
+    pub fn seek_first_with_prefix_cf(
+        &self, cf_name: &str, start_key: &[u8], prefix: &[u8],
+        expected_len: Option<usize>,
+    ) -> Result<Option<(Vec<u8>, Box<[u8]>)>> {
+        let cf = self.cf(cf_name);
+        let mut iter = self.inner.iter_cf_opt(cf, default_read_opts());
+        iter.seek(SeekKey::Key(start_key)).map_err(map_rdb_err)?;
+        while iter.valid().map_err(map_rdb_err)? {
+            let k = iter.key();
+            if !k.starts_with(prefix) {
+                return Ok(None);
+            }
+            if let Some(len) = expected_len {
+                if k.len() != len {
+                    iter.next().map_err(map_rdb_err)?;
+                    continue;
+                }
+            }
+            return Ok(Some((k.to_vec(), iter.value().to_vec().into_boxed_slice())));
+        }
+        Ok(None)
+    }
+
+    /// Scan all keys `>= lower_incl` in `cf_name`.
+    pub fn scan_from_cf(
+        &self, cf_name: &str, lower_incl: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Box<[u8]>)>> {
+        self.scan_range_cf(cf_name, lower_incl, None)
+    }
+
+    /// Atomically apply a batch across `CF_CHANGE_SETS`, `CF_HISTORY_INDEX`,
+    /// and `CF_META`.
+    pub fn write_archive_batch(
+        &self,
+        changeset_ops: &[(Vec<u8>, Option<Vec<u8>>)],
+        index_ops: &[(Vec<u8>, Option<Vec<u8>>)],
+        meta_ops: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Result<()> {
+        if changeset_ops.is_empty() && index_ops.is_empty() && meta_ops.is_empty() {
+            return Ok(());
+        }
+        let cf_cs = self.cf(CF_CHANGE_SETS);
+        let cf_idx = self.cf(CF_HISTORY_INDEX);
+        let cf_meta = self.cf(CF_META);
+        let batch = WriteBatch::default();
+
+        for (k, v) in changeset_ops {
+            match v {
+                Some(bytes) => batch.put_cf(cf_cs, k, bytes).map_err(map_rdb_err)?,
+                None => batch.delete_cf(cf_cs, k).map_err(map_rdb_err)?,
+            }
+        }
+        for (k, v) in index_ops {
+            match v {
+                Some(bytes) => batch.put_cf(cf_idx, k, bytes).map_err(map_rdb_err)?,
+                None => batch.delete_cf(cf_idx, k).map_err(map_rdb_err)?,
+            }
+        }
+        for (k, v) in meta_ops {
+            match v {
+                Some(bytes) => batch.put_cf(cf_meta, k, bytes).map_err(map_rdb_err)?,
+                None => batch.delete_cf(cf_meta, k).map_err(map_rdb_err)?,
+            }
+        }
+
         self.inner
             .write_opt(&batch, &default_write_opts())
             .map_err(map_rdb_err)

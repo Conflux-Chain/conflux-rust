@@ -379,3 +379,324 @@ fn test_v2_persistence_and_restart_recovery() {
     }
     assert_eq!(sr19.state_root, sr.state_root);
 }
+
+fn make_archive_manager(dir: &str, snapshot_epoch_count: u32) -> Arc<StateManager> {
+    let mut conf = StorageConfiguration::new_default(
+        dir,
+        snapshot_epoch_count,
+        snapshot_epoch_count as u64 * 10,
+    );
+    conf.storage_engine = StorageEngine::V2;
+    conf.v2_archive_history = true;
+    Arc::new(StateManager::new(conf).expect("create v2 archive state manager"))
+}
+
+#[test]
+fn test_v2_archive_historical_point_in_time_across_windows() {
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new();
+    let dir_str = dir.path().to_str().unwrap().to_string();
+    let snap = 4u32;
+
+    let shared_addr = addr_bytes(7);
+    let slot0 = slot_bytes(0);
+    let slot1 = slot_bytes(1);
+    let other_addr = addr_bytes(8);
+
+    let key_acct = StorageKey::AccountKey(&shared_addr).with_native_space();
+    let key_slot0 = StorageKey::StorageKey {
+        address_bytes: &shared_addr,
+        storage_key: &slot0,
+    }
+    .with_native_space();
+    let key_slot1 = StorageKey::StorageKey {
+        address_bytes: &shared_addr,
+        storage_key: &slot1,
+    }
+    .with_native_space();
+    let key_other = StorageKey::AccountKey(&other_addr).with_native_space();
+
+    let all_keys = [key_acct, key_slot0, key_slot1, key_other];
+    let mut expected_snapshots: Vec<(EpochId, StateIndex, BTreeMap<Vec<u8>, Vec<u8>>)> =
+        Vec::new();
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+    {
+        let m = make_archive_manager(&dir_str, snap);
+        let mut parent = epoch_id_from_u64(1);
+        let mut sr;
+
+        // Height 1 (genesis).
+        {
+            let mut s = m.get_state_for_genesis_write();
+            s.set(key_acct, b"acct-h1".to_vec().into_boxed_slice()).unwrap();
+            model.insert(key_acct.to_key_bytes(), b"acct-h1".to_vec());
+            sr = s.compute_state_root().unwrap();
+            s.commit(parent).unwrap();
+            let ro_idx = StateIndex::new_for_readonly(&parent, &sr);
+            expected_snapshots.push((parent, ro_idx, model.clone()));
+        }
+
+        // Heights 2..=12 (3 full snapshot windows; early epochs get pruned from hot memory).
+        for h in 2..=12u64 {
+            let mut st = m
+                .get_state_for_next_epoch(
+                    StateIndex::new_for_next_epoch(&parent, &sr, h - 1, snap),
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+
+            match h {
+                2 => {
+                    let v = b"slot0-h2".to_vec();
+                    st.set(key_slot0, v.clone().into_boxed_slice()).unwrap();
+                    model.insert(key_slot0.to_key_bytes(), v);
+                }
+                3 => {
+                    let v = b"acct-h3".to_vec();
+                    st.set(key_acct, v.clone().into_boxed_slice()).unwrap();
+                    model.insert(key_acct.to_key_bytes(), v);
+                    let v2 = b"other-h3".to_vec();
+                    st.set(key_other, v2.clone().into_boxed_slice()).unwrap();
+                    model.insert(key_other.to_key_bytes(), v2);
+                }
+                4 => {
+                    st.delete(key_slot0).unwrap();
+                    model.remove(&key_slot0.to_key_bytes());
+                }
+                5 => {
+                    let v = b"slot1-h5".to_vec();
+                    st.set(key_slot1, v.clone().into_boxed_slice()).unwrap();
+                    model.insert(key_slot1.to_key_bytes(), v);
+                }
+                6 => {
+                    // Re-create previously deleted key.
+                    let v = b"slot0-h6".to_vec();
+                    st.set(key_slot0, v.clone().into_boxed_slice()).unwrap();
+                    model.insert(key_slot0.to_key_bytes(), v);
+                }
+                7 => {
+                    st.delete(key_acct).unwrap();
+                    model.remove(&key_acct.to_key_bytes());
+                }
+                9 => {
+                    let v = b"acct-h9".to_vec();
+                    st.set(key_acct, v.clone().into_boxed_slice()).unwrap();
+                    model.insert(key_acct.to_key_bytes(), v);
+                }
+                _ => {
+                    let v = format!("slot1-h{}", h).into_bytes();
+                    st.set(key_slot1, v.clone().into_boxed_slice()).unwrap();
+                    model.insert(key_slot1.to_key_bytes(), v);
+                }
+            }
+
+            sr = st.compute_state_root().unwrap();
+            let ep = epoch_id_from_u64(h);
+            st.commit(ep).unwrap();
+            let ro_idx = StateIndex::new_for_readonly(&ep, &sr);
+            expected_snapshots.push((ep, ro_idx, model.clone()));
+            parent = ep;
+        }
+
+        // Verify before restart (mix of hot V2State and historical V2ArchiveState).
+        for (h_idx, (ep, ro_idx, exp)) in expected_snapshots.iter().enumerate() {
+            let h = h_idx + 1;
+            let mut st = m
+                .get_state_no_commit(
+                    StateIndex::new_for_readonly(ep, &cfx_internal_common::StateRootWithAuxInfo {
+                        state_root: primitives::StateRoot {
+                            snapshot_root: ro_idx.snapshot_merkle_root,
+                            intermediate_delta_root: ro_idx.intermediate_trie_root_merkle,
+                            delta_root: MerkleHash::zero(),
+                        },
+                        aux_info: cfx_internal_common::StateRootAuxInfo {
+                            snapshot_epoch_id: ro_idx.snapshot_epoch_id,
+                            intermediate_epoch_id: ro_idx.intermediate_epoch_id,
+                            maybe_intermediate_mpt_key_padding: ro_idx
+                                .maybe_intermediate_mpt_key_padding
+                                .clone(),
+                            delta_mpt_key_padding: ro_idx.delta_mpt_key_padding.clone(),
+                            state_root_hash: MerkleHash::zero(),
+                        },
+                    }),
+                    false,
+                    None,
+                )
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing state at height {}", h));
+            for k in &all_keys {
+                let got = st.get(*k).unwrap().map(|b| b.to_vec());
+                let want = exp.get(&k.to_key_bytes()).cloned();
+                assert_eq!(got, want, "mismatch before restart at h={} key={:?}", h, k.to_key_bytes());
+            }
+            let prefix = StorageKey::StorageRootKey(&shared_addr).with_native_space();
+            let got_all: BTreeMap<Vec<u8>, Vec<u8>> = st
+                .read_all(prefix)
+                .unwrap()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(k, v)| (k, v.to_vec()))
+                .collect();
+            let prefix_bytes = prefix.to_key_bytes();
+            let want_all: BTreeMap<Vec<u8>, Vec<u8>> = exp
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix_bytes))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert_eq!(got_all, want_all, "read_all mismatch before restart at h={}", h);
+        }
+    }
+
+    // Reopen and verify all historical heights persist cleanly via archive store.
+    let m_reopen = make_archive_manager(&dir_str, snap);
+    for (h_idx, (ep, ro_idx, exp)) in expected_snapshots.iter().enumerate() {
+        let h = h_idx + 1;
+        let idx = StateIndex {
+            snapshot_epoch_id: ro_idx.snapshot_epoch_id,
+            snapshot_merkle_root: ro_idx.snapshot_merkle_root,
+            intermediate_epoch_id: ro_idx.intermediate_epoch_id,
+            intermediate_trie_root_merkle: ro_idx.intermediate_trie_root_merkle,
+            maybe_intermediate_mpt_key_padding: ro_idx
+                .maybe_intermediate_mpt_key_padding
+                .clone(),
+            epoch_id: *ep,
+            delta_mpt_key_padding: ro_idx.delta_mpt_key_padding.clone(),
+            maybe_delta_trie_height: None,
+            maybe_height: None, // force lookup via CF_META epoch->height map
+        };
+        let st = m_reopen
+            .get_state_no_commit(idx, false, None)
+            .unwrap()
+            .unwrap_or_else(|| panic!("missing state after reopen at height {}", h));
+        for k in &all_keys {
+            let got = st.get(*k).unwrap().map(|b| b.to_vec());
+            let want = exp.get(&k.to_key_bytes()).cloned();
+            assert_eq!(got, want, "mismatch after reopen at h={}", h);
+        }
+    }
+}
+
+#[test]
+fn test_v2_archive_reorg_rewinds_changesets() {
+    let dir = TempDir::new();
+    let m = make_archive_manager(dir.path().to_str().unwrap(), 20);
+    let v2 = m.get_v2_manager().unwrap();
+    let a = addr_bytes(42);
+    let ka = StorageKey::AccountKey(&a).with_native_space();
+
+    let e1 = epoch_id_from_u64(1);
+    let mut s1 = m.get_state_for_genesis_write();
+    s1.set(ka, b"v1".to_vec().into_boxed_slice()).unwrap();
+    let sr1 = s1.compute_state_root().unwrap();
+    s1.commit(e1).unwrap();
+
+    let e2 = epoch_id_from_u64(2);
+    let mut s2 = m
+        .get_state_for_next_epoch(StateIndex::new_for_next_epoch(&e1, &sr1, 1, 20), false)
+        .unwrap()
+        .unwrap();
+    s2.set(ka, b"v2".to_vec().into_boxed_slice()).unwrap();
+    let sr2 = s2.compute_state_root().unwrap();
+    s2.commit(e2).unwrap();
+
+    // Fork A: 2 -> 3A -> 4A, flushed to RocksDB before reorg.
+    let e3a = epoch_id_from_u64(301);
+    let mut s3a = m
+        .get_state_for_next_epoch(StateIndex::new_for_next_epoch(&e2, &sr2, 2, 20), false)
+        .unwrap()
+        .unwrap();
+    s3a.set(ka, b"v3A".to_vec().into_boxed_slice()).unwrap();
+    let sr3a = s3a.compute_state_root().unwrap();
+    s3a.commit(e3a).unwrap();
+
+    let e4a = epoch_id_from_u64(401);
+    let mut s4a = m
+        .get_state_for_next_epoch(StateIndex::new_for_next_epoch(&e3a, &sr3a, 3, 20), false)
+        .unwrap()
+        .unwrap();
+    s4a.set(ka, b"v4A".to_vec().into_boxed_slice()).unwrap();
+    let _sr4a = s4a.compute_state_root().unwrap();
+    s4a.commit(e4a).unwrap();
+
+    // Force flush of fork A into CF_CHANGE_SETS / CF_HISTORY_INDEX.
+    v2.archive.as_ref().unwrap().write().flush().unwrap();
+
+    // Reorg to Fork B: 2 -> 3B -> 4B.
+    let e3b = epoch_id_from_u64(302);
+    let mut s3b = m
+        .get_state_for_next_epoch(StateIndex::new_for_next_epoch(&e2, &sr2, 2, 20), false)
+        .unwrap()
+        .unwrap();
+    s3b.set(ka, b"v3B".to_vec().into_boxed_slice()).unwrap();
+    let sr3b = s3b.compute_state_root().unwrap();
+    s3b.commit(e3b).unwrap();
+
+    let e4b = epoch_id_from_u64(402);
+    let mut s4b = m
+        .get_state_for_next_epoch(StateIndex::new_for_next_epoch(&e3b, &sr3b, 3, 20), false)
+        .unwrap()
+        .unwrap();
+    s4b.set(ka, b"v4B".to_vec().into_boxed_slice()).unwrap();
+    let _sr4b = s4b.compute_state_root().unwrap();
+    s4b.commit(e4b).unwrap();
+
+    let raw_ka = ka.to_key_bytes();
+    assert_eq!(v2.archive_get_at_height(1, &raw_ka).unwrap().as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(v2.archive_get_at_height(2, &raw_ka).unwrap().as_deref(), Some(b"v2".as_slice()));
+    assert_eq!(v2.archive_get_at_height(3, &raw_ka).unwrap().as_deref(), Some(b"v3B".as_slice()));
+    assert_eq!(v2.archive_get_at_height(4, &raw_ka).unwrap().as_deref(), Some(b"v4B".as_slice()));
+
+    // Flush fork B and re-verify persisted view.
+    v2.archive.as_ref().unwrap().write().flush().unwrap();
+    assert_eq!(v2.archive_get_at_height(1, &raw_ka).unwrap().as_deref(), Some(b"v1".as_slice()));
+    assert_eq!(v2.archive_get_at_height(2, &raw_ka).unwrap().as_deref(), Some(b"v2".as_slice()));
+    assert_eq!(v2.archive_get_at_height(3, &raw_ka).unwrap().as_deref(), Some(b"v3B".as_slice()));
+    assert_eq!(v2.archive_get_at_height(4, &raw_ka).unwrap().as_deref(), Some(b"v4B".as_slice()));
+}
+
+#[test]
+fn test_v2_archive_history_index_shard_split() {
+    use super::archive::{
+        decode_height_list, encode_height_list, V2ArchiveStore, HISTORY_SHARD_SIZE,
+    };
+    use super::flat_state::FlatCommitRecord;
+    use super::rocksdb_store::V2RocksDb;
+
+    // 1. Round-trip delta-varint encoding.
+    let heights: Vec<u64> = (1..=2500u64).map(|i| i * 3).collect();
+    let encoded = encode_height_list(&heights);
+    let decoded = decode_height_list(&encoded).unwrap();
+    assert_eq!(decoded, heights);
+    assert!(encoded.len() < heights.len() * 8);
+
+    // 2. Verify shard splitting across > HISTORY_SHARD_SIZE heights.
+    let dir = TempDir::new();
+    let db = Arc::new(V2RocksDb::open(dir.path()).unwrap());
+    let mut store = V2ArchiveStore::open(db).unwrap();
+    let key = b"hot-account-key".to_vec();
+
+    let total = (HISTORY_SHARD_SIZE as u64) + 452; // 2500
+    for h in 1..=total {
+        let rec = FlatCommitRecord {
+            rewound_epochs: Vec::new(),
+            applied: vec![(
+                epoch_id_from_u64(h),
+                h,
+                vec![(key.clone(), Some(format!("old-{}", h).into_bytes().into_boxed_slice()))],
+            )],
+        };
+        store.apply_commit_record(rec).unwrap();
+    }
+    store.flush().unwrap();
+
+    assert_eq!(store.find_first_change_after(&key, 0).unwrap(), Some(1));
+    assert_eq!(store.find_first_change_after(&key, 1).unwrap(), Some(2));
+    assert_eq!(store.find_first_change_after(&key, 2047).unwrap(), Some(2048));
+    assert_eq!(store.find_first_change_after(&key, 2048).unwrap(), Some(2049));
+    assert_eq!(store.find_first_change_after(&key, 2049).unwrap(), Some(2050));
+    assert_eq!(store.find_first_change_after(&key, total - 1).unwrap(), Some(total));
+    assert_eq!(store.find_first_change_after(&key, total).unwrap(), None);
+}

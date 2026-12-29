@@ -2,6 +2,7 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
+pub mod archive;
 pub mod delta_mpt;
 pub mod flat_state;
 pub mod rocksdb_store;
@@ -12,6 +13,7 @@ pub mod state_manager;
 mod tests;
 
 pub use self::{
+    archive::V2ArchiveState,
     state::V2State,
     state_manager::V2StateManager,
 };

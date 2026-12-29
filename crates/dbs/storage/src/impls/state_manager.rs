@@ -64,18 +64,21 @@ impl StateManager {
             None
         };
 
-        let single_mpt_storage_manager = if conf.enable_single_mpt_storage {
-            Some(SingleMptStorageManager::new_arc(
-                conf.path_storage_dir.join("single_mpt"),
-                conf.single_mpt_space,
-                conf.full_state_start_height().expect("enabled"),
-                conf.single_mpt_cache_start_size,
-                conf.single_mpt_cache_size,
-                conf.single_mpt_slab_idle_size,
-            ))
-        } else {
-            None
-        };
+        let single_mpt_storage_manager =
+            if conf.storage_engine != StorageEngine::V2
+                && conf.enable_single_mpt_storage
+            {
+                Some(SingleMptStorageManager::new_arc(
+                    conf.path_storage_dir.join("single_mpt"),
+                    conf.single_mpt_space,
+                    conf.full_state_start_height().expect("enabled"),
+                    conf.single_mpt_cache_start_size,
+                    conf.single_mpt_cache_size,
+                    conf.single_mpt_slab_idle_size,
+                ))
+            } else {
+                None
+            };
 
         let storage_manager = StorageManager::new_arc(conf)?;
         Ok(Self {
@@ -742,9 +745,7 @@ impl StateManagerTrait for StateManager {
         space: Option<Space>,
     ) -> Result<Option<Box<dyn StateTrait>>> {
         if let Some(v2) = &self.v2_manager {
-            return v2
-                .get_state_no_commit(&state_index)
-                .map(|opt| opt.map(|s| Box::new(s) as Box<dyn StateTrait>));
+            return v2.get_state_no_commit(&state_index);
         }
         let maybe_state_trees =
             self.get_state_trees(&state_index, try_open, false);

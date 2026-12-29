@@ -180,6 +180,9 @@ impl V2State {
             }
         }
 
+        if self.snapshot_epoch_id == NULL_EPOCH {
+            return Ok(None);
+        }
         let raw_key = access_key.to_key_bytes();
         self.manager.db.get_snapshot_kv(&raw_key)
     }
@@ -209,12 +212,15 @@ impl V2State {
             _ => None,
         };
 
-        let lower_bound_incl = access_key_prefix.to_key_bytes();
-        let upper_bound_excl = to_key_prefix_iter_upper_bound(&lower_bound_incl);
-        let snapshot_kvs = self
-            .manager
-            .db
-            .scan_snapshot_kv_range(&lower_bound_incl, upper_bound_excl.as_deref())?;
+        let snapshot_kvs = if self.snapshot_epoch_id == NULL_EPOCH {
+            Vec::new()
+        } else {
+            let lower_bound_incl = access_key_prefix.to_key_bytes();
+            let upper_bound_excl = to_key_prefix_iter_upper_bound(&lower_bound_incl);
+            self.manager
+                .db
+                .scan_snapshot_kv_range(&lower_bound_incl, upper_bound_excl.as_deref())?
+        };
 
         let is_address_search_prefix = match access_key_prefix.key {
             StorageKey::AddressPrefixKey(prefix) => Some(prefix),
@@ -424,21 +430,23 @@ impl StateTrait for V2State {
             }
         }
 
-        let lower_bound_incl = access_key_prefix.to_key_bytes();
-        let upper_bound_excl = to_key_prefix_iter_upper_bound(&lower_bound_incl);
-        let snapshot_kvs = self
-            .manager
-            .db
-            .scan_snapshot_kv_range(&lower_bound_incl, upper_bound_excl.as_deref())?;
-        for (k, v) in snapshot_kvs {
-            if only_account_key {
-                let storage_key = StorageKeyWithSpace::from_key_bytes::<SkipInputCheck>(&k);
-                if !matches!(storage_key.key, StorageKey::AccountKey(_)) {
-                    continue;
+        if self.snapshot_epoch_id != NULL_EPOCH {
+            let lower_bound_incl = access_key_prefix.to_key_bytes();
+            let upper_bound_excl = to_key_prefix_iter_upper_bound(&lower_bound_incl);
+            let snapshot_kvs = self
+                .manager
+                .db
+                .scan_snapshot_kv_range(&lower_bound_incl, upper_bound_excl.as_deref())?;
+            for (k, v) in snapshot_kvs {
+                if only_account_key {
+                    let storage_key = StorageKeyWithSpace::from_key_bytes::<SkipInputCheck>(&k);
+                    if !matches!(storage_key.key, StorageKey::AccountKey(_)) {
+                        continue;
+                    }
                 }
-            }
-            if !deleted_keys.contains(&k) {
-                callback((k, v));
+                if !deleted_keys.contains(&k) {
+                    callback((k, v));
+                }
             }
         }
 
@@ -559,6 +567,9 @@ impl StateTraitExt for V2State {
             }
         }
 
+        if self.snapshot_epoch_id == NULL_EPOCH {
+            return Ok((None, proof));
+        }
         let raw_key = access_key.to_key_bytes();
         let val = self.manager.db.get_snapshot_kv(&raw_key)?;
         Ok((val, proof))

@@ -33,10 +33,12 @@ use std::{
 use threadpool::ThreadPool;
 pub mod db_gc_manager;
 pub mod db_manager;
+pub mod static_files;
 pub mod tx_data_manager;
 use crate::{
     block_data_manager::{
         db_manager::{DBManager, EpochDbBatch},
+        static_files::{FreezeStats, StaticFileKind, StaticFileStore},
         tx_data_manager::TransactionDataManager,
     },
     consensus::pos_handler::PosVerifier,
@@ -52,7 +54,12 @@ use cfx_internal_common::{
 use db_gc_manager::GCProgress;
 use metrics::{register_meter_with_group, Meter, MeterTimer};
 use primitives::pos::PosBlockId;
-use std::{hash::Hash, path::Path, time::Duration};
+use std::{
+    hash::Hash,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 lazy_static! {
     static ref TX_POOL_RECOVER_TIMER: Arc<dyn Meter> =
@@ -145,6 +152,8 @@ pub struct BlockDataManager {
     cache_man: Arc<Mutex<CacheManager<CacheId>>>,
     pub target_difficulty_manager: TargetDifficultyManager,
     gc_progress: Arc<Mutex<GCProgress>>,
+    #[ignore_malloc_size_of = "atomic flag"]
+    freeze_in_progress: AtomicBool,
 
     /// This maintains the boundary height of available state and commitments
     /// (executed but not deleted or in `ExecutionTaskQueue`).
@@ -188,13 +197,30 @@ impl BlockDataManager {
             config.tx_cache_index_maintain_timeout,
             worker_pool,
         );
-        let db_manager = match config.db_type {
+        let mut db_manager = match config.db_type {
             DbType::Rocksdb => DBManager::new_from_rocksdb(db, pow.clone()),
             DbType::Sqlite => DBManager::new_from_sqlite(
                 Path::new("./sqlite_db"),
                 pow.clone(),
             ),
         };
+        if config.enable_static_files {
+            let sf_dir = config
+                .static_files_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("./static_files"));
+            match StaticFileStore::open(&sf_dir) {
+                Ok(store) => {
+                    db_manager.set_static_files(Arc::new(store));
+                }
+                Err(e) => {
+                    error!(
+                        "Failed to open static files store at {:?}: {:?}",
+                        sf_dir, e
+                    );
+                }
+            }
+        }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
 
@@ -238,6 +264,7 @@ impl BlockDataManager {
             gc_progress: Arc::new(Mutex::new(GCProgress::new(
                 previous_db_progress,
             ))),
+            freeze_in_progress: AtomicBool::new(false),
         };
 
         data_man.initialize_instance_id();
@@ -1873,6 +1900,129 @@ impl BlockDataManager {
         gc_progress.last_consensus_best_epoch = best_epoch_number;
         gc_progress.expected_end_consensus_best_epoch = best_epoch_number
             + self.config.checkpoint_gc_time_in_epoch_count as u64;
+        drop(gc_progress);
+
+        let era_len = self.config.static_files_era_epoch_count;
+        if self.db_manager.static_files().is_some()
+            && era_len > 0
+            && new_checkpoint_height >= 2 * era_len
+        {
+            let target_era = (new_checkpoint_height / era_len).saturating_sub(2);
+            self.freeze_completed_eras_up_to(target_era);
+        }
+    }
+
+    /// Freeze immutable era data in `[start_epoch, end_epoch)` into cold
+    /// `StaticFiles` segments and optionally prune those entries from the hot DB.
+    pub fn freeze_epoch_range(
+        &self, era_id: u64, start_epoch: u64, end_epoch: u64,
+        prune_hot_db: bool,
+    ) -> std::io::Result<FreezeStats> {
+        let Some(store) = self.db_manager.static_files() else {
+            return Ok(FreezeStats {
+                era_id,
+                ..Default::default()
+            });
+        };
+
+        let mut headers = Vec::new();
+        let mut bodies = Vec::new();
+        let mut receipts = Vec::new();
+        let mut traces = Vec::new();
+        let mut tx_indices = Vec::new();
+        let mut block_hashes = Vec::new();
+        let mut tx_hashes = Vec::new();
+
+        for ep in start_epoch..end_epoch {
+            let Some(hashes) = self.all_epoch_set_hashes_from_db(ep) else {
+                continue;
+            };
+            for hash in hashes {
+                block_hashes.push(hash);
+                if let Some(raw) = self.db_manager.raw_block_header_from_db(&hash) {
+                    headers.push((hash.0, raw.to_vec()));
+                }
+                if let Some(raw) = self.db_manager.raw_block_body_from_db(&hash) {
+                    if let Ok(txs) = Block::decode_body_with_tx_public(&rlp::Rlp::new(&raw)) {
+                        for tx in txs {
+                            let tx_hash = tx.hash();
+                            if let Some(tx_raw) =
+                                self.db_manager.raw_transaction_index_from_db(&tx_hash)
+                            {
+                                tx_indices.push((tx_hash.0, tx_raw.to_vec()));
+                                tx_hashes.push(tx_hash);
+                            }
+                        }
+                    }
+                    bodies.push((hash.0, raw.to_vec()));
+                }
+                if let Some(raw) =
+                    self.db_manager.raw_block_execution_result_from_db(&hash)
+                {
+                    receipts.push((hash.0, raw.to_vec()));
+                }
+                if let Some(raw) = self.db_manager.raw_block_traces_from_db(&hash) {
+                    traces.push((hash.0, raw.to_vec()));
+                }
+            }
+        }
+
+        let stats = FreezeStats {
+            era_id,
+            headers: store.write_era_segment(StaticFileKind::Headers, era_id, headers)?,
+            bodies: store.write_era_segment(StaticFileKind::Bodies, era_id, bodies)?,
+            receipts: store.write_era_segment(StaticFileKind::Receipts, era_id, receipts)?,
+            traces: store.write_era_segment(StaticFileKind::Traces, era_id, traces)?,
+            tx_indices: store.write_era_segment(StaticFileKind::TxIndices, era_id, tx_indices)?,
+        };
+        store.mark_era_frozen(era_id)?;
+
+        if prune_hot_db {
+            // Remove tx indices before block bodies, matching `gc_base_epoch`.
+            for tx_hash in tx_hashes {
+                self.db_manager.remove_transaction_index_from_db(&tx_hash);
+            }
+            for hash in block_hashes {
+                self.db_manager.remove_block_body_from_db(&hash);
+                self.db_manager.remove_block_execution_result_from_db(&hash);
+                self.db_manager.remove_block_trace_from_db(&hash);
+                self.db_manager.remove_block_header_from_db(&hash);
+            }
+        }
+
+        Ok(stats)
+    }
+
+    fn freeze_completed_eras_up_to(&self, target_era: u64) {
+        let Some(store) = self.db_manager.static_files() else {
+            return;
+        };
+        let next_era = store.next_era_to_freeze();
+        if next_era > target_era {
+            return;
+        }
+        if self
+            .freeze_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let era_len = self.config.static_files_era_epoch_count;
+        for era_id in next_era..=target_era {
+            let start_epoch = era_id * era_len;
+            let end_epoch = start_epoch + era_len;
+            match self.freeze_epoch_range(era_id, start_epoch, end_epoch, true) {
+                Ok(stats) => {
+                    info!("Frozen era {} into static files: {:?}", era_id, stats);
+                }
+                Err(e) => {
+                    error!("Failed to freeze era {} into static files: {:?}", era_id, e);
+                    break;
+                }
+            }
+        }
+        self.freeze_in_progress.store(false, Ordering::Release);
     }
 
     pub fn database_gc(&self, best_epoch: u64) {
@@ -2019,6 +2169,9 @@ pub struct DataManagerConfiguration {
     pub additional_maintained_transaction_index_epoch_count: Option<usize>,
     pub checkpoint_gc_time_in_epoch_count: usize,
     pub strict_tx_index_gc: bool,
+    pub enable_static_files: bool,
+    pub static_files_dir: Option<PathBuf>,
+    pub static_files_era_epoch_count: u64,
 }
 
 impl MallocSizeOf for DataManagerConfiguration {
@@ -2042,6 +2195,9 @@ impl DataManagerConfiguration {
             additional_maintained_transaction_index_epoch_count: None,
             checkpoint_gc_time_in_epoch_count: 1,
             strict_tx_index_gc: true,
+            enable_static_files: false,
+            static_files_dir: None,
+            static_files_era_epoch_count: 20_000,
         }
     }
 }

@@ -24,6 +24,7 @@ use cfx_rpc_cfx_types::{
 use cfx_storage::{
     defaults::DEFAULT_DEBUG_SNAPSHOT_CHECKER_THREADS, storage_dir,
     ConsensusParam, ProvideExtraSnapshotSyncConfig, StorageConfiguration,
+    StorageEngine,
 };
 use cfx_types::{
     parse_hex_string, Address, AllChainID, Space, SpaceMap, H256, U256,
@@ -364,6 +365,8 @@ build_config! {
         (storage_single_mpt_slab_idle_size, (u32), cfx_storage::defaults::DEFAULT_DELTA_MPTS_SLAB_IDLE_SIZE * 2)
         (storage_engine, (String), "v1".to_string())
         (v2_staged_sync_window, (bool), false)
+        (v2_archive_history, (bool), false)
+        (enable_static_files, (bool), false)
         (storage_max_open_snapshots, (u16), cfx_storage::defaults::DEFAULT_MAX_OPEN_SNAPSHOTS)
         (storage_max_open_mpt_count, (u32), cfx_storage::defaults::DEFAULT_MAX_OPEN_MPT)
         (strict_tx_index_gc, (bool), true)
@@ -799,6 +802,15 @@ impl Configuration {
 
     pub fn storage_config(&self, node_type: &NodeType) -> StorageConfiguration {
         let conflux_data_path = Path::new(&self.raw_conf.conflux_data_dir);
+        let storage_engine = self
+            .raw_conf
+            .storage_engine
+            .parse()
+            .expect("invalid storage_engine configuration");
+        let v2_archive_history = self.raw_conf.v2_archive_history
+            || (storage_engine == StorageEngine::V2
+                && matches!(node_type, NodeType::Archive)
+                && self.raw_conf.enable_single_mpt_storage);
         StorageConfiguration {
             additional_maintained_snapshot_count: self
                 .raw_conf
@@ -872,12 +884,9 @@ impl Configuration {
                 .use_isolated_db_for_mpt_table_height,
             keep_era_genesis_snapshot: self.raw_conf.keep_era_genesis_snapshot,
             backup_mpt_snapshot: self.raw_conf.backup_mpt_snapshot,
-            storage_engine: self
-                .raw_conf
-                .storage_engine
-                .parse()
-                .expect("invalid storage_engine configuration"),
+            storage_engine,
             v2_staged_sync_window: self.raw_conf.v2_staged_sync_window,
+            v2_archive_history,
         }
     }
 
@@ -1036,6 +1045,18 @@ impl Configuration {
                 * self.raw_conf.era_epoch_count as f64)
                 as usize,
             strict_tx_index_gc: self.raw_conf.strict_tx_index_gc,
+            enable_static_files: self.raw_conf.enable_static_files,
+            static_files_dir: if self.raw_conf.enable_static_files {
+                let db_dir: PathBuf = match &self.raw_conf.block_db_dir {
+                    Some(dir) => dir.into(),
+                    None => Path::new(&self.raw_conf.conflux_data_dir)
+                        .join(BLOCK_DB_DIR_NAME),
+                };
+                Some(db_dir.join("static_files"))
+            } else {
+                None
+            },
+            static_files_era_epoch_count: self.raw_conf.era_epoch_count,
         };
 
         // By default, we do not keep the block data for additional period,

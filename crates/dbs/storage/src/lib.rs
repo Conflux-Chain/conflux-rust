@@ -150,6 +150,7 @@ pub struct StorageConfiguration {
     pub backup_mpt_snapshot: bool,
     pub storage_engine: StorageEngine,
     pub v2_staged_sync_window: bool,
+    pub v2_archive_history: bool,
 }
 
 impl StorageConfiguration {
@@ -201,6 +202,7 @@ impl StorageConfiguration {
             backup_mpt_snapshot: true,
             storage_engine: StorageEngine::V1,
             v2_staged_sync_window: false,
+            v2_archive_history: false,
         }
     }
 
@@ -244,7 +246,7 @@ pub use self::{
             snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
             sqlite::SqliteConnection,
         },
-        v2::{V2State, V2StateManager},
+        v2::{V2ArchiveState, V2State, V2StateManager},
     },
     replicated_state::ReplicatedState,
     state::{

@@ -3,13 +3,13 @@
 // See http://www.gnu.org/licenses/
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
 use primitives::{EpochId, NULL_EPOCH};
 
-use super::rocksdb_store::V2RocksDb;
+use super::rocksdb_store::{V2RocksDb, CF_FLAT_STATE};
 use crate::impls::errors::*;
 
 const MAX_HOT_CACHE_ENTRIES: usize = 1_000_000;
@@ -18,6 +18,14 @@ const MAX_ANCESTOR_WALK: usize = 64;
 pub enum FlatLookup {
     Hit(Option<Box<[u8]>>),
     Miss,
+}
+
+/// Pre-modification records produced when `FlatStateManager::commit_epoch`
+/// advances the tip (including any fork rewind/replay transitions).
+#[derive(Debug, Default)]
+pub struct FlatCommitRecord {
+    pub rewound_epochs: Vec<(EpochId, u64)>,
+    pub applied: Vec<(EpochId, u64, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>,
 }
 
 struct EpochFlatDiff {
@@ -51,7 +59,7 @@ impl FlatStateManager {
     pub fn tip_epoch(&self) -> EpochId { self.tip_epoch }
 
     #[inline]
-    fn get_tip_value(&self, key: &[u8]) -> Result<Option<Box<[u8]>>> {
+    pub fn get_tip_value(&self, key: &[u8]) -> Result<Option<Box<[u8]>>> {
         if let Some(v) = self.dirty_keys.get(key) {
             return Ok(v.clone());
         }
@@ -59,6 +67,39 @@ impl FlatStateManager {
             return Ok(v.clone());
         }
         self.db.get_flat(key)
+    }
+
+    /// Scan all live keys starting with `prefix` at the current flat tip.
+    pub fn scan_prefix_tip(&self, prefix: &[u8]) -> Result<BTreeMap<Vec<u8>, Box<[u8]>>> {
+        let mut out = BTreeMap::new();
+        for (k, v) in self.db.scan_prefix_cf(CF_FLAT_STATE, prefix)? {
+            out.insert(k, v);
+        }
+        for (k, v) in &self.hot_cache {
+            if k.starts_with(prefix) {
+                match v {
+                    Some(val) => {
+                        out.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        out.remove(k);
+                    }
+                }
+            }
+        }
+        for (k, v) in &self.dirty_keys {
+            if k.starts_with(prefix) {
+                match v {
+                    Some(val) => {
+                        out.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        out.remove(k);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Look up `key` at `epoch_id` using the tip fast-path or bounded ancestor walk.
@@ -89,13 +130,21 @@ impl FlatStateManager {
     }
 
     /// Rewind/replay tip to `target_epoch` if both are connected in `epoch_diffs`.
-    fn align_tip_to(&mut self, target_epoch: &EpochId) -> Result<bool> {
+    /// Returns `(aligned, rewound_epochs, replayed_epochs)`.
+    #[allow(clippy::type_complexity)]
+    fn align_tip_to(
+        &mut self, target_epoch: &EpochId,
+    ) -> Result<(
+        bool,
+        Vec<(EpochId, u64)>,
+        Vec<(EpochId, u64, Vec<(Vec<u8>, Option<Box<[u8]>>)>)>,
+    )> {
         if target_epoch == &self.tip_epoch {
-            return Ok(true);
+            return Ok((true, Vec::new(), Vec::new()));
         }
         if self.tip_epoch == NULL_EPOCH && !self.epoch_diffs.contains_key(target_epoch) {
             self.tip_epoch = *target_epoch;
-            return Ok(true);
+            return Ok((true, Vec::new(), Vec::new()));
         }
 
         // Collect ancestors of current tip.
@@ -114,65 +163,86 @@ impl FlatStateManager {
         let mut tcur = *target_epoch;
         while !tip_set.contains(&tcur) {
             let Some(diff) = self.epoch_diffs.get(&tcur) else {
-                return Ok(false);
+                return Ok((false, Vec::new(), Vec::new()));
             };
             replay_chain.push(tcur);
             tcur = diff.parent;
         }
         let lca = tcur;
 
+        let mut rewound = Vec::new();
         // Rewind tip_epoch -> lca.
         for ep in tip_chain {
             if ep == lca {
                 break;
             }
-            let reverses: Vec<(Vec<u8>, Option<Box<[u8]>>)> = self
-                .epoch_diffs
-                .get(&ep)
-                .unwrap()
-                .reverse
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            let (parent, height, reverses): (
+                EpochId,
+                u64,
+                Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+            ) = {
+                let d = self.epoch_diffs.get(&ep).unwrap();
+                (
+                    d.parent,
+                    d.height,
+                    d.reverse.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                )
+            };
             for (k, old_v) in reverses {
                 self.dirty_keys.insert(k.clone(), old_v.clone());
                 self.hot_cache.insert(k, old_v);
             }
-            self.tip_epoch = self.epoch_diffs.get(&ep).unwrap().parent;
+            rewound.push((ep, height));
+            self.tip_epoch = parent;
         }
 
+        let mut replayed = Vec::new();
         // Replay lca -> target_epoch.
         replay_chain.reverse();
         for ep in replay_chain {
-            let forwards: Vec<(Vec<u8>, Option<Box<[u8]>>)> =
-                self.epoch_diffs.get(&ep).unwrap().forward.clone();
+            let (height, forwards, pre_values): (
+                u64,
+                Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+                Vec<(Vec<u8>, Option<Box<[u8]>>)>,
+            ) = {
+                let d = self.epoch_diffs.get(&ep).unwrap();
+                (
+                    d.height,
+                    d.forward.clone(),
+                    d.reverse.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                )
+            };
             for (k, new_v) in forwards {
                 self.dirty_keys.insert(k.clone(), new_v.clone());
                 self.hot_cache.insert(k, new_v);
             }
+            replayed.push((ep, height, pre_values));
             self.tip_epoch = ep;
         }
 
-        Ok(self.tip_epoch == *target_epoch)
+        Ok((self.tip_epoch == *target_epoch, rewound, replayed))
     }
 
     /// Commit an epoch's raw KV mutations into `flat_state` (pure RAM; flushed at
     /// snapshot boundaries or graceful shutdown).
+    /// Returns a `FlatCommitRecord` containing pre-modification values for archive
+    /// indexing when the commit was newly applied to the tip.
     pub fn commit_epoch(
         &mut self,
         epoch_id: EpochId,
         parent_epoch_id: EpochId,
         height: u64,
         writes: Vec<(Vec<u8>, Option<Box<[u8]>>)>,
-    ) -> Result<()> {
+    ) -> Result<Option<FlatCommitRecord>> {
         if epoch_id == self.tip_epoch || self.epoch_diffs.contains_key(&epoch_id) {
-            return Ok(());
+            return Ok(None);
         }
 
-        if !self.align_tip_to(&parent_epoch_id)? {
+        let (aligned, rewound_epochs, mut applied) = self.align_tip_to(&parent_epoch_id)?;
+        if !aligned {
             // Parent outside diff window (e.g. cold restart or pruned fork):
             // do not corrupt tip; caller's 3-tier MPT remains authoritative.
-            return Ok(());
+            return Ok(None);
         }
 
         let mut reverse = HashMap::with_capacity(writes.len());
@@ -184,6 +254,10 @@ impl FlatStateManager {
             self.dirty_keys.insert(k.clone(), new_v.clone());
             self.hot_cache.insert(k.clone(), new_v.clone());
         }
+
+        let pre_values: Vec<(Vec<u8>, Option<Box<[u8]>>)> =
+            reverse.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        applied.push((epoch_id, height, pre_values));
 
         self.epoch_diffs.insert(
             epoch_id,
@@ -201,7 +275,10 @@ impl FlatStateManager {
             self.hot_cache.retain(|k, _| dirty.contains_key(k));
         }
 
-        Ok(())
+        Ok(Some(FlatCommitRecord {
+            rewound_epochs,
+            applied,
+        }))
     }
 
     pub fn take_dirty_batch_for_flush(&mut self) -> Vec<(Vec<u8>, Option<Box<[u8]>>)> {

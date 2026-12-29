@@ -16,6 +16,7 @@ use primitives::{
 use rayon::prelude::*;
 
 use super::{
+    archive::{V2ArchiveState, V2ArchiveStore},
     delta_mpt::{V2DeltaMpt, V2TrieNode},
     flat_state::FlatStateManager,
     rocksdb_store::{
@@ -30,6 +31,7 @@ use crate::{
         errors::*,
         merkle_patricia_trie::{MptKeyValue, MptMerger},
     },
+    state::StateTrait,
     state_manager::StateIndex,
     StorageConfiguration,
 };
@@ -77,6 +79,7 @@ pub struct V2StateManager {
     pub conf: StorageConfiguration,
     pub db: Arc<V2RocksDb>,
     pub flat_state: RwLock<FlatStateManager>,
+    pub archive: Option<RwLock<V2ArchiveStore>>,
     pub epochs: RwLock<HashMap<EpochId, V2EpochMeta>>,
     pub snapshot_roots_by_epoch: RwLock<HashMap<EpochId, MerkleHash>>,
     pub current_snapshot_epoch: RwLock<EpochId>,
@@ -117,11 +120,17 @@ impl V2StateManager {
         snapshot_roots_by_epoch.insert(current_snapshot_epoch, current_snapshot_root);
 
         let epochs = Self::restore_window_epochs(&db)?;
+        let archive = if conf.v2_archive_history {
+            Some(RwLock::new(V2ArchiveStore::open(db.clone())?))
+        } else {
+            None
+        };
 
         Ok(Self {
             conf: conf.clone(),
             db: db.clone(),
             flat_state: RwLock::new(FlatStateManager::new(db, flat_tip_epoch)),
+            archive,
             epochs: RwLock::new(epochs),
             snapshot_roots_by_epoch: RwLock::new(snapshot_roots_by_epoch),
             current_snapshot_epoch: RwLock::new(current_snapshot_epoch),
@@ -155,35 +164,72 @@ impl V2StateManager {
 
     pub fn get_state_no_commit(
         self: &Arc<Self>, state_index: &StateIndex,
-    ) -> Result<Option<V2State>> {
-        let meta = match self.epochs.read().get(&state_index.epoch_id).cloned() {
-            Some(m) => m,
-            None => return Ok(None),
+    ) -> Result<Option<Box<dyn StateTrait>>> {
+        if let Some(meta) = self.epochs.read().get(&state_index.epoch_id).cloned() {
+            let cur_snap = *self.current_snapshot_epoch.read();
+            if self.archive.is_some()
+                && meta.snapshot_epoch_id != NULL_EPOCH
+                && meta.snapshot_epoch_id != cur_snap
+            {
+                return Ok(Some(Box::new(V2ArchiveState::new(
+                    self.clone(),
+                    meta.epoch_id,
+                    meta.height,
+                ))));
+            }
+            let intermediate_root = if meta.maybe_intermediate_mpt_key_padding.is_some() {
+                self.epochs
+                    .read()
+                    .get(&meta.intermediate_epoch_id)
+                    .and_then(|m| m.delta_root.clone())
+            } else {
+                None
+            };
+            return Ok(Some(Box::new(V2State::new_readonly(
+                self.clone(),
+                meta.epoch_id,
+                meta.snapshot_epoch_id,
+                meta.snapshot_merkle_root,
+                meta.intermediate_epoch_id,
+                meta.intermediate_trie_root_merkle,
+                meta.maybe_intermediate_mpt_key_padding,
+                intermediate_root,
+                meta.delta_mpt_key_padding,
+                meta.delta_root,
+                Some(meta.delta_trie_height),
+                Some(meta.height),
+                meta.parent_epoch_id,
+                meta.merkle_root,
+            ))));
+        }
+
+        if let Some(archive) = &self.archive {
+            let height = match state_index.maybe_height {
+                Some(h) => Some(h),
+                None => archive.read().get_height_by_epoch(&state_index.epoch_id)?,
+            };
+            if let Some(h) = height {
+                return Ok(Some(Box::new(V2ArchiveState::new(
+                    self.clone(),
+                    state_index.epoch_id,
+                    h,
+                ))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Point-in-time read using consistent lock ordering (`archive` -> `flat_state`).
+    pub fn archive_get_at_height(
+        &self, height: u64, raw_key: &[u8],
+    ) -> Result<Option<Box<[u8]>>> {
+        let Some(archive) = &self.archive else {
+            return Ok(None);
         };
-        let intermediate_root = if meta.maybe_intermediate_mpt_key_padding.is_some() {
-            self.epochs
-                .read()
-                .get(&meta.intermediate_epoch_id)
-                .and_then(|m| m.delta_root.clone())
-        } else {
-            None
-        };
-        Ok(Some(V2State::new_readonly(
-            self.clone(),
-            meta.epoch_id,
-            meta.snapshot_epoch_id,
-            meta.snapshot_merkle_root,
-            meta.intermediate_epoch_id,
-            meta.intermediate_trie_root_merkle,
-            meta.maybe_intermediate_mpt_key_padding,
-            intermediate_root,
-            meta.delta_mpt_key_padding,
-            meta.delta_root,
-            Some(meta.delta_trie_height),
-            Some(meta.height),
-            meta.parent_epoch_id,
-            meta.merkle_root,
-        )))
+        let archive_guard = archive.read();
+        archive_guard.get_at_height(height, raw_key, |k| {
+            self.flat_state.read().get_tip_value(k)
+        })
     }
 
     pub fn get_state_for_next_epoch(
@@ -395,6 +441,9 @@ impl V2StateManager {
             &flat_dirty_ops,
             &flat_tip_epoch,
         )?;
+        if let Some(archive) = &self.archive {
+            archive.write().flush()?;
+        }
 
         *self.current_snapshot_epoch.write() = *target_snapshot_epoch;
         *self.current_snapshot_root.write() = new_snapshot_root;
@@ -430,9 +479,13 @@ impl V2StateManager {
         let height = meta.height;
 
         self.epochs.write().insert(epoch_id, meta);
-        self.flat_state
+        let maybe_record = self
+            .flat_state
             .write()
             .commit_epoch(epoch_id, parent_epoch_id, height, flat_writes)?;
+        if let (Some(archive), Some(record)) = (&self.archive, maybe_record) {
+            archive.write().apply_commit_record(record)?;
+        }
         Ok(())
     }
 
@@ -494,6 +547,11 @@ impl V2StateManager {
         };
         if let Err(e) = self.db.flush_flat_state(&flat_ops, &flat_tip) {
             error!("v2 failed to flush flat_state on shutdown: {:?}", e);
+        }
+        if let Some(archive) = &self.archive {
+            if let Err(e) = archive.write().flush() {
+                error!("v2 failed to flush archive history on shutdown: {:?}", e);
+            }
         }
         if let Err(e) = self.persist_window_epochs() {
             error!("v2 failed to persist window delta on shutdown: {:?}", e);

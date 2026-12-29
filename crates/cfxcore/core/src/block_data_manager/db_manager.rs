@@ -1,9 +1,10 @@
 use crate::{
     block_data_manager::{
-        db_decode_list, db_encode_list, BlamedHeaderVerifiedRoots,
-        BlockExecutionResultWithEpoch, BlockRewardResult, BlockTracesWithEpoch,
-        CheckpointHashes, DataVersionTuple, EpochExecutionContext,
-        LocalBlockInfo, PosRewardInfo,
+        db_decode_list, db_encode_list,
+        static_files::{StaticFileKind, StaticFileStore},
+        BlamedHeaderVerifiedRoots, BlockExecutionResultWithEpoch,
+        BlockRewardResult, BlockTracesWithEpoch, CheckpointHashes,
+        DataVersionTuple, EpochExecutionContext, LocalBlockInfo, PosRewardInfo,
     },
     db::{
         COL_BLAMED_HEADER_VERIFIED_ROOTS, COL_BLOCKS, COL_BLOCK_TRACES,
@@ -106,6 +107,7 @@ impl EpochDbBatch {
 pub struct DBManager {
     table_db: HashMap<DBTable, Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>>,
     system_db: Option<Arc<SystemDB>>,
+    static_files: Option<Arc<StaticFileStore>>,
     pow: Arc<PowComputer>,
 }
 
@@ -126,8 +128,17 @@ impl DBManager {
         Self {
             table_db,
             system_db: Some(db),
+            static_files: None,
             pow,
         }
+    }
+
+    pub fn set_static_files(&mut self, store: Arc<StaticFileStore>) {
+        self.static_files = Some(store);
+    }
+
+    pub fn static_files(&self) -> Option<&Arc<StaticFileStore>> {
+        self.static_files.as_ref()
     }
 }
 
@@ -163,6 +174,7 @@ impl DBManager {
         Self {
             table_db,
             system_db: None,
+            static_files: None,
             pow,
         }
     }
@@ -182,9 +194,38 @@ impl DBManager {
     pub fn block_traces_from_db(
         &self, block_hash: &H256,
     ) -> Option<BlockTracesWithEpoch> {
-        let block_traces = self
-            .load_decodable_val(DBTable::BlockTraces, block_hash.as_bytes())?;
-        Some(block_traces)
+        self.load_decodable_val(DBTable::BlockTraces, block_hash.as_bytes())
+            .or_else(|| {
+                let raw = self
+                    .static_files
+                    .as_ref()?
+                    .get(StaticFileKind::Traces, block_hash)?;
+                BlockTracesWithEpoch::db_decode(&raw).ok()
+            })
+    }
+
+    pub fn raw_block_header_from_db(&self, hash: &H256) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Blocks, hash.as_bytes())
+    }
+
+    pub fn raw_block_body_from_db(&self, hash: &H256) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Blocks, &block_body_key(hash))
+    }
+
+    pub fn raw_block_execution_result_from_db(
+        &self, hash: &H256,
+    ) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Blocks, &block_execution_result_key(hash))
+    }
+
+    pub fn raw_block_traces_from_db(&self, hash: &H256) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::BlockTraces, hash.as_bytes())
+    }
+
+    pub fn raw_transaction_index_from_db(
+        &self, hash: &H256,
+    ) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Transactions, hash.as_bytes())
     }
 
     /// TODO Use new_with_rlp_size
@@ -204,8 +245,15 @@ impl DBManager {
     }
 
     pub fn block_header_from_db(&self, hash: &H256) -> Option<BlockHeader> {
-        let mut block_header =
-            self.load_decodable_val(DBTable::Blocks, hash.as_bytes())?;
+        let mut block_header = self
+            .load_decodable_val(DBTable::Blocks, hash.as_bytes())
+            .or_else(|| {
+                let raw = self
+                    .static_files
+                    .as_ref()?
+                    .get(StaticFileKind::Headers, hash)?;
+                BlockHeader::db_decode(&raw).ok()
+            })?;
         VerificationConfig::get_or_fill_header_pow_quality(
             &self.pow,
             &mut block_header,
@@ -227,6 +275,13 @@ impl DBManager {
         &self, hash: &H256,
     ) -> Option<TransactionIndex> {
         self.load_decodable_val(DBTable::Transactions, hash.as_bytes())
+            .or_else(|| {
+                let raw = self
+                    .static_files
+                    .as_ref()?
+                    .get(StaticFileKind::TxIndices, hash)?;
+                TransactionIndex::db_decode(&raw).ok()
+            })
     }
 
     pub fn insert_hash_by_block_number_to_db(
@@ -327,8 +382,14 @@ impl DBManager {
     pub fn block_body_from_db(
         &self, hash: &H256,
     ) -> Option<Vec<Arc<SignedTransaction>>> {
-        let encoded =
-            self.load_from_db(DBTable::Blocks, &block_body_key(hash))?;
+        let encoded = self
+            .load_from_db(DBTable::Blocks, &block_body_key(hash))
+            .map(|b| b.to_vec())
+            .or_else(|| {
+                self.static_files
+                    .as_ref()?
+                    .get(StaticFileKind::Bodies, hash)
+            })?;
         let rlp = Rlp::new(&encoded);
         Some(
             Block::decode_body_with_tx_public(&rlp)
@@ -367,6 +428,13 @@ impl DBManager {
             DBTable::Blocks,
             &block_execution_result_key(hash),
         )
+        .or_else(|| {
+            let raw = self
+                .static_files
+                .as_ref()?
+                .get(StaticFileKind::Receipts, hash)?;
+            BlockExecutionResultWithEpoch::db_decode(&raw).ok()
+        })
     }
 
     pub fn block_reward_result_from_db(
