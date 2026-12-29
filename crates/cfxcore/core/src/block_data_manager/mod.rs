@@ -33,10 +33,13 @@ use std::{
 use threadpool::ThreadPool;
 pub mod db_gc_manager;
 pub mod db_manager;
+pub mod static_files;
 pub mod tx_data_manager;
 use crate::{
     block_data_manager::{
-        db_manager::DBManager, tx_data_manager::TransactionDataManager,
+        db_manager::{DBManager, EpochDbBatch},
+        static_files::{FreezeStats, StaticFileKind, StaticFileStore},
+        tx_data_manager::TransactionDataManager,
     },
     consensus::pos_handler::PosVerifier,
 };
@@ -51,7 +54,12 @@ use cfx_internal_common::{
 use db_gc_manager::GCProgress;
 use metrics::{register_meter_with_group, Meter, MeterTimer};
 use primitives::pos::PosBlockId;
-use std::{hash::Hash, path::Path, time::Duration};
+use std::{
+    hash::Hash,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 lazy_static! {
     static ref TX_POOL_RECOVER_TIMER: Arc<dyn Meter> =
@@ -144,6 +152,8 @@ pub struct BlockDataManager {
     cache_man: Arc<Mutex<CacheManager<CacheId>>>,
     pub target_difficulty_manager: TargetDifficultyManager,
     gc_progress: Arc<Mutex<GCProgress>>,
+    #[ignore_malloc_size_of = "atomic flag"]
+    freeze_in_progress: AtomicBool,
 
     /// This maintains the boundary height of available state and commitments
     /// (executed but not deleted or in `ExecutionTaskQueue`).
@@ -187,13 +197,30 @@ impl BlockDataManager {
             config.tx_cache_index_maintain_timeout,
             worker_pool,
         );
-        let db_manager = match config.db_type {
+        let mut db_manager = match config.db_type {
             DbType::Rocksdb => DBManager::new_from_rocksdb(db, pow.clone()),
             DbType::Sqlite => DBManager::new_from_sqlite(
                 Path::new("./sqlite_db"),
                 pow.clone(),
             ),
         };
+        if config.enable_static_files {
+            let sf_dir = config
+                .static_files_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("./static_files"));
+            match StaticFileStore::open(&sf_dir) {
+                Ok(store) => {
+                    db_manager.set_static_files(Arc::new(store));
+                }
+                Err(e) => {
+                    error!(
+                        "Failed to open static files store at {:?}: {:?}",
+                        sf_dir, e
+                    );
+                }
+            }
+        }
         let previous_db_progress =
             db_manager.gc_progress_from_db().unwrap_or(0);
 
@@ -237,6 +264,7 @@ impl BlockDataManager {
             gc_progress: Arc::new(Mutex::new(GCProgress::new(
                 previous_db_progress,
             ))),
+            freeze_in_progress: AtomicBool::new(false),
         };
 
         data_man.initialize_instance_id();
@@ -407,6 +435,16 @@ impl BlockDataManager {
         self.blocks.write().insert(hash, block);
     }
 
+    pub fn insert_block_body_encoded(
+        &self, hash: H256, block: Arc<Block>, encoded_body: Option<Vec<u8>>,
+    ) {
+        if let Some(bytes) = encoded_body {
+            self.db_manager.insert_block_body_bytes_to_db(&hash, bytes);
+        }
+        self.cache_man.lock().note_used(CacheId::Block(hash));
+        self.blocks.write().insert(hash, block);
+    }
+
     /// remove block body in memory cache and db
     pub fn remove_block_body(&self, hash: &H256, remove_db: bool) {
         if remove_db {
@@ -554,6 +592,23 @@ impl BlockDataManager {
             persistent,
         );
         trace! {"insert_block_traces ends pivot={:?}", pivot_hash};
+    }
+
+    pub fn insert_block_traces_batched(
+        &self, hash: H256, trace: BlockExecTraces, pivot_hash: H256,
+        persistent: bool, batch: &mut EpochDbBatch,
+    ) {
+        let result = DataVersionTuple(pivot_hash, trace);
+        if persistent {
+            self.db_manager
+                .batch_insert_block_traces(batch, &hash, &result);
+        }
+        self.block_traces
+            .write()
+            .entry(hash)
+            .or_insert(BlockDataWithMultiVersion::default())
+            .insert_current_data(&pivot_hash, result.1);
+        self.cache_man.lock().note_used(CacheId::BlockTraces(hash));
     }
 
     /// remove block traces in memory cache and db
@@ -709,6 +764,37 @@ impl BlockDataManager {
         trace! {"insert_block_traces end pivot={:?}", epoch};
     }
 
+    pub fn insert_block_execution_result_batched(
+        &self, hash: H256, epoch: H256, block_receipts: Arc<BlockReceipts>,
+        persistent: bool, batch: &mut EpochDbBatch,
+    ) {
+        let bloom =
+            block_receipts
+                .receipts
+                .iter()
+                .fold(Bloom::zero(), |mut b, r| {
+                    b.accrue_bloom(&r.log_bloom);
+                    b
+                });
+        let result = DataVersionTuple(
+            epoch,
+            BlockExecutionResult {
+                block_receipts,
+                bloom,
+            },
+        );
+        if persistent {
+            self.db_manager
+                .batch_insert_block_execution_result(batch, &hash, &result);
+        }
+        self.block_receipts
+            .write()
+            .entry(hash)
+            .or_insert(BlockDataWithMultiVersion::default())
+            .insert_current_data(&epoch, result.1);
+        self.cache_man.lock().note_used(CacheId::BlockReceipts(hash));
+    }
+
     pub fn insert_block_reward_result(
         &self, hash: H256, epoch: &H256, block_reward: BlockRewardResult,
         persistent: bool,
@@ -725,6 +811,23 @@ impl BlockDataManager {
             CacheId::BlockRewards(hash),
             persistent,
         );
+    }
+
+    pub fn insert_block_reward_result_batched(
+        &self, hash: H256, epoch: &H256, block_reward: BlockRewardResult,
+        persistent: bool, batch: &mut EpochDbBatch,
+    ) {
+        let result = DataVersionTuple(*epoch, block_reward);
+        if persistent {
+            self.db_manager
+                .batch_insert_block_reward_result(batch, &hash, &result);
+        }
+        self.block_rewards
+            .write()
+            .entry(hash)
+            .or_insert(BlockDataWithMultiVersion::default())
+            .insert_current_data(epoch, result.1);
+        self.cache_man.lock().note_used(CacheId::BlockRewards(hash));
     }
 
     pub fn block_reward_result_by_hash_with_epoch(
@@ -826,6 +929,32 @@ impl BlockDataManager {
         }
     }
 
+    pub fn insert_transaction_index_batched(
+        &self, hash: &H256, tx_index: &TransactionIndex,
+        batch: &mut EpochDbBatch,
+    ) {
+        if self.config.persist_tx_index {
+            self.transaction_indices
+                .write()
+                .entry(*hash)
+                .and_modify(|v| {
+                    *v = tx_index.clone();
+                    self.cache_man
+                        .lock()
+                        .note_used(CacheId::TransactionAddress(*hash));
+                });
+            self.db_manager
+                .batch_insert_transaction_index(batch, hash, tx_index);
+        } else {
+            self.transaction_indices
+                .write()
+                .insert(hash.clone(), tx_index.clone());
+            self.cache_man
+                .lock()
+                .note_used(CacheId::TransactionAddress(*hash));
+        }
+    }
+
     pub fn insert_hash_by_block_number(
         &self, block_number: u64, block_hash: &H256,
     ) {
@@ -843,6 +972,31 @@ impl BlockDataManager {
                 .insert_hash_by_block_number_to_db(block_number, block_hash);
         } else {
             // If not persisted, we will just hold it temporarily in memory
+            self.hash_by_block_number
+                .write()
+                .insert(block_number, *block_hash);
+            self.cache_man
+                .lock()
+                .note_used(CacheId::HashByBlockNumber(block_number));
+        }
+    }
+
+    pub fn insert_hash_by_block_number_batched(
+        &self, block_number: u64, block_hash: &H256, batch: &mut EpochDbBatch,
+    ) {
+        if self.config.persist_block_number_index {
+            self.hash_by_block_number
+                .write()
+                .entry(block_number)
+                .and_modify(|v| {
+                    *v = block_hash.clone();
+                    self.cache_man
+                        .lock()
+                        .note_used(CacheId::HashByBlockNumber(block_number));
+                });
+            self.db_manager
+                .batch_insert_hash_by_block_number(batch, block_number, block_hash);
+        } else {
             self.hash_by_block_number
                 .write()
                 .insert(block_number, *block_hash);
@@ -874,6 +1028,13 @@ impl BlockDataManager {
             |key| self.db_manager.local_block_info_from_db(key),
             Some(CacheId::LocalBlockInfo(*hash)),
         )
+    }
+
+    pub fn remove_local_block_info(&self, hash: &H256, remove_db: bool) {
+        self.local_block_info.write().remove(hash);
+        if remove_db {
+            self.db_manager.remove_local_block_info_from_db(hash);
+        }
     }
 
     pub fn insert_blamed_header_verified_roots(
@@ -1190,6 +1351,14 @@ impl BlockDataManager {
         &self, pos_epoch: u64, pos_reward: &PosRewardInfo,
     ) {
         self.db_manager.insert_pos_reward(pos_epoch, pos_reward)
+    }
+
+    pub fn insert_pos_reward_batched(
+        &self, pos_epoch: u64, pos_reward: &PosRewardInfo,
+        batch: &mut EpochDbBatch,
+    ) {
+        self.db_manager
+            .batch_insert_pos_reward(batch, pos_epoch, pos_reward);
     }
 
     pub fn pos_reward_by_pos_epoch(
@@ -1598,8 +1767,35 @@ impl BlockDataManager {
             .recover_unsigned_tx_with_order(transactions)
     }
 
+    pub fn insert_epoch_execution_commitment_batched(
+        &self, block_hash: H256,
+        state_root_with_aux_info: StateRootWithAuxInfo, receipts_root: H256,
+        logs_bloom_hash: H256, batch: &mut EpochDbBatch,
+    ) {
+        let commitment = EpochExecutionCommitment {
+            state_root_with_aux_info,
+            receipts_root,
+            logs_bloom_hash,
+        };
+        self.db_manager
+            .batch_insert_epoch_execution_commitment(batch, &block_hash, &commitment);
+        self.epoch_execution_commitments
+            .write()
+            .insert(block_hash, commitment);
+    }
+
+    pub fn flush_epoch_db_batch(&self, batch: EpochDbBatch) {
+        self.db_manager.flush_epoch_batch(batch);
+    }
+
     pub fn recover_block(&self, block: &mut Block) -> Result<(), DecoderError> {
         self.tx_data_manager.recover_block(block)
+    }
+
+    pub fn recover_blocks_batch(
+        &self, blocks: &mut [Block],
+    ) -> Vec<Result<(), DecoderError>> {
+        self.tx_data_manager.recover_blocks_batch(blocks)
     }
 
     pub fn recover_unsigned_tx_with_order(
@@ -1711,6 +1907,134 @@ impl BlockDataManager {
         gc_progress.last_consensus_best_epoch = best_epoch_number;
         gc_progress.expected_end_consensus_best_epoch = best_epoch_number
             + self.config.checkpoint_gc_time_in_epoch_count as u64;
+        drop(gc_progress);
+
+        let era_len = self.config.static_files_era_epoch_count;
+        if self.db_manager.static_files().is_some()
+            && era_len > 0
+            && new_checkpoint_height >= 2 * era_len
+        {
+            let target_era = (new_checkpoint_height / era_len).saturating_sub(2);
+            self.freeze_completed_eras_up_to(target_era);
+        }
+    }
+
+    /// Freeze immutable era data in `[start_epoch, end_epoch)` into cold
+    /// `StaticFiles` segments and optionally prune those entries from the hot DB.
+    pub fn freeze_epoch_range(
+        &self, era_id: u64, start_epoch: u64, end_epoch: u64,
+        prune_hot_db: bool,
+    ) -> std::io::Result<FreezeStats> {
+        let Some(store) = self.db_manager.static_files() else {
+            return Ok(FreezeStats {
+                era_id,
+                ..Default::default()
+            });
+        };
+
+        let mut headers = Vec::new();
+        let mut bodies = Vec::new();
+        let mut receipts = Vec::new();
+        let mut traces = Vec::new();
+        let mut tx_indices = Vec::new();
+        let mut block_hashes = Vec::new();
+        let mut tx_hashes = Vec::new();
+
+        for ep in start_epoch..end_epoch {
+            let Some(hashes) = self.all_epoch_set_hashes_from_db(ep) else {
+                continue;
+            };
+            for hash in hashes {
+                block_hashes.push(hash);
+                if let Some(raw) = self.db_manager.raw_block_header_from_db(&hash) {
+                    headers.push((hash.0, raw.to_vec()));
+                }
+                if let Some(raw) = self.db_manager.raw_block_body_from_db(&hash) {
+                    if let Ok(txs) = Block::decode_body_with_tx_public(&rlp::Rlp::new(&raw)) {
+                        for tx in txs {
+                            let tx_hash = tx.hash();
+                            if let Some(tx_raw) =
+                                self.db_manager.raw_transaction_index_from_db(&tx_hash)
+                            {
+                                tx_indices.push((tx_hash.0, tx_raw.to_vec()));
+                                tx_hashes.push(tx_hash);
+                            }
+                        }
+                    }
+                    bodies.push((hash.0, raw.to_vec()));
+                }
+                if let Some(raw) =
+                    self.db_manager.raw_block_execution_result_from_db(&hash)
+                {
+                    receipts.push((hash.0, raw.to_vec()));
+                }
+                if let Some(raw) = self.db_manager.raw_block_traces_from_db(&hash) {
+                    traces.push((hash.0, raw.to_vec()));
+                }
+            }
+        }
+
+        let stats = FreezeStats {
+            era_id,
+            headers: store.write_era_segment(StaticFileKind::Headers, era_id, headers)?,
+            bodies: store.write_era_segment(StaticFileKind::Bodies, era_id, bodies)?,
+            receipts: store.write_era_segment(StaticFileKind::Receipts, era_id, receipts)?,
+            traces: store.write_era_segment(StaticFileKind::Traces, era_id, traces)?,
+            tx_indices: store.write_era_segment(StaticFileKind::TxIndices, era_id, tx_indices)?,
+        };
+        store.mark_era_frozen(era_id)?;
+
+        if prune_hot_db {
+            // Remove tx indices before block bodies, matching `gc_base_epoch`.
+            for tx_hash in tx_hashes {
+                self.db_manager.remove_transaction_index_from_db(&tx_hash);
+            }
+            for hash in block_hashes {
+                self.db_manager.remove_block_body_from_db(&hash);
+                self.db_manager.remove_block_execution_result_from_db(&hash);
+                self.db_manager.remove_block_trace_from_db(&hash);
+                self.db_manager.remove_block_header_from_db(&hash);
+            }
+        }
+
+        Ok(stats)
+    }
+
+    fn freeze_completed_eras_up_to(&self, target_era: u64) {
+        let Some(store) = self.db_manager.static_files() else {
+            return;
+        };
+        let next_era = store.next_era_to_freeze();
+        if next_era > target_era {
+            return;
+        }
+        if self
+            .freeze_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let era_len = self.config.static_files_era_epoch_count;
+        let mut froze_any = false;
+        for era_id in next_era..=target_era {
+            let start_epoch = era_id * era_len;
+            let end_epoch = start_epoch + era_len;
+            match self.freeze_epoch_range(era_id, start_epoch, end_epoch, true) {
+                Ok(stats) => {
+                    froze_any = true;
+                    info!("Frozen era {} into static files: {:?}", era_id, stats);
+                }
+                Err(e) => {
+                    error!("Failed to freeze era {} into static files: {:?}", era_id, e);
+                    break;
+                }
+            }
+        }
+        if froze_any {
+            self.db_manager.compact_pruned_tables();
+        }
+        self.freeze_in_progress.store(false, Ordering::Release);
     }
 
     pub fn database_gc(&self, best_epoch: u64) {
@@ -1725,6 +2049,12 @@ impl BlockDataManager {
             gc_progress.next_to_process = end;
             self.db_manager.insert_gc_progress_to_db(end);
             debug!("Database GC progress: {:?}", gc_progress);
+            drop(gc_progress);
+
+            let era_len = self.config.static_files_era_epoch_count;
+            if era_len > 0 && end / era_len > start / era_len {
+                self.db_manager.compact_pruned_tables();
+            }
         }
     }
 
@@ -1815,6 +2145,58 @@ impl BlockDataManager {
             self.config.additional_maintained_trace_epoch_count,
             |h| self.db_manager.remove_block_trace_from_db(h),
         );
+
+        if self.config.prune_old_era_metadata {
+            let era_len = self.config.static_files_era_epoch_count;
+            if era_len > 0 && base_epoch > 2 * era_len {
+                let threshold = 2 * era_len;
+                let epoch_to_prune = base_epoch - threshold;
+                let safe_to_remove_epoch_set = [
+                    self.config.additional_maintained_block_body_epoch_count,
+                    self.config
+                        .additional_maintained_execution_result_epoch_count,
+                    self.config.additional_maintained_reward_epoch_count,
+                    self.config.additional_maintained_trace_epoch_count,
+                    self.config
+                        .additional_maintained_transaction_index_epoch_count,
+                ]
+                .into_iter()
+                .flatten()
+                .all(|defer| (defer as u64) <= threshold);
+
+                if let Some(epoch_blocks) =
+                    self.all_epoch_set_hashes_from_db(epoch_to_prune)
+                {
+                    let true_genesis = self.true_genesis.hash();
+                    let cur_era_genesis =
+                        self.get_cur_consensus_era_genesis_hash();
+                    let cur_era_stable =
+                        self.get_cur_consensus_era_stable_hash();
+                    let mut has_protected = false;
+                    for h in epoch_blocks {
+                        if h == true_genesis
+                            || h == cur_era_genesis
+                            || h == cur_era_stable
+                        {
+                            has_protected = true;
+                            continue;
+                        }
+                        self.remove_epoch_execution_context(&h);
+                        self.remove_epoch_execution_context_from_db(&h);
+                        self.remove_epoch_execution_commitment(&h);
+                        self.remove_epoch_execution_commitment_from_db(&h);
+                        self.remove_local_block_info(&h, true /* remove_db */);
+                        if self.config.prune_old_era_headers {
+                            self.remove_block_header(&h, true /* remove_db */);
+                        }
+                    }
+                    if !has_protected && safe_to_remove_epoch_set {
+                        self.db_manager
+                            .remove_all_epoch_set_hashes_from_db(epoch_to_prune);
+                    }
+                }
+            }
+        }
     }
 
     fn gc_epoch_with_defer<F>(
@@ -1857,6 +2239,11 @@ pub struct DataManagerConfiguration {
     pub additional_maintained_transaction_index_epoch_count: Option<usize>,
     pub checkpoint_gc_time_in_epoch_count: usize,
     pub strict_tx_index_gc: bool,
+    pub enable_static_files: bool,
+    pub static_files_dir: Option<PathBuf>,
+    pub static_files_era_epoch_count: u64,
+    pub prune_old_era_metadata: bool,
+    pub prune_old_era_headers: bool,
 }
 
 impl MallocSizeOf for DataManagerConfiguration {
@@ -1880,6 +2267,193 @@ impl DataManagerConfiguration {
             additional_maintained_transaction_index_epoch_count: None,
             checkpoint_gc_time_in_epoch_count: 1,
             strict_tx_index_gc: true,
+            enable_static_files: false,
+            static_files_dir: None,
+            static_files_era_epoch_count: 20_000,
+            prune_old_era_metadata: false,
+            prune_old_era_headers: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block_data_manager::BlockStatus;
+    use cfx_storage::StorageConfiguration;
+    use primitives::BlockHeaderBuilder;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "{}_{}_{}",
+                prefix,
+                std::process::id(),
+                nanos
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn test_gc_base_epoch_prunes_old_era_metadata_and_headers() {
+        let dir = TempDir::new("cfx_prune_old_era_meta");
+        let db_dir = dir.0.join("block_db");
+        let storage_dir = dir.0.join("storage");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        let ledger_db = db::open_database(
+            db_dir.to_str().unwrap(),
+            &db::db_config(
+                &db_dir,
+                Some(32),
+                db::DatabaseCompactionProfile::default(),
+                crate::db::NUM_COLUMNS,
+                false,
+            ),
+        )
+        .unwrap();
+        let storage_manager = Arc::new(
+            StorageManager::new(StorageConfiguration::new_default(
+                storage_dir.to_str().unwrap(),
+                10,
+                4,
+            ))
+            .unwrap(),
+        );
+        let worker_pool = Arc::new(Mutex::new(ThreadPool::with_name(
+            "gc_test".into(),
+            1,
+        )));
+
+        let machine = Arc::new(cfx_executor::machine::Machine::new_with_builtin(
+            Default::default(),
+            cfx_executor::machine::VmFactory::default(),
+        ));
+        let genesis = Arc::new(crate::genesis_block::genesis_block(
+            &storage_manager,
+            Default::default(),
+            cfx_types::Address::zero(),
+            cfx_types::U256::from(10),
+            machine,
+            false,
+            None,
+            &Some(crate::genesis_block::GenesisPosState {
+                initial_nodes: vec![],
+                initial_committee: vec![],
+                initial_seed: Default::default(),
+            }),
+        ));
+        let mut config = DataManagerConfiguration::new(
+            false,
+            false,
+            Duration::from_secs(60),
+            DbType::Rocksdb,
+        );
+        config.additional_maintained_block_body_epoch_count = Some(0);
+        config.additional_maintained_execution_result_epoch_count = Some(0);
+        config.additional_maintained_reward_epoch_count = Some(0);
+        config.additional_maintained_trace_epoch_count = Some(0);
+        config.additional_maintained_transaction_index_epoch_count = Some(0);
+        config.static_files_era_epoch_count = 4;
+        config.prune_old_era_metadata = true;
+        config.prune_old_era_headers = true;
+
+        let dm = BlockDataManager::new(
+            CacheConfig::default(),
+            genesis.clone(),
+            ledger_db,
+            storage_manager,
+            worker_pool,
+            config,
+            Arc::new(PowComputer::new(true)),
+        );
+
+        let populate_epoch = |ep: u64| -> H256 {
+            let header = BlockHeaderBuilder::new().with_height(ep).build();
+            let hash = header.hash();
+            dm.insert_block_header(hash, Arc::new(header), true);
+            dm.insert_local_block_info(
+                &hash,
+                LocalBlockInfo::new(BlockStatus::Valid, ep, dm.get_instance_id()),
+            );
+            dm.insert_epoch_execution_context(
+                hash,
+                EpochExecutionContext {
+                    start_block_number: ep,
+                },
+                true,
+            );
+            dm.insert_epoch_execution_commitment(
+                hash,
+                StateRootWithAuxInfo::genesis(&hash),
+                H256::from_low_u64_be(ep),
+                H256::from_low_u64_be(ep + 100),
+            );
+            dm.db_manager
+                .insert_executed_epoch_set_hashes_to_db(ep, &vec![hash]);
+            dm.db_manager
+                .insert_skipped_epoch_set_hashes_to_db(ep, &vec![]);
+            hash
+        };
+
+        // era_len = 4 => threshold = 2 * era_len = 8.
+        // With base_epoch = 10, epoch_to_prune = 2.
+        // Also test protected era checkpoint hashes at epoch 3 (base_epoch = 11)
+        // and recent epoch 5 remains untouched.
+        let h2 = populate_epoch(2);
+        let h3_era_genesis = populate_epoch(3);
+        let h4_era_stable = populate_epoch(4);
+        let h5_recent = populate_epoch(5);
+
+        dm.set_cur_consensus_era_genesis_hash(&h3_era_genesis, &h4_era_stable);
+
+        // Pruning epoch 2 (normal old-era epoch) removes header + metadata + epoch set.
+        dm.gc_base_epoch(10);
+        assert!(dm.block_header_by_hash(&h2).is_none());
+        assert!(dm.db_manager.block_header_from_db(&h2).is_none());
+        assert!(dm.local_block_info_by_hash(&h2).is_none());
+        assert!(dm.db_manager.local_block_info_from_db(&h2).is_none());
+        assert!(dm.get_epoch_execution_context(&h2).is_none());
+        assert!(dm.db_manager.execution_context_from_db(&h2).is_none());
+        assert!(dm.get_epoch_execution_commitment(&h2).is_none());
+        assert!(dm.db_manager.epoch_execution_commitment_from_db(&h2).is_none());
+        assert!(dm.all_epoch_set_hashes_from_db(2).is_none());
+
+        // Pruning epoch 3 (cur_era_genesis) and epoch 4 (cur_era_stable) preserves them.
+        dm.gc_base_epoch(11);
+        assert!(dm.db_manager.block_header_from_db(&h3_era_genesis).is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&h3_era_genesis).is_some());
+        assert!(dm.all_epoch_set_hashes_from_db(3).is_some());
+
+        dm.gc_base_epoch(12);
+        assert!(dm.db_manager.block_header_from_db(&h4_era_stable).is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&h4_era_stable).is_some());
+        assert!(dm.all_epoch_set_hashes_from_db(4).is_some());
+
+        // Recent epoch 5 (> 12 - 8) and true genesis remain untouched.
+        assert!(dm.db_manager.block_header_from_db(&h5_recent).is_some());
+        assert!(dm.db_manager.local_block_info_from_db(&h5_recent).is_some());
+        assert!(dm.all_epoch_set_hashes_from_db(5).is_some());
+        assert!(dm
+            .db_manager
+            .block_header_from_db(&genesis.hash())
+            .is_some());
     }
 }

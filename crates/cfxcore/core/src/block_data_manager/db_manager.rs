@@ -1,9 +1,10 @@
 use crate::{
     block_data_manager::{
-        db_decode_list, db_encode_list, BlamedHeaderVerifiedRoots,
-        BlockExecutionResultWithEpoch, BlockRewardResult, BlockTracesWithEpoch,
-        CheckpointHashes, DataVersionTuple, EpochExecutionContext,
-        LocalBlockInfo, PosRewardInfo,
+        db_decode_list, db_encode_list,
+        static_files::{StaticFileKind, StaticFileStore},
+        BlamedHeaderVerifiedRoots, BlockExecutionResultWithEpoch,
+        BlockRewardResult, BlockTracesWithEpoch, CheckpointHashes,
+        DataVersionTuple, EpochExecutionContext, LocalBlockInfo, PosRewardInfo,
     },
     db::{
         COL_BLAMED_HEADER_VERIFIED_ROOTS, COL_BLOCKS, COL_BLOCK_TRACES,
@@ -79,8 +80,34 @@ fn sqlite_db_table(table: DBTable) -> String {
     .into()
 }
 
+/// Collects DB puts belonging to a single executed epoch so they can be
+/// committed in one RocksDB `WriteBatch` instead of one synchronous write per
+/// transaction / block / reward / commitment.
+#[derive(Default)]
+pub struct EpochDbBatch {
+    ops: Vec<(DBTable, Vec<u8>, Vec<u8>)>,
+}
+
+impl EpochDbBatch {
+    pub fn new() -> Self { Self { ops: Vec::new() } }
+
+    pub fn is_empty(&self) -> bool { self.ops.is_empty() }
+
+    fn push_raw(&mut self, table: DBTable, key: Vec<u8>, value: Vec<u8>) {
+        self.ops.push((table, key, value));
+    }
+
+    fn push_encodable<V: DatabaseEncodable>(
+        &mut self, table: DBTable, key: Vec<u8>, value: &V,
+    ) {
+        self.push_raw(table, key, value.db_encode());
+    }
+}
+
 pub struct DBManager {
     table_db: HashMap<DBTable, Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>>,
+    system_db: Option<Arc<SystemDB>>,
+    static_files: Option<Arc<StaticFileStore>>,
     pow: Arc<PowComputer>,
 }
 
@@ -98,7 +125,36 @@ impl DBManager {
                     as Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>,
             );
         }
-        Self { table_db, pow }
+        Self {
+            table_db,
+            system_db: Some(db),
+            static_files: None,
+            pow,
+        }
+    }
+
+    pub fn set_static_files(&mut self, store: Arc<StaticFileStore>) {
+        self.static_files = Some(store);
+    }
+
+    pub fn static_files(&self) -> Option<&Arc<StaticFileStore>> {
+        self.static_files.as_ref()
+    }
+
+    /// Compact pruned block-data RocksDB column families to physically reclaim
+    /// space from tombstones. No-op when backed by SQLite.
+    pub fn compact_pruned_tables(&self) {
+        if let Some(db) = &self.system_db {
+            if let Err(e) = db.compact_columns(&[
+                COL_BLOCKS,
+                COL_TX_INDEX,
+                COL_EPOCH_NUMBER,
+                COL_BLOCK_TRACES,
+                COL_HASH_BY_BLOCK_NUMBER,
+            ]) {
+                warn!("Failed to compact pruned block_db columns: {:?}", e);
+            }
+        }
     }
 }
 
@@ -131,7 +187,12 @@ impl DBManager {
                     as Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>,
             );
         }
-        Self { table_db, pow }
+        Self {
+            table_db,
+            system_db: None,
+            static_files: None,
+            pow,
+        }
     }
 }
 
@@ -149,9 +210,38 @@ impl DBManager {
     pub fn block_traces_from_db(
         &self, block_hash: &H256,
     ) -> Option<BlockTracesWithEpoch> {
-        let block_traces = self
-            .load_decodable_val(DBTable::BlockTraces, block_hash.as_bytes())?;
-        Some(block_traces)
+        self.load_decodable_val(DBTable::BlockTraces, block_hash.as_bytes())
+            .or_else(|| {
+                let raw = self
+                    .static_files
+                    .as_ref()?
+                    .get(StaticFileKind::Traces, block_hash)?;
+                BlockTracesWithEpoch::db_decode(&raw).ok()
+            })
+    }
+
+    pub fn raw_block_header_from_db(&self, hash: &H256) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Blocks, hash.as_bytes())
+    }
+
+    pub fn raw_block_body_from_db(&self, hash: &H256) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Blocks, &block_body_key(hash))
+    }
+
+    pub fn raw_block_execution_result_from_db(
+        &self, hash: &H256,
+    ) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Blocks, &block_execution_result_key(hash))
+    }
+
+    pub fn raw_block_traces_from_db(&self, hash: &H256) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::BlockTraces, hash.as_bytes())
+    }
+
+    pub fn raw_transaction_index_from_db(
+        &self, hash: &H256,
+    ) -> Option<Box<[u8]>> {
+        self.load_from_db(DBTable::Transactions, hash.as_bytes())
     }
 
     /// TODO Use new_with_rlp_size
@@ -171,8 +261,15 @@ impl DBManager {
     }
 
     pub fn block_header_from_db(&self, hash: &H256) -> Option<BlockHeader> {
-        let mut block_header =
-            self.load_decodable_val(DBTable::Blocks, hash.as_bytes())?;
+        let mut block_header = self
+            .load_decodable_val(DBTable::Blocks, hash.as_bytes())
+            .or_else(|| {
+                let raw = self
+                    .static_files
+                    .as_ref()?
+                    .get(StaticFileKind::Headers, hash)?;
+                BlockHeader::db_decode(&raw).ok()
+            })?;
         VerificationConfig::get_or_fill_header_pow_quality(
             &self.pow,
             &mut block_header,
@@ -194,6 +291,13 @@ impl DBManager {
         &self, hash: &H256,
     ) -> Option<TransactionIndex> {
         self.load_decodable_val(DBTable::Transactions, hash.as_bytes())
+            .or_else(|| {
+                let raw = self
+                    .static_files
+                    .as_ref()?
+                    .get(StaticFileKind::TxIndices, hash)?;
+                TransactionIndex::db_decode(&raw).ok()
+            })
     }
 
     pub fn insert_hash_by_block_number_to_db(
@@ -213,6 +317,13 @@ impl DBManager {
             DBTable::HashByBlockNumber,
             &block_number.to_be_bytes(),
         )
+    }
+
+    pub fn remove_hash_by_block_number_from_db(&self, block_number: u64) {
+        self.remove_from_db(
+            DBTable::HashByBlockNumber,
+            &block_number.to_be_bytes(),
+        );
     }
 
     /// Store block info to db. Block info includes block status and
@@ -241,6 +352,10 @@ impl DBManager {
             DBTable::Blocks,
             &local_block_info_key(block_hash),
         )
+    }
+
+    pub fn remove_local_block_info_from_db(&self, block_hash: &H256) {
+        self.remove_from_db(DBTable::Blocks, &local_block_info_key(block_hash));
     }
 
     pub fn insert_blamed_header_verified_roots_to_db(
@@ -281,11 +396,27 @@ impl DBManager {
         )
     }
 
+    pub fn insert_block_body_bytes_to_db(
+        &self, block_hash: &H256, encoded_body: Vec<u8>,
+    ) {
+        self.insert_to_db(
+            DBTable::Blocks,
+            &block_body_key(block_hash),
+            encoded_body,
+        )
+    }
+
     pub fn block_body_from_db(
         &self, hash: &H256,
     ) -> Option<Vec<Arc<SignedTransaction>>> {
-        let encoded =
-            self.load_from_db(DBTable::Blocks, &block_body_key(hash))?;
+        let encoded = self
+            .load_from_db(DBTable::Blocks, &block_body_key(hash))
+            .map(|b| b.to_vec())
+            .or_else(|| {
+                self.static_files
+                    .as_ref()?
+                    .get(StaticFileKind::Bodies, hash)
+            })?;
         let rlp = Rlp::new(&encoded);
         Some(
             Block::decode_body_with_tx_public(&rlp)
@@ -324,6 +455,13 @@ impl DBManager {
             DBTable::Blocks,
             &block_execution_result_key(hash),
         )
+        .or_else(|| {
+            let raw = self
+                .static_files
+                .as_ref()?
+                .get(StaticFileKind::Receipts, hash)?;
+            BlockExecutionResultWithEpoch::db_decode(&raw).ok()
+        })
     }
 
     pub fn block_reward_result_from_db(
@@ -403,6 +541,17 @@ impl DBManager {
             DBTable::EpochNumbers,
             &skipped_epoch_set_key(epoch)[0..9],
         )
+    }
+
+    pub fn remove_all_epoch_set_hashes_from_db(&self, epoch: u64) {
+        self.remove_from_db(
+            DBTable::EpochNumbers,
+            &executed_epoch_set_key(epoch)[0..9],
+        );
+        self.remove_from_db(
+            DBTable::EpochNumbers,
+            &skipped_epoch_set_key(epoch)[0..9],
+        );
     }
 
     pub fn insert_terminals_to_db(&self, terminals: &Vec<H256>) {
@@ -503,6 +652,99 @@ impl DBManager {
             DBTable::RewardByPosEpoch,
             &pos_epoch.to_be_bytes(),
         )
+    }
+
+    pub fn batch_insert_hash_by_block_number(
+        &self, batch: &mut EpochDbBatch, block_number: u64, hash: &H256,
+    ) {
+        batch.push_encodable(
+            DBTable::HashByBlockNumber,
+            block_number.to_be_bytes().to_vec(),
+            hash,
+        );
+    }
+
+    pub fn batch_insert_transaction_index(
+        &self, batch: &mut EpochDbBatch, hash: &H256, value: &TransactionIndex,
+    ) {
+        batch.push_encodable(
+            DBTable::Transactions,
+            hash.as_bytes().to_vec(),
+            value,
+        );
+    }
+
+    pub fn batch_insert_block_traces(
+        &self, batch: &mut EpochDbBatch, block_hash: &H256,
+        block_traces: &BlockTracesWithEpoch,
+    ) {
+        batch.push_encodable(
+            DBTable::BlockTraces,
+            block_hash.as_bytes().to_vec(),
+            block_traces,
+        );
+    }
+
+    pub fn batch_insert_block_execution_result(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        value: &BlockExecutionResultWithEpoch,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            block_execution_result_key(hash),
+            value,
+        );
+    }
+
+    pub fn batch_insert_block_reward_result(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        value: &DataVersionTuple<H256, BlockRewardResult>,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            block_reward_result_key(hash),
+            value,
+        );
+    }
+
+    pub fn batch_insert_pos_reward(
+        &self, batch: &mut EpochDbBatch, pos_epoch: u64,
+        pos_reward: &PosRewardInfo,
+    ) {
+        batch.push_encodable(
+            DBTable::RewardByPosEpoch,
+            pos_epoch.to_be_bytes().to_vec(),
+            pos_reward,
+        );
+    }
+
+    pub fn batch_insert_epoch_execution_commitment(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        ctx: &EpochExecutionCommitment,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            epoch_consensus_epoch_execution_commitment_key(hash),
+            ctx,
+        );
+    }
+
+    pub fn flush_epoch_batch(&self, batch: EpochDbBatch) {
+        if batch.ops.is_empty() {
+            return;
+        }
+        if let Some(ref db) = self.system_db {
+            let col_ops = batch
+                .ops
+                .into_iter()
+                .map(|(table, key, value)| (rocks_db_col(table), key, value))
+                .collect();
+            db.write_puts(col_ops).expect("db batch insertion failure");
+        } else {
+            for (table, key, value) in batch.ops {
+                self.insert_to_db(table, &key, value);
+            }
+        }
     }
 
     /// The functions below are private utils used by the DBManager to access

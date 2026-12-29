@@ -353,9 +353,12 @@ impl StorageManager {
                 {
                     // Snapshotting error is thrown-out when the snapshot is
                     // first requested here.
-                    if let Some(result) =
+                    if let Some(result) = {
+                        let _profile = cfx_internal_common::sync_profiler::scope(
+                            cfx_internal_common::sync_profiler::Stage::SnapshotWaitStall,
+                        );
                         in_progress_snapshot_task.write().join()
-                    {
+                    } {
                         result?;
                     }
                     let guard = self.current_snapshots.read();
@@ -855,6 +858,9 @@ impl StorageManager {
         era_epoch_count: u64, confirmed_height: u64,
         state_availability_boundary: &RwLock<StateAvailabilityBoundary>,
     ) -> Result<()> {
+        if self.storage_conf.storage_engine == crate::StorageEngine::V2 {
+            return Ok(());
+        }
         let additional_state_height_gap =
             (self.storage_conf.additional_maintained_snapshot_count
                 * self.get_snapshot_epoch_count()) as u64;

@@ -7,6 +7,7 @@ use cfx_storage::{
     state_manager::StateManager,
     storage_db::{SnapshotDbManagerTrait, SnapshotInfo},
     FullSyncVerifier, Result as StorageResult, SnapshotDbManagerSqlite,
+    V2SnapshotRestorer,
 };
 use primitives::{EpochId, MerkleHash, NULL_EPOCH};
 use std::sync::Arc;
@@ -18,6 +19,9 @@ pub struct Restorer {
     /// The verifier for chunks.
     /// Initialized after receiving a valid manifest.
     verifier: Option<FullSyncVerifier<SnapshotDbManagerSqlite>>,
+
+    /// Optional streaming restorer directly populating v2 RocksDB tables.
+    v2_restorer: Option<V2SnapshotRestorer>,
 }
 
 impl Restorer {
@@ -28,6 +32,7 @@ impl Restorer {
             snapshot_epoch_id,
             snapshot_merkle_root,
             verifier: None,
+            v2_restorer: None,
         }
     }
 
@@ -37,9 +42,20 @@ impl Restorer {
         self.verifier = Some(verifier);
     }
 
+    pub fn initialize_v2_restorer(
+        &mut self, v2_restorer: V2SnapshotRestorer,
+    ) {
+        self.v2_restorer = Some(v2_restorer);
+    }
+
     /// Append a chunk for restoration.
     pub fn append(&mut self, key: ChunkKey, chunk: Chunk) -> bool {
-        match &mut self.verifier {
+        let v2_values = if self.v2_restorer.is_some() {
+            Some(chunk.values.clone())
+        } else {
+            None
+        };
+        let verified = match &mut self.verifier {
             // Not waiting for chunks
             None => false,
             Some(verifier) => {
@@ -56,7 +72,18 @@ impl Restorer {
                     }
                 }
             }
+        };
+        if verified {
+            if let (Some(restorer), Some(values)) =
+                (self.v2_restorer.as_mut(), v2_values)
+            {
+                if let Err(e) = restorer.append_chunk(&chunk.keys, &values) {
+                    warn!("error for v2 streaming restore_chunk: err={:?}", e);
+                    return false;
+                }
+            }
         }
+        verified
     }
 
     /// Start to restore chunks asynchronously.
@@ -135,6 +162,16 @@ impl Restorer {
             snapshot_height,
             None,
         ));
+
+        if let Some(v2_restorer) = self.v2_restorer.take() {
+            v2_restorer.finalize()?;
+            // Reclaim the redundant v1 SQLite snapshot once v2 RocksDB holds
+            // the verified state.
+            let _ = storage_manager
+                .get_snapshot_manager()
+                .get_snapshot_db_manager()
+                .destroy_snapshot(&self.snapshot_epoch_id);
+        }
 
         debug!("Completed snapshot restoration.");
         Ok(())

@@ -1,18 +1,13 @@
-use crate::{
-    sync::request_manager::tx_handler::TransactionCacheContainer,
-    WORKER_COMPUTATION_PARALLELISM,
-};
+use crate::sync::request_manager::tx_handler::TransactionCacheContainer;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use metrics::{register_queue, Queue};
 use parking_lot::{Mutex, RwLock};
 use primitives::{
     block::CompactBlock, Block, SignedTransaction, TransactionWithSignature,
 };
+use rayon::prelude::*;
 use rlp::DecoderError;
-use std::{
-    sync::{mpsc::channel, Arc},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use threadpool::ThreadPool;
 
 lazy_static! {
@@ -22,6 +17,7 @@ lazy_static! {
 
 pub struct TransactionDataManager {
     tx_time_window: RwLock<TransactionCacheContainer>,
+    #[allow(dead_code)]
     worker_pool: Arc<Mutex<ThreadPool>>,
 }
 
@@ -80,6 +76,9 @@ impl TransactionDataManager {
     /// trusting it would let a peer attribute a validly-signed transaction to
     /// an attacker-chosen sender. `block` is left unchanged on error.
     pub fn recover_block(&self, block: &mut Block) -> Result<(), DecoderError> {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::EcdsaRecover,
+        );
         let (uncached_trans, mut recovered_trans) = {
             let tx_time_window = self.tx_time_window.read();
             let mut uncached_trans = Vec::new();
@@ -109,6 +108,125 @@ impl TransactionDataManager {
             .map(|e| e.expect("All tx recovered"))
             .collect();
         Ok(())
+    }
+
+    /// Recover public keys across a batch of blocks in a single Rayon pass.
+    ///
+    /// Preserves the security invariant of `recover_block`: signatures are
+    /// always re-derived from each transaction's signature and untrusted
+    /// `sender`/`public` metadata is ignored. A bad transaction fails only its
+    /// own block, leaving valid sibling blocks recovered and invalid blocks
+    /// untouched.
+    pub fn recover_blocks_batch(
+        &self, blocks: &mut [Block],
+    ) -> Vec<Result<(), DecoderError>> {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::EcdsaRecover,
+        );
+        let mut results: Vec<Result<(), DecoderError>> =
+            (0..blocks.len()).map(|_| Ok(())).collect();
+        let mut recovered_per_block: Vec<Vec<Option<Arc<SignedTransaction>>>> =
+            Vec::with_capacity(blocks.len());
+        let mut uncached_trans: Vec<(usize, usize, TransactionWithSignature)> =
+            Vec::new();
+
+        {
+            let tx_time_window = self.tx_time_window.read();
+            for (block_idx, block) in blocks.iter().enumerate() {
+                let mut slots = Vec::with_capacity(block.transactions.len());
+                for (tx_idx, transaction) in
+                    block.transactions.iter().enumerate()
+                {
+                    let tx_hash = transaction.hash();
+                    if tx_hash[0] & 254 == 0 {
+                        debug!("Sampled transaction {:?} in block", tx_hash);
+                    }
+                    match tx_time_window.get(&tx_hash) {
+                        Some(tx) => slots.push(Some(tx.clone())),
+                        None => {
+                            uncached_trans.push((
+                                block_idx,
+                                tx_idx,
+                                transaction.transaction.clone(),
+                            ));
+                            slots.push(None);
+                        }
+                    }
+                }
+                recovered_per_block.push(slots);
+            }
+        }
+
+        let newly_recovered: Vec<(
+            usize,
+            usize,
+            Result<Arc<SignedTransaction>, DecoderError>,
+        )> = if uncached_trans.len() < 4 {
+            uncached_trans
+                .into_iter()
+                .map(|(block_idx, tx_idx, tx)| {
+                    let res = tx
+                        .recover_public()
+                        .map(|pk| Arc::new(SignedTransaction::new(pk, tx)))
+                        .map_err(|_| {
+                            DecoderError::Custom("Cannot recover public key")
+                        });
+                    (block_idx, tx_idx, res)
+                })
+                .collect()
+        } else {
+            RECOVER_PUB_KEY_QUEUE.enqueue(uncached_trans.len());
+            let out = uncached_trans
+                .into_par_iter()
+                .map(|(block_idx, tx_idx, tx)| {
+                    let res = tx
+                        .recover_public()
+                        .map(|pk| Arc::new(SignedTransaction::new(pk, tx)))
+                        .map_err(|_| {
+                            DecoderError::Custom("Cannot recover public key")
+                        });
+                    (block_idx, tx_idx, res)
+                })
+                .collect::<Vec<_>>();
+            RECOVER_PUB_KEY_QUEUE.dequeue(out.len());
+            out
+        };
+
+        let mut cache_entries = Vec::with_capacity(newly_recovered.len());
+        for (block_idx, tx_idx, res) in newly_recovered {
+            match res {
+                Ok(signed) => {
+                    cache_entries.push((tx_idx, signed.clone()));
+                    recovered_per_block[block_idx][tx_idx] = Some(signed);
+                }
+                Err(e) => {
+                    if results[block_idx].is_ok() {
+                        results[block_idx] = Err(e);
+                    }
+                }
+            }
+        }
+
+        if !cache_entries.is_empty() {
+            self.tx_time_window
+                .write()
+                .append_transactions(&cache_entries);
+        }
+
+        for ((block, slots), res) in blocks
+            .iter_mut()
+            .zip(recovered_per_block.into_iter())
+            .zip(results.iter())
+        {
+            if res.is_ok() {
+                block.transactions = slots
+                    .into_iter()
+                    .map(|e| e.expect("All tx recovered"))
+                    .collect();
+            }
+        }
+
+        results
     }
 
     pub fn recover_unsigned_tx_with_order(
@@ -152,14 +270,12 @@ impl TransactionDataManager {
     fn recover_uncached_tx(
         &self, uncached_trans: Vec<(usize, TransactionWithSignature)>,
     ) -> Result<Vec<(usize, Arc<SignedTransaction>)>, DecoderError> {
-        let mut recovered_trans = Vec::new();
-        if uncached_trans.len() < WORKER_COMPUTATION_PARALLELISM * 8 {
+        let recovered_trans = if uncached_trans.len() < 4 {
+            let mut recovered = Vec::with_capacity(uncached_trans.len());
             for (idx, tx) in uncached_trans {
                 if let Ok(public) = tx.recover_public() {
-                    recovered_trans.push((
-                        idx,
-                        Arc::new(SignedTransaction::new(public, tx.clone())),
-                    ));
+                    recovered
+                        .push((idx, Arc::new(SignedTransaction::new(public, tx))));
                 } else {
                     info!(
                         "Unable to recover the public key of transaction {:?}",
@@ -170,71 +286,31 @@ impl TransactionDataManager {
                     ));
                 }
             }
+            recovered
         } else {
             let tx_num = uncached_trans.len();
-            let tx_num_per_worker = tx_num / WORKER_COMPUTATION_PARALLELISM;
-            let mut remainder =
-                tx_num - (tx_num_per_worker * WORKER_COMPUTATION_PARALLELISM);
-            let mut start_idx = 0;
-            let mut end_idx = 0;
-            let mut unsigned_trans = Vec::new();
-
-            for tx in uncached_trans {
-                if start_idx == end_idx {
-                    // a new segment of transactions
-                    end_idx = start_idx + tx_num_per_worker;
-                    if remainder > 0 {
-                        end_idx += 1;
-                        remainder -= 1;
+            RECOVER_PUB_KEY_QUEUE.enqueue(tx_num);
+            let result = uncached_trans
+                .into_par_iter()
+                .map(|(idx, tx)| {
+                    if let Ok(public) = tx.recover_public() {
+                        Ok((idx, Arc::new(SignedTransaction::new(public, tx))))
+                    } else {
+                        info!(
+                            "Unable to recover the public key of transaction {:?}",
+                            tx.hash()
+                        );
+                        Err(DecoderError::Custom("Cannot recover public key"))
                     }
-                    let unsigned_txns = Vec::new();
-                    unsigned_trans.push(unsigned_txns);
-                }
-
-                unsigned_trans.last_mut().unwrap().push(tx);
-
-                start_idx += 1;
-            }
-
-            let (sender, receiver) = channel();
-            let n_thread = unsigned_trans.len();
-            for unsigned_txns in unsigned_trans {
-                RECOVER_PUB_KEY_QUEUE.enqueue(unsigned_txns.len());
-                let sender = sender.clone();
-                self.worker_pool.lock().execute(move || {
-                    let mut signed_txns = Vec::new();
-                    for (idx, tx) in unsigned_txns {
-                        if let Ok(public) = tx.recover_public() {
-                            signed_txns.push((idx, Arc::new(SignedTransaction::new(
-                                public,
-                                tx.clone(),
-                            ))));
-                        } else {
-                            info!(
-                                "Unable to recover the public key of transaction {:?}",
-                                tx.hash()
-                            );
-                            break;
-                        }
-                    }
-                    sender.send(signed_txns).unwrap();
-                });
-            }
-
-            let mut total_recovered_num = 0 as usize;
-            for tx_publics in receiver.iter().take(n_thread) {
-                RECOVER_PUB_KEY_QUEUE.dequeue(tx_publics.len());
-                total_recovered_num += tx_publics.len();
-                for (idx, tx) in tx_publics {
-                    recovered_trans.push((idx, tx));
-                }
-            }
-            if total_recovered_num != tx_num {
-                return Err(DecoderError::Custom("Cannot recover public key"));
-            }
+                })
+                .collect::<Result<Vec<_>, DecoderError>>();
+            RECOVER_PUB_KEY_QUEUE.dequeue(tx_num);
+            result?
+        };
+        if !recovered_trans.is_empty() {
+            let mut tx_time_window = self.tx_time_window.write();
+            tx_time_window.append_transactions(&recovered_trans);
         }
-        let mut tx_time_window = self.tx_time_window.write();
-        tx_time_window.append_transactions(&recovered_trans.clone());
         Ok(recovered_trans)
     }
 

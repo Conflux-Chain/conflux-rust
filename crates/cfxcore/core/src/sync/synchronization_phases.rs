@@ -278,8 +278,18 @@ impl SynchronizationPhaseTrait for CatchUpSyncBlockHeaderPhase {
         info!("start phase {:?}", self.name());
         let (_, cur_era_genesis_height) =
             self.graph.get_genesis_hash_and_height_in_current_era();
+        let start_epoch = if cur_era_genesis_height == 0 {
+            sync_handler
+                .protocol_config
+                .era_checkpoint
+                .as_ref()
+                .map(|c| c.era_epoch)
+                .unwrap_or(0)
+        } else {
+            cur_era_genesis_height
+        };
         *sync_handler.latest_epoch_requested.lock() =
-            (cur_era_genesis_height, Instant::now(), 0, 0);
+            (start_epoch, Instant::now(), 0, 0);
 
         // sync block headers from peers
         sync_handler.request_epochs(io);

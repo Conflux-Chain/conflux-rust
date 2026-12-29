@@ -86,22 +86,47 @@ mod impls {
         ) -> Result<Option<Arc<[u8]>>> {
             let key_bytes = key.to_key_bytes();
             let r;
-            let accessed_entries_read_guard = self.accessed_entries.read();
-            if let Some(v) = accessed_entries_read_guard.get(&key_bytes) {
-                r = v.current_value.clone();
+            {
+                let accessed_entries_read_guard = self.accessed_entries.read();
+                if let Some(v) = accessed_entries_read_guard.get(&key_bytes) {
+                    r = v.current_value.clone();
+                    trace!("get_raw key={:?}, value={:?}", key, r);
+                    return Ok(r);
+                }
+            }
+            let loaded: Value = self.storage.get(key)?.map(Into::into);
+            let mut accessed_entries = self.accessed_entries.write();
+            let entry = accessed_entries.entry(key_bytes);
+            if let Occupied(o) = &entry {
+                r = o.get().current_value.clone();
             } else {
-                drop(accessed_entries_read_guard);
-                let mut accessed_entries = self.accessed_entries.write();
-                let entry = accessed_entries.entry(key_bytes);
-                if let Occupied(o) = &entry {
-                    r = o.get().current_value.clone();
-                } else {
-                    r = self.storage.get(key)?.map(Into::into);
-                    entry.or_insert(EntryValue::new(r.clone()));
-                };
-            };
+                r = loaded.clone();
+                entry.or_insert(EntryValue::new(loaded));
+            }
             trace!("get_raw key={:?}, value={:?}", key, r);
             Ok(r)
+        }
+
+        pub fn load_raw_for_prefetch(
+            &self, key: StorageKeyWithSpace,
+        ) -> Result<Option<(Vec<u8>, Option<Arc<[u8]>>)>> {
+            let key_bytes = key.to_key_bytes();
+            if self.accessed_entries.read().contains_key(&key_bytes) {
+                return Ok(None);
+            }
+            let val = self.storage.get(key)?.map(Into::into);
+            Ok(Some((key_bytes, val)))
+        }
+
+        pub fn insert_prefetched(
+            &mut self, entries: Vec<(Vec<u8>, Option<Arc<[u8]>>)>,
+        ) {
+            let accessed_entries = self.accessed_entries.get_mut();
+            for (k, v) in entries {
+                accessed_entries
+                    .entry(k)
+                    .or_insert_with(|| EntryValue::new(v));
+            }
         }
 
         #[cfg(feature = "testonly_code")]
@@ -400,6 +425,9 @@ mod impls {
         fn apply_changes_to_storage(
             &mut self, mut debug_record: Option<&mut ComputeEpochDebugRecord>,
         ) -> Result<()> {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::StateApplyStorage,
+            );
             let mut storage_layouts_to_rewrite = Default::default();
             let accessed_entries = &*self.accessed_entries.get_mut();
             // First of all, apply all changes to the underlying storage.

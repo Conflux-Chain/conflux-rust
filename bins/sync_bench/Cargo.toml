@@ -1,0 +1,25 @@
+[package]
+name = "sync_bench"
+edition = "2021"
+version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+
+[dependencies]
+clap = { workspace = true, features = ["derive"] }
+cfxcore = { workspace = true }
+cfx-executor = { workspace = true }
+cfx-internal-common = { workspace = true }
+cfx-parameters = { workspace = true }
+cfx-storage = { workspace = true }
+cfx-types = { workspace = true }
+cfxkey = { workspace = true }
+db = { workspace = true }
+diem-config = { workspace = true }
+diem-crypto = { workspace = true }
+diem-types = { workspace = true }
+parking_lot = { workspace = true }
+primitives = { workspace = true }
+rand_08 = { workspace = true }
+rayon = { workspace = true }
+threadpool = { workspace = true }

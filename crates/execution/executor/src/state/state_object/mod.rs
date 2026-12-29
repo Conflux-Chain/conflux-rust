@@ -127,19 +127,62 @@ impl State {
         &mut self, addresses: BTreeSet<AddressWithSpace>,
         pool: &rayon::ThreadPool,
     ) -> DbResult<()> {
+        self.prefetch_accounts_and_storage(addresses, BTreeSet::new(), pool)
+    }
+
+    pub fn prefetch_accounts_and_storage(
+        &mut self, addresses: BTreeSet<AddressWithSpace>,
+        storage_keys: BTreeSet<(AddressWithSpace, H256)>,
+        pool: &rayon::ThreadPool,
+    ) -> DbResult<()> {
+        use primitives::StorageKey;
         use rayon::prelude::*;
 
-        // Consume the iterator inside install so execution does not depend on
+        // Consume iterators inside install so execution does not depend on
         // the global Rayon pool, whose RPC jobs may wait for consensus locks.
-        pool.install(|| {
-            addresses
+        let (loaded_accounts, loaded_storage) = pool.install(|| {
+            let accounts = addresses
                 .into_par_iter()
-                .map(|addr| self.prefetch(&addr, RequireFields::Code))
-                .collect::<DbResult<()>>()
+                .map(|addr| {
+                    let entry = self
+                        .load_account_for_prefetch(&addr, RequireFields::Code)?;
+                    Ok((addr, entry))
+                })
+                .collect::<DbResult<Vec<_>>>()?;
+
+            let storage = if storage_keys.is_empty() {
+                Vec::new()
+            } else {
+                storage_keys
+                    .into_par_iter()
+                    .map(|(addr, slot)| {
+                        let key = StorageKey::new_storage_key(
+                            &addr.address,
+                            slot.as_bytes(),
+                        )
+                        .with_space(addr.space);
+                        self.db.load_raw_for_prefetch(key)
+                    })
+                    .collect::<DbResult<Vec<_>>>()?
+            };
+
+            DbResult::Ok((accounts, storage))
         })?;
 
+        assert!(self.no_checkpoint());
         assert!(self.committed_cache.is_empty());
-        self.commit_cache(false);
+        for (addr, mut entry) in loaded_accounts {
+            if let AccountEntry::Cached(ref mut acc, dirty) = entry {
+                acc.commit_cache(false, dirty);
+            }
+            self.committed_cache.insert(addr, entry);
+        }
+
+        if !loaded_storage.is_empty() {
+            self.db.insert_prefetched(
+                loaded_storage.into_iter().flatten().collect(),
+            );
+        }
         Ok(())
     }
 }

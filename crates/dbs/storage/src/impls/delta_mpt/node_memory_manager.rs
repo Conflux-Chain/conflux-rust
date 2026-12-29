@@ -52,12 +52,13 @@ pub struct NodeMemoryManager<
     /// for inside critical section.
     allocator: RwLock<Allocator<CacheAlgoDataT>>,
     /// Cache space is shared for all Delta MPTs.
-    cache: Mutex<CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>>,
+    cache: RwLock<CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>>,
     /// To prevent multiple db load to happen for the same key, and make sure
     /// that the get is always successful when exiting the critical
     /// section.
-    db_load_lock: Mutex<()>,
+    db_load_locks: Vec<Mutex<()>>,
 
+    cache_hit_counter: AtomicUsize,
     // FIXME use other atomic integer types as they are in rust stable.
     db_load_counter: AtomicUsize,
     uncached_leaf_load_times: AtomicUsize,
@@ -116,11 +117,12 @@ impl<
                 Slab::with_capacity((cache_start_size + idle_size) as usize)
                     .into(),
             ),
-            cache: Mutex::new(CacheManagerDeltaMpts {
+            cache: RwLock::new(CacheManagerDeltaMpts {
                 node_ref_map: NodeRefMapDeltaMpts::new(),
                 cache_algorithm,
             }),
-            db_load_lock: Default::default(),
+            db_load_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            cache_hit_counter: Default::default(),
             db_load_counter: Default::default(),
             uncached_leaf_db_loads: Default::default(),
             uncached_leaf_load_times: Default::default(),
@@ -135,7 +137,7 @@ impl<
 
     pub fn get_cache_manager(
         &self,
-    ) -> &Mutex<CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>> {
+    ) -> &RwLock<CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>> {
         &self.cache
     }
 
@@ -165,7 +167,7 @@ impl<
     }
 
     pub fn delete_mpt_from_cache(&self, mpt_id: DeltaMptId) {
-        let cache_mut = &mut *self.cache.lock();
+        let cache_mut = &mut *self.cache.write();
         let cache_infos =
             cache_mut.node_ref_map.get_all_cache_infos_from_mpt(mpt_id);
         for (db_key, cache_info) in cache_infos {
@@ -202,14 +204,14 @@ impl<
 
     fn load_from_db<'c: 'a, 'a>(
         &self, allocator: AllocatorRefRef<'a, CacheAlgoDataT>,
-        cache_manager: &'c Mutex<
+        cache_manager: &'c RwLock<
             CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
         >,
         db: &mut DeltaDbOwnedReadTraitObj, mpt_id: DeltaMptId,
         db_key: DeltaMptDbKey,
     ) -> Result<
         GuardedValue<
-            MutexGuard<
+            RwLockWriteGuard<
                 'c,
                 CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
             >,
@@ -228,7 +230,7 @@ impl<
         let rlp = Rlp::new(rlp_bytes.as_ref());
         let mut trie_node = MemOptimizedTrieNode::decode(&rlp)?;
 
-        let mut cache_manager_locked = cache_manager.lock();
+        let mut cache_manager_locked = cache_manager.write();
         let trie_cell_ref: &TrieNodeCell<CacheAlgoDataT>;
 
         let cache_mut = &mut *cache_manager_locked;
@@ -409,7 +411,7 @@ impl<
     unsafe fn load_unowned_node_cell_internal_unchecked<'c: 'a, 'a>(
         &self, allocator: AllocatorRefRef<'a, CacheAlgoDataT>,
         node: NodeRefDeltaMpt,
-        cache_manager: &'c Mutex<
+        cache_manager: &'c RwLock<
             CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
         >,
         db: &mut DeltaDbOwnedReadTraitObj, mpt_id: DeltaMptId,
@@ -417,7 +419,7 @@ impl<
     ) -> Result<
         GuardedValue<
             Option<
-                MutexGuard<
+                RwLockReadGuard<
                     'c,
                     CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
                 >,
@@ -427,7 +429,37 @@ impl<
     > {
         match node {
             NodeRefDeltaMpt::Committed { ref db_key } => {
-                let mut cache_manager_mut_wrapped = Some(cache_manager.lock());
+                let need_lru_promote = self.size_limit <= 4096
+                    || (allocator.len() * 2 >= self.size_limit as usize
+                        && (self
+                            .cache_hit_counter
+                            .fetch_add(1, Ordering::Relaxed)
+                            & 63)
+                            == 0);
+
+                if !need_lru_promote {
+                    let cache_read = cache_manager.read();
+                    if let Some(cache_slot) = cache_read
+                        .node_ref_map
+                        .get_cache_info((mpt_id, *db_key))
+                        .and_then(|x| x.get_slot())
+                    {
+                        let trie_node = NodeMemoryManager::<
+                            CacheAlgoDataT,
+                            CacheAlgorithmT,
+                        >::get_in_memory_cell(
+                            &allocator,
+                            *cache_slot as usize,
+                        );
+                        return Ok(GuardedValue::new(
+                            Some(cache_read),
+                            trie_node,
+                        ));
+                    }
+                    drop(cache_read);
+                }
+
+                let mut cache_manager_mut_wrapped = Some(cache_manager.write());
 
                 let maybe_cache_slot = cache_manager_mut_wrapped
                     .as_mut()
@@ -451,10 +483,13 @@ impl<
                         // Release the lock in fast path to prevent deadlock.
                         cache_manager_mut_wrapped.take();
 
-                        // The mutex is used. The preceding underscore is only
-                        // to make compiler happy.
-                        let _db_load_mutex = self.db_load_lock.lock();
-                        cache_manager_mut_wrapped = Some(cache_manager.lock());
+                        // Shard db_load_locks so distinct trie nodes load
+                        // concurrently while preventing thundering herd per key.
+                        let shard = ((mpt_id as usize).wrapping_mul(31)
+                            ^ (*db_key as usize))
+                            & 63;
+                        let _db_load_mutex = self.db_load_locks[shard].lock();
+                        cache_manager_mut_wrapped = Some(cache_manager.write());
                         let maybe_cache_slot = cache_manager_mut_wrapped
                             .as_mut()
                             .unwrap()
@@ -495,12 +530,11 @@ impl<
                     }
                 };
 
-                self.call_cache_algorithm_access(
-                    cache_manager_mut_wrapped.as_mut().unwrap(),
-                    (mpt_id, *db_key),
-                );
+                let mut guard = cache_manager_mut_wrapped.unwrap();
+                self.call_cache_algorithm_access(&mut guard, (mpt_id, *db_key));
+                let read_guard = RwLockWriteGuard::downgrade(guard);
 
-                Ok(GuardedValue::new(cache_manager_mut_wrapped, trie_node))
+                Ok(GuardedValue::new(Some(read_guard), trie_node))
             }
             NodeRefDeltaMpt::Dirty { index: _ } => unreachable!(),
         }
@@ -522,7 +556,7 @@ impl<
     pub fn node_cell_with_cache_manager<'c: 'a, 'a>(
         &self, allocator: AllocatorRefRef<'a, CacheAlgoDataT>,
         node: NodeRefDeltaMpt,
-        cache_manager: &'c Mutex<
+        cache_manager: &'c RwLock<
             CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
         >,
         db: &mut DeltaDbOwnedReadTraitObj, mpt_id: DeltaMptId,
@@ -530,7 +564,7 @@ impl<
     ) -> Result<
         GuardedValue<
             Option<
-                MutexGuard<
+                RwLockReadGuard<
                     'c,
                     CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
                 >,
@@ -566,7 +600,7 @@ impl<
     pub fn node_as_ref_with_cache_manager<'c: 'a, 'a>(
         &self, allocator: AllocatorRefRef<'a, CacheAlgoDataT>,
         node: NodeRefDeltaMpt,
-        cache_manager: &'c Mutex<
+        cache_manager: &'c RwLock<
             CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
         >,
         db: &mut DeltaDbOwnedReadTraitObj, mpt_id: DeltaMptId,
@@ -574,7 +608,7 @@ impl<
     ) -> Result<
         GuardedValue<
             Option<
-                MutexGuard<
+                RwLockReadGuard<
                     'c,
                     CacheManagerDeltaMpts<CacheAlgoDataT, CacheAlgorithmT>,
                 >,
@@ -618,7 +652,7 @@ impl<
         let slot = match node {
             NodeRefDeltaMpt::Committed { ref db_key } => {
                 let maybe_cache_info =
-                    self.cache.lock().node_ref_map.delete((mpt_id, *db_key));
+                    self.cache.write().node_ref_map.delete((mpt_id, *db_key));
                 let maybe_cache_slot = maybe_cache_info
                     .as_ref()
                     .and_then(|cache_info| cache_info.get_slot());
@@ -637,7 +671,7 @@ impl<
     }
 
     pub fn log_usage(&self) {
-        self.cache.lock().log_usage();
+        self.cache.read().log_usage();
         let allocator_ref = self.get_allocator();
         debug!(
             "trie node allocator: max allowed size: {}, \
@@ -783,7 +817,8 @@ use super::{
 };
 use malloc_size_of_derive::MallocSizeOf as MallocSizeOfDerive;
 use parking_lot::{
-    Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockUpgradableReadGuard,
+    Mutex, RwLock, RwLockReadGuard, RwLockUpgradableReadGuard,
+    RwLockWriteGuard,
 };
 use primitives::MerkleHash;
 use rlp::*;

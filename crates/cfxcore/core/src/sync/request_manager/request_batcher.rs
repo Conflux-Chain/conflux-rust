@@ -9,14 +9,15 @@ use cfx_types::H256;
 use std::{cmp::min, time::Duration};
 
 const DEFAULT_REQUEST_BATCHER_BUCKET_NUMBER: usize = 30;
-const DEFAULT_REQUEST_HEADER_BATCH_SIZE: usize = 100;
-const DEFAULT_REQUEST_BLOCK_BATCH_SIZE: usize = 50;
-const DEFAULT_REQUEST_EPOCH_BATCH_SIZE: usize = 10;
+const DEFAULT_REQUEST_HEADER_BATCH_SIZE: usize = 256;
+const DEFAULT_REQUEST_BLOCK_BATCH_SIZE: usize = 128;
+const DEFAULT_REQUEST_EPOCH_BATCH_SIZE: usize = 64;
 
-/// Submit one batch and return the remaining items with their keys reserved.
+/// Submit as many immediate header batches as peer quota allows and return
+/// any unsent items with their keys still reserved.
 pub(super) fn submit_initial_batch(
     mut request: Box<dyn Request>,
-    submit: impl FnOnce(Box<dyn Request>) -> Result<(), Box<dyn Request>>,
+    mut submit: impl FnMut(Box<dyn Request>) -> Result<(), Box<dyn Request>>,
 ) -> Option<Box<dyn Request>> {
     let limit = DEFAULT_REQUEST_HEADER_BATCH_SIZE;
     let Some(headers) = request
@@ -27,15 +28,19 @@ pub(super) fn submit_initial_batch(
         return submit(request).err();
     };
 
-    let first = GetBlockHeaders {
-        request_id: 0,
-        hashes: headers.hashes[..limit].to_vec(),
-    };
-    // A rejected batch must stay in the original request for retry.
-    if submit(Box::new(first)).is_ok() {
-        headers.hashes.drain(..limit);
+    while !headers.hashes.is_empty() {
+        let batch_len = min(limit, headers.hashes.len());
+        let batch = GetBlockHeaders {
+            request_id: 0,
+            hashes: headers.hashes[..batch_len].to_vec(),
+        };
+        if submit(Box::new(batch)).is_err() {
+            // Keep the rejected batch and all remaining hashes for retry.
+            return Some(request);
+        }
+        headers.hashes.drain(..batch_len);
     }
-    Some(request)
+    None
 }
 
 /// Batch requests that are going to be resent.
@@ -220,12 +225,29 @@ fn only_the_first_header_batch_is_submitted_immediately() {
     request.hashes.push(hashes[0]);
     request.with_inflight(&KeyContainer::default());
 
+    // Only the first batch is accepted; remainder stays reserved.
+    let mut calls = 0;
     let remaining = submit_initial_batch(Box::new(request.clone()), |first| {
-        assert_eq!(hashes_of(first.as_ref()), &hashes[..limit]);
-        Ok(())
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(hashes_of(first.as_ref()), &hashes[..limit]);
+            Ok(())
+        } else {
+            Err(first)
+        }
     })
     .unwrap();
+    assert_eq!(calls, 2);
     assert_eq!(hashes_of(remaining.as_ref()), &hashes[limit..]);
+
+    // When quota allows, all batches are dispatched immediately in one call.
+    let mut dispatched = Vec::new();
+    let none_left = submit_initial_batch(Box::new(request.clone()), |batch| {
+        dispatched.extend_from_slice(hashes_of(batch.as_ref()));
+        Ok(())
+    });
+    assert!(none_left.is_none());
+    assert_eq!(dispatched, hashes);
 
     let rejected = submit_initial_batch(Box::new(request), Err).unwrap();
     assert_eq!(hashes_of(rejected.as_ref()), hashes);

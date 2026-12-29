@@ -42,6 +42,14 @@ impl ArcDeltaDbWrapper {
     pub fn db_ref(&self) -> &dyn DeltaDbTrait {
         self.inner.as_ref().unwrap().as_ref()
     }
+
+    pub(crate) fn clone_pinned(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            lru: None,
+            mpt_id: self.mpt_id,
+        }
+    }
 }
 
 impl Deref for ArcDeltaDbWrapper {

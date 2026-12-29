@@ -6,11 +6,11 @@ mod epoch_execution;
 
 use core::convert::TryFrom;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     convert::From,
     fmt::{Debug, Formatter},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc::{channel, RecvError, Sender, TryRecvError},
         Arc,
     },
@@ -42,7 +42,10 @@ use primitives::{
 };
 
 use crate::{
-    block_data_manager::{BlockDataManager, BlockRewardResult, PosRewardInfo},
+    block_data_manager::{
+        db_manager::EpochDbBatch, BlockDataManager, BlockRewardResult,
+        PosRewardInfo,
+    },
     consensus::{
         consensus_inner::{
             consensus_new_block_handler::ConsensusNewBlockHandler,
@@ -117,6 +120,47 @@ impl Debug for RewardExecutionInfo {
 }
 
 #[derive(Debug)]
+pub struct PendingStateValidEntry {
+    pub block_hash: H256,
+    pub parent_hash: H256,
+    pub deferred_state_hash: H256,
+}
+
+#[derive(Debug)]
+pub enum DeferredBlockRewardVote {
+    Decided {
+        no_reward: bool,
+    },
+    Pivot {
+        pivot_hash: H256,
+    },
+    NonPivot {
+        valid_ancestor_hash: Option<H256>,
+        invalid_ancestor_hashes: Vec<H256>,
+    },
+}
+
+#[derive(Debug)]
+pub struct DeferredRewardExecutionInfo {
+    pub past_block_count: u64,
+    pub epoch_blocks: Vec<Arc<Block>>,
+    pub epoch_block_anticone_difficulties: Vec<U512>,
+    pub anchor_hash: H256,
+    /// `Some((valid, blame_info))` when anchored in `ConsensusGraphInner`;
+    /// `None` when anchored in `ConsensusExecutionHandler`'s cache from an
+    /// earlier enqueued task.
+    pub anchor_state_valid: Option<(bool, Option<StateBlameInfo>)>,
+    pub pending_state_valid_chain: Vec<PendingStateValidEntry>,
+    pub block_votes: Vec<DeferredBlockRewardVote>,
+}
+
+#[derive(Debug)]
+pub enum EpochRewardInfo {
+    Ready(RewardExecutionInfo),
+    Deferred(DeferredRewardExecutionInfo),
+}
+
+#[derive(Debug)]
 enum ExecutionTask {
     ExecuteEpoch(EpochExecutionTask),
     GetResult(GetExecutionResultTask),
@@ -132,12 +176,13 @@ pub struct EpochExecutionTask {
     epoch_hash: H256,
     epoch_block_hashes: Vec<H256>,
     start_block_number: u64,
-    reward_info: Option<RewardExecutionInfo>,
+    reward_info: Option<EpochRewardInfo>,
     // TODO:
     //  on_local_pivot should be computed at the beginning of the
     //  epoch execution, not to be set from task.
     on_local_pivot: bool,
     force_recompute: bool,
+    counted_in_queue: bool,
 }
 
 impl EpochExecutionTask {
@@ -146,14 +191,29 @@ impl EpochExecutionTask {
         reward_execution_info: Option<RewardExecutionInfo>,
         on_local_pivot: bool, force_recompute: bool,
     ) -> Self {
+        Self::new_with_reward_info(
+            epoch_arena_index,
+            inner,
+            reward_execution_info.map(EpochRewardInfo::Ready),
+            on_local_pivot,
+            force_recompute,
+        )
+    }
+
+    pub fn new_with_reward_info(
+        epoch_arena_index: usize, inner: &ConsensusGraphInner,
+        reward_info: Option<EpochRewardInfo>, on_local_pivot: bool,
+        force_recompute: bool,
+    ) -> Self {
         Self {
             epoch_hash: inner.arena[epoch_arena_index].hash,
             epoch_block_hashes: inner.get_epoch_block_hashes(epoch_arena_index),
             start_block_number: inner
                 .get_epoch_start_block_number(epoch_arena_index),
-            reward_info: reward_execution_info,
+            reward_info,
             on_local_pivot,
             force_recompute,
+            counted_in_queue: false,
         }
     }
 }
@@ -175,12 +235,25 @@ pub struct ConsensusExecutor {
     sender: Mutex<Sender<ExecutionTask>>,
 
     /// The state indicating whether the thread should be stopped
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
+
+    /// Number of in-flight cross-epoch lookahead prefetch jobs on the
+    /// prefetcher pool. Drained on `stop()` so no readonly state handles
+    /// outlive executor shutdown.
+    in_flight_lookahead: Arc<AtomicUsize>,
 
     /// The handler to provide functions to handle `ExecutionTask` and execute
     /// transactions It is used both asynchronously by `self.thread` and
     /// synchronously by the executor itself
     pub handler: Arc<ConsensusExecutionHandler>,
+
+    /// Tracks pivot block hashes already enqueued for deferred `state_valid`
+    /// resolution on the execution worker thread so each task only carries the
+    /// delta chain.
+    enqueued_state_valid: Mutex<HashSet<H256>>,
+
+    /// Number of epoch execution tasks currently queued or executing.
+    pending_execution_epochs: Arc<AtomicUsize>,
 
     consensus_graph_bench_mode: bool,
 }
@@ -194,6 +267,7 @@ impl ConsensusExecutor {
         pos_verifier: Arc<PosVerifier>,
     ) -> Arc<Self> {
         let machine = tx_pool.machine();
+        let pending_execution_epochs = Arc::new(AtomicUsize::new(0));
         let handler = Arc::new(ConsensusExecutionHandler::new(
             tx_pool,
             data_man.clone(),
@@ -201,14 +275,20 @@ impl ConsensusExecutor {
             verification_config,
             machine,
             pos_verifier,
+            pending_execution_epochs.clone(),
         ));
         let (sender, receiver) = channel();
 
+        let stopped = Arc::new(AtomicBool::new(false));
+        let in_flight_lookahead = Arc::new(AtomicUsize::new(0));
         let executor_raw = ConsensusExecutor {
             thread: Mutex::new(None),
             sender: Mutex::new(sender),
-            stopped: AtomicBool::new(false),
+            stopped: stopped.clone(),
+            in_flight_lookahead: in_flight_lookahead.clone(),
             handler: handler.clone(),
+            enqueued_state_valid: Mutex::new(HashSet::new()),
+            pending_execution_epochs,
             consensus_graph_bench_mode: bench_mode,
         };
         let executor = Arc::new(executor_raw);
@@ -216,63 +296,251 @@ impl ConsensusExecutor {
         // It receives blocks hashes from on_new_block and execute them
         let handle = thread::Builder::new()
             .name("Consensus Execution Worker".into())
-            .spawn(move || loop {
-                if executor_thread.stopped.load(Relaxed) {
-                    // The thread should be stopped. The rest tasks in the queue
-                    // will be discarded.
-                    break;
-                }
+            .spawn(move || {
+                let mut pending_tasks: VecDeque<ExecutionTask> =
+                    VecDeque::new();
+                let mut lookahead_submitted: HashSet<H256> = HashSet::new();
 
-                let get_optimistic_task = || {
-                    let mut inner = consensus_inner.try_write()?;
-
-                    let task = executor_thread
-                        .get_optimistic_execution_task(&mut *inner)?;
-
-                    debug!("Get optimistic_execution_task {:?}", task);
-                    Some(ExecutionTask::ExecuteEpoch(task))
-                };
-
-                let maybe_task = {
-                    // Here we use `try_write` because some thread
-                    // may wait for execution results while holding the
-                    // Consensus Inner lock, if we wait on
-                    // inner lock here we may get deadlock.
-                    match receiver.try_recv() {
-                        Ok(task) => Some(task),
-                        Err(TryRecvError::Empty) => {
-                            // The channel is empty, so we try to optimistically
-                            // get later epochs to execute.
-                            get_optimistic_task()
-                        }
-                        Err(TryRecvError::Disconnected) => {
-                            info!("Channel disconnected, stop thread");
-                            break;
-                        }
+                loop {
+                    if executor_thread.stopped.load(Relaxed) {
+                        // The thread should be stopped. The rest tasks in the
+                        // queue will be discarded.
+                        break;
                     }
-                };
-                let task = match maybe_task {
-                    Some(task) => task,
-                    None => {
-                        //  Even optimistic tasks are all finished, so we block
-                        // and wait for  new execution
-                        // tasks.  New optimistic tasks
-                        // will only exist if pivot_chain changes,
-                        //  and new tasks will be sent to `receiver` in this
-                        // case, so this waiting will
-                        // not prevent new optimistic tasks from being executed.
-                        match receiver.recv() {
-                            Ok(task) => task,
-                            Err(RecvError) => {
-                                info!("Channel receive error, stop thread");
+
+                    // Drain up to 64 queued tasks so lookahead prefetch can
+                    // inspect upcoming epochs.
+                    while pending_tasks.len() < 64 {
+                        match receiver.try_recv() {
+                            Ok(t) => pending_tasks.push_back(t),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                if pending_tasks.is_empty() {
+                                    info!("Channel disconnected, stop thread");
+                                    return;
+                                }
                                 break;
                             }
                         }
                     }
-                };
-                if !handler.handle_execution_work(task) {
-                    // `task` is `Stop`, so just stop.
-                    break;
+
+                    let get_optimistic_task = || {
+                        let mut inner = consensus_inner.try_write()?;
+
+                        let task = executor_thread
+                            .get_optimistic_execution_task(&mut *inner)?;
+
+                        debug!("Get optimistic_execution_task {:?}", task);
+                        Some(ExecutionTask::ExecuteEpoch(task))
+                    };
+
+                    let task = match pending_tasks.pop_front() {
+                        Some(t) => t,
+                        None => match get_optimistic_task() {
+                            Some(t) => t,
+                            None => {
+                                // Even optimistic tasks are all finished, so we
+                                // block and wait for new execution tasks.
+                                match receiver.recv() {
+                                    Ok(t) => t,
+                                    Err(RecvError) => {
+                                        info!("Channel receive error, stop thread");
+                                        break;
+                                    }
+                                }
+                            }
+                        },
+                    };
+
+                    if let ExecutionTask::ExecuteEpoch(ref cur_task) = task {
+                        if let Some(pool) =
+                            handler.execution_state_prefetcher.as_ref()
+                        {
+                            if in_flight_lookahead.load(Relaxed) < 2
+                                && !pending_tasks.is_empty()
+                            {
+                                if lookahead_submitted.len() > 2048 {
+                                    lookahead_submitted.clear();
+                                }
+                                let mut upcoming_blocks: Vec<H256> = Vec::new();
+                                let mut lookahead_epochs = 0usize;
+                                for upcoming in pending_tasks.iter() {
+                                    if lookahead_epochs >= 4 {
+                                        break;
+                                    }
+                                    if let ExecutionTask::ExecuteEpoch(t) =
+                                        upcoming
+                                    {
+                                        if lookahead_submitted
+                                            .insert(t.epoch_hash)
+                                        {
+                                            upcoming_blocks.extend(
+                                                t.epoch_block_hashes
+                                                    .iter()
+                                                    .copied(),
+                                            );
+                                            lookahead_epochs += 1;
+                                        }
+                                    }
+                                }
+                                if !upcoming_blocks.is_empty() {
+                                    if let Some(base_parent_hash) = handler
+                                        .data_man
+                                        .block_header_by_hash(
+                                            &cur_task.epoch_hash,
+                                        )
+                                        .map(|h| *h.parent_hash())
+                                    {
+                                        let data_man = handler.data_man.clone();
+                                        let stopped = stopped.clone();
+                                        let counter =
+                                            in_flight_lookahead.clone();
+                                        counter.fetch_add(1, Relaxed);
+                                        pool.spawn(move || {
+                                            struct LookaheadGuard(
+                                                Arc<AtomicUsize>,
+                                            );
+                                            impl Drop for LookaheadGuard {
+                                                fn drop(&mut self) {
+                                                    self.0.fetch_sub(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Release,
+                                                    );
+                                                }
+                                            }
+                                            let _guard =
+                                                LookaheadGuard(counter);
+                                            if stopped.load(Relaxed) {
+                                                return;
+                                            }
+                                            let Some(blocks) = data_man
+                                                .blocks_by_hash_list(
+                                                    &upcoming_blocks,
+                                                    true,
+                                                )
+                                            else {
+                                                return;
+                                            };
+                                            if stopped.load(Relaxed) {
+                                                return;
+                                            }
+                                            let mut seen_accounts =
+                                                HashSet::new();
+                                            let mut seen_slots = HashSet::new();
+                                            for block in blocks.iter() {
+                                                for tx in
+                                                    block.transactions.iter()
+                                                {
+                                                    let space = tx.space();
+                                                    seen_accounts.insert(
+                                                        tx.sender
+                                                            .with_space(space),
+                                                    );
+                                                    if let primitives::Action::Call(
+                                                        ref addr,
+                                                    ) = tx.action()
+                                                    {
+                                                        seen_accounts.insert(
+                                                            addr.with_space(
+                                                                space,
+                                                            ),
+                                                        );
+                                                    }
+                                                    if let Some(access_list) =
+                                                        tx.access_list()
+                                                    {
+                                                        for item in
+                                                            access_list.iter()
+                                                        {
+                                                            let addr = item
+                                                                .address
+                                                                .with_space(
+                                                                    space,
+                                                                );
+                                                            seen_accounts
+                                                                .insert(addr);
+                                                            for slot in item
+                                                                .storage_keys
+                                                                .iter()
+                                                            {
+                                                                seen_slots
+                                                                    .insert((
+                                                                        addr,
+                                                                        *slot,
+                                                                    ));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (seen_accounts.is_empty()
+                                                && seen_slots.is_empty())
+                                                || stopped.load(Relaxed)
+                                            {
+                                                return;
+                                            }
+                                            let Some(state_root_with_aux_info) =
+                                                data_man
+                                                    .get_epoch_execution_commitment(
+                                                        &base_parent_hash,
+                                                    )
+                                                    .as_ref()
+                                                    .map(|c| {
+                                                        c.state_root_with_aux_info
+                                                            .clone()
+                                                    })
+                                            else {
+                                                return;
+                                            };
+                                            let state_index =
+                                                StateIndex::new_for_readonly(
+                                                    &base_parent_hash,
+                                                    &state_root_with_aux_info,
+                                                );
+                                            let Ok(Some(storage)) = data_man
+                                                .storage_manager
+                                                .get_state_no_commit(
+                                                    state_index,
+                                                    false,
+                                                    None,
+                                                )
+                                            else {
+                                                return;
+                                            };
+                                            for addr in seen_accounts {
+                                                if stopped.load(Relaxed) {
+                                                    return;
+                                                }
+                                                let key =
+                                                    primitives::StorageKey::new_account_key(
+                                                        &addr.address,
+                                                    )
+                                                    .with_space(addr.space);
+                                                let _ = storage.get(key);
+                                            }
+                                            for (addr, slot) in seen_slots {
+                                                if stopped.load(Relaxed) {
+                                                    return;
+                                                }
+                                                let key =
+                                                    primitives::StorageKey::new_storage_key(
+                                                        &addr.address,
+                                                        slot.as_bytes(),
+                                                    )
+                                                    .with_space(addr.space);
+                                                let _ = storage.get(key);
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !handler.handle_execution_work(task) {
+                        // `task` is `Stop`, so just stop.
+                        break;
+                    }
                 }
             })
             .expect("Cannot fail");
@@ -318,7 +586,13 @@ impl ConsensusExecutor {
                     sender,
                 }))
                 .expect("Cannot fail");
-            receiver.recv().map_err(|e| e.to_string())?.ok_or(
+            let wait_res = {
+                let _profile = cfx_internal_common::sync_profiler::scope(
+                    cfx_internal_common::sync_profiler::Stage::ConsensusWaitResult,
+                );
+                receiver.recv()
+            };
+            wait_res.map_err(|e| e.to_string())?.ok_or(
                 "Waiting for an execution result that is not enqueued!"
                     .to_string(),
             )
@@ -328,7 +602,9 @@ impl ConsensusExecutor {
     fn get_optimistic_execution_task(
         &self, inner: &mut ConsensusGraphInner,
     ) -> Option<EpochExecutionTask> {
-        if !inner.inner_conf.enable_optimistic_execution {
+        if !inner.inner_conf.enable_optimistic_execution
+            || !self.handler.tx_pool.ready_for_mining()
+        {
             return None;
         }
 
@@ -487,6 +763,283 @@ impl ConsensusExecutor {
         )
     }
 
+    /// Build reward metadata without blocking on `wait_for_result()` while
+    /// holding `consensus.inner.write()`. Falls back to synchronous resolution
+    /// when debug/expose modes require immediate `ConsensusGraphInner` updates
+    /// or when a valid anchor is not reachable.
+    pub fn get_reward_execution_info_deferred(
+        &self, inner: &mut ConsensusGraphInner, epoch_arena_index: usize,
+    ) -> Option<EpochRewardInfo> {
+        let reward_index = inner.get_pivot_reward_index(epoch_arena_index)?;
+        let (pivot_arena_index, anticone_penalty_cutoff_epoch_arena_index) =
+            reward_index;
+
+        if self.consensus_graph_bench_mode
+            || inner.inner_conf.enable_state_expose
+            || inner.inner_conf.debug_dump_dir_invalid_state_root.is_some()
+            || inner.inner_conf.debug_invalid_state_root_epoch.is_some()
+            || inner.arena[pivot_arena_index].data.state_valid.is_some()
+        {
+            return self
+                .get_reward_execution_info_from_index(
+                    inner,
+                    Some(reward_index),
+                )
+                .map(EpochRewardInfo::Ready);
+        }
+
+        let (anchor_hash, anchor_state_valid, pending_state_valid_chain) = {
+            let enqueued = self.enqueued_state_valid.lock();
+            let mut chain = Vec::new();
+            let mut cur = pivot_arena_index;
+            let anchor = loop {
+                let cur_hash = inner.arena[cur].hash;
+                if enqueued.contains(&cur_hash) {
+                    break Some((cur_hash, None));
+                }
+                if let Some(valid) = inner.arena[cur].data.state_valid {
+                    let blame_info = inner.arena[cur].data.blame_info;
+                    if valid || blame_info.is_some() {
+                        break Some((cur_hash, Some((valid, blame_info))));
+                    }
+                }
+                if inner.arena[cur].height == inner.cur_era_genesis_height {
+                    break None;
+                }
+                let deferred_idx = match inner.get_deferred_state_arena_index(cur) {
+                    Ok(idx) => idx,
+                    Err(_) => break None,
+                };
+                let parent = inner.arena[cur].parent;
+                if parent == super::NULL {
+                    break None;
+                }
+                chain.push(PendingStateValidEntry {
+                    block_hash: cur_hash,
+                    parent_hash: inner.arena[parent].hash,
+                    deferred_state_hash: inner.arena[deferred_idx].hash,
+                });
+                cur = parent;
+            };
+            drop(enqueued);
+            match anchor {
+                Some((anchor_hash, anchor_state_valid)) => {
+                    chain.reverse();
+                    (anchor_hash, anchor_state_valid, chain)
+                }
+                None => {
+                    return self
+                        .get_reward_execution_info_from_index(
+                            inner,
+                            Some(reward_index),
+                        )
+                        .map(EpochRewardInfo::Ready);
+                }
+            }
+        };
+
+        let epoch_blocks = inner.get_executable_epoch_blocks(pivot_arena_index);
+        let ordered_epoch_blocks = inner
+            .get_ordered_executable_epoch_blocks(pivot_arena_index)
+            .clone();
+        let epoch_difficulty = inner.arena[pivot_arena_index].difficulty;
+        let anticone_cutoff_epoch_anticone_set =
+            if let Some(r) = inner
+                .anticone_cache
+                .get(anticone_penalty_cutoff_epoch_arena_index)
+            {
+                r.clone()
+            } else {
+                ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
+                    inner,
+                    anticone_penalty_cutoff_epoch_arena_index,
+                )
+            };
+
+        let mut pending_hashes: HashSet<H256> = pending_state_valid_chain
+            .iter()
+            .map(|e| e.block_hash)
+            .collect();
+        pending_hashes.insert(anchor_hash);
+
+        let enqueued_snapshot = self.enqueued_state_valid.lock();
+        let is_covered = |h: &H256| {
+            pending_hashes.contains(h) || enqueued_snapshot.contains(h)
+        };
+
+        let mut epoch_block_anticone_difficulties =
+            Vec::with_capacity(epoch_blocks.len());
+        let mut block_votes = Vec::with_capacity(epoch_blocks.len());
+        let anticone_penalty_ratio =
+            U512::from(self.handler.machine.params().anticone_penalty_ratio);
+
+        for index in ordered_epoch_blocks.iter() {
+            let partial_invalid = inner.arena[*index].data.partial_invalid;
+            let mut anticone_difficulty: U512 = 0.into();
+            let mut penalized = partial_invalid;
+            if !partial_invalid {
+                let block_consensus_node_anticone =
+                    if let Some(r) = inner.anticone_cache.get(*index) {
+                        r.clone()
+                    } else {
+                        ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
+                            inner, *index,
+                        )
+                    };
+                for idx in block_consensus_node_anticone {
+                    if inner.is_same_era(idx, pivot_arena_index)
+                        && !anticone_cutoff_epoch_anticone_set.contains(&idx)
+                    {
+                        anticone_difficulty +=
+                            U512::from(U256::from(inner.block_weight(idx)));
+                    }
+                }
+                if anticone_difficulty / U512::from(epoch_difficulty)
+                    >= anticone_penalty_ratio
+                {
+                    penalized = true;
+                }
+            }
+
+            let vote = if penalized {
+                anticone_difficulty = 0.into();
+                DeferredBlockRewardVote::Decided { no_reward: true }
+            } else if *index == pivot_arena_index {
+                DeferredBlockRewardVote::Pivot {
+                    pivot_hash: inner.arena[pivot_arena_index].hash,
+                }
+            } else {
+                let lca = inner.lca(*index, pivot_arena_index);
+                let lca_height = inner.arena[lca].height;
+                let mut cur = *index;
+                let blame = loop {
+                    let header = self
+                        .handler
+                        .data_man
+                        .block_header_by_hash(&inner.arena[cur].hash)
+                        .unwrap();
+                    let blame = header.blame();
+                    if inner.arena[cur].height > lca_height + 1 + blame as u64 {
+                        cur = inner.ancestor_at(
+                            cur,
+                            inner.arena[cur].height - blame as u64 - 1,
+                        );
+                    } else {
+                        break blame;
+                    }
+                };
+                match ConsensusGraphInner::blame_covered_start_height(
+                    inner.arena[cur].height,
+                    blame,
+                ) {
+                    None => DeferredBlockRewardVote::Decided { no_reward: true },
+                    Some(start_height) => {
+                        let mut cur_height = lca_height;
+                        let mut p = lca;
+                        let mut invalid_by_known = false;
+                        let mut invalid_ancestor_hashes = Vec::new();
+                        let mut uncovered = false;
+                        while cur_height > start_height {
+                            match inner.arena[p].data.state_valid {
+                                Some(true) => {
+                                    invalid_by_known = true;
+                                    break;
+                                }
+                                Some(false) => {}
+                                None => {
+                                    let h = inner.arena[p].hash;
+                                    if !is_covered(&h) {
+                                        uncovered = true;
+                                        break;
+                                    }
+                                    invalid_ancestor_hashes.push(h);
+                                }
+                            }
+                            cur_height -= 1;
+                            p = inner.arena[p].parent;
+                        }
+                        if uncovered {
+                            drop(enqueued_snapshot);
+                            return self
+                                .get_reward_execution_info_from_index(
+                                    inner,
+                                    Some(reward_index),
+                                )
+                                .map(EpochRewardInfo::Ready);
+                        }
+                        if invalid_by_known {
+                            DeferredBlockRewardVote::Decided { no_reward: true }
+                        } else {
+                            let valid_ancestor_hash =
+                                match inner.arena[p].data.state_valid {
+                                    Some(true) => None,
+                                    Some(false) => {
+                                        invalid_by_known = true;
+                                        None
+                                    }
+                                    None => {
+                                        let h = inner.arena[p].hash;
+                                        if !is_covered(&h) {
+                                            drop(enqueued_snapshot);
+                                            return self
+                                                .get_reward_execution_info_from_index(
+                                                    inner,
+                                                    Some(reward_index),
+                                                )
+                                                .map(EpochRewardInfo::Ready);
+                                        }
+                                        Some(h)
+                                    }
+                                };
+                            if invalid_by_known {
+                                DeferredBlockRewardVote::Decided {
+                                    no_reward: true,
+                                }
+                            } else if valid_ancestor_hash.is_none()
+                                && invalid_ancestor_hashes.is_empty()
+                            {
+                                DeferredBlockRewardVote::Decided {
+                                    no_reward: false,
+                                }
+                            } else {
+                                DeferredBlockRewardVote::NonPivot {
+                                    valid_ancestor_hash,
+                                    invalid_ancestor_hashes,
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            epoch_block_anticone_difficulties.push(anticone_difficulty);
+            block_votes.push(vote);
+        }
+        drop(enqueued_snapshot);
+
+        // Record the newly enqueued chain entries only after all fallbacks
+        // have passed so future tasks can anchor directly on them.
+        if !pending_state_valid_chain.is_empty() {
+            let mut enqueued = self.enqueued_state_valid.lock();
+            for entry in &pending_state_valid_chain {
+                enqueued.insert(entry.block_hash);
+            }
+        }
+
+        Some(EpochRewardInfo::Deferred(DeferredRewardExecutionInfo {
+            past_block_count: inner.arena[pivot_arena_index].past_num_blocks,
+            epoch_blocks,
+            epoch_block_anticone_difficulties,
+            anchor_hash,
+            anchor_state_valid,
+            pending_state_valid_chain,
+            block_votes,
+        }))
+    }
+
+    pub fn pending_epoch_count(&self) -> usize {
+        self.pending_execution_epochs.load(Relaxed)
+    }
+
     /// Wait for the deferred state to be executed and compute `state_valid` and
     /// `blame_info` for `me`.
     fn wait_and_compute_state_valid_and_blame_info(
@@ -599,12 +1152,21 @@ impl ConsensusExecutor {
     /// Enqueue the epoch to be executed by the background execution thread
     /// The parameters are needed for the thread to execute this epoch without
     /// holding inner lock.
-    pub fn enqueue_epoch(&self, task: EpochExecutionTask) -> bool {
+    pub fn enqueue_epoch(&self, mut task: EpochExecutionTask) -> bool {
         if !self.consensus_graph_bench_mode {
-            self.sender
+            task.counted_in_queue = true;
+            self.pending_execution_epochs.fetch_add(1, Relaxed);
+            if self
+                .sender
                 .lock()
                 .send(ExecutionTask::ExecuteEpoch(task))
                 .is_ok()
+            {
+                true
+            } else {
+                self.pending_execution_epochs.fetch_sub(1, Relaxed);
+                false
+            }
         } else {
             true
         }
@@ -677,6 +1239,13 @@ impl ConsensusExecutor {
             .expect("execution receiver exists");
         if let Some(thread) = self.thread.lock().take() {
             thread.join().ok();
+        }
+        while self
+            .in_flight_lookahead
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            std::thread::yield_now();
         }
     }
 
@@ -840,6 +1409,19 @@ pub struct ConsensusExecutionHandler {
     machine: Arc<Machine>,
     pos_verifier: Arc<PosVerifier>,
     execution_state_prefetcher: Option<ThreadPool>,
+    txpool_notify_sender: Mutex<Option<Sender<Vec<primitives::Account>>>>,
+    txpool_notify_thread: Mutex<Option<JoinHandle<()>>>,
+    state_valid_cache: Mutex<HashMap<H256, (bool, Option<StateBlameInfo>)>>,
+    pending_execution_epochs: Arc<AtomicUsize>,
+}
+
+impl Drop for ConsensusExecutionHandler {
+    fn drop(&mut self) {
+        self.txpool_notify_sender.lock().take();
+        if let Some(handle) = self.txpool_notify_thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl ConsensusExecutionHandler {
@@ -848,7 +1430,18 @@ impl ConsensusExecutionHandler {
         config: ConsensusExecutionConfiguration,
         verification_config: VerificationConfig, machine: Arc<Machine>,
         pos_verifier: Arc<PosVerifier>,
+        pending_execution_epochs: Arc<AtomicUsize>,
     ) -> Self {
+        let (txpool_tx, txpool_rx) = channel::<Vec<primitives::Account>>();
+        let txpool_clone = tx_pool.clone();
+        let txpool_notify_thread = thread::Builder::new()
+            .name("txpool_notify_worker".into())
+            .spawn(move || {
+                while let Ok(accounts) = txpool_rx.recv() {
+                    txpool_clone.notify_modified_accounts(accounts);
+                }
+            })
+            .expect("cannot spawn txpool notify worker thread");
         ConsensusExecutionHandler {
             tx_pool,
             data_man,
@@ -868,6 +1461,137 @@ impl ConsensusExecutionHandler {
             } else {
                 None
             },
+            txpool_notify_sender: Mutex::new(Some(txpool_tx)),
+            txpool_notify_thread: Mutex::new(Some(txpool_notify_thread)),
+            state_valid_cache: Mutex::new(HashMap::new()),
+            pending_execution_epochs,
+        }
+    }
+
+    fn compute_blame_info_from_parent(
+        parent_valid: bool, parent_blame_info: Option<StateBlameInfo>,
+        state_root_hash: H256, receipts_root: H256, logs_bloom_hash: H256,
+    ) -> StateBlameInfo {
+        if parent_valid {
+            StateBlameInfo {
+                blame: 0,
+                state_vec_root: state_root_hash,
+                receipts_vec_root: receipts_root,
+                logs_bloom_vec_root: logs_bloom_hash,
+            }
+        } else {
+            let pb = parent_blame_info
+                .expect("invalid parent must carry blame_info");
+            StateBlameInfo {
+                blame: pb.blame + 1,
+                state_vec_root:
+                    BlockHeaderBuilder::compute_blame_state_root_incremental(
+                        state_root_hash,
+                        pb.state_vec_root,
+                    ),
+                receipts_vec_root:
+                    BlockHeaderBuilder::compute_blame_state_root_incremental(
+                        receipts_root,
+                        pb.receipts_vec_root,
+                    ),
+                logs_bloom_vec_root:
+                    BlockHeaderBuilder::compute_blame_state_root_incremental(
+                        logs_bloom_hash,
+                        pb.logs_bloom_vec_root,
+                    ),
+            }
+        }
+    }
+
+    fn resolve_deferred_reward_info(
+        &self, deferred: DeferredRewardExecutionInfo,
+    ) -> RewardExecutionInfo {
+        let mut cache = self.state_valid_cache.lock();
+        if let Some(anchor_val) = deferred.anchor_state_valid {
+            cache.entry(deferred.anchor_hash).or_insert(anchor_val);
+        }
+
+        for entry in deferred.pending_state_valid_chain {
+            if cache.contains_key(&entry.block_hash) {
+                continue;
+            }
+            let exec_commitment = self
+                .data_man
+                .get_epoch_execution_commitment(&entry.deferred_state_hash)
+                .expect("Commitment exist for deferred state block");
+            let s0 = exec_commitment
+                .state_root_with_aux_info
+                .aux_info
+                .state_root_hash;
+            let r0 = exec_commitment.receipts_root;
+            let b0 = exec_commitment.logs_bloom_hash;
+
+            let &(parent_valid, parent_blame_info) = cache
+                .get(&entry.parent_hash)
+                .expect("parent state_valid cached");
+            let state_blame_info = Self::compute_blame_info_from_parent(
+                parent_valid,
+                parent_blame_info,
+                s0,
+                r0,
+                b0,
+            );
+            let block_header = self
+                .data_man
+                .block_header_by_hash(&entry.block_hash)
+                .unwrap();
+            let state_valid = block_header.blame() == state_blame_info.blame
+                && *block_header.deferred_state_root()
+                    == state_blame_info.state_vec_root
+                && *block_header.deferred_receipts_root()
+                    == state_blame_info.receipts_vec_root
+                && *block_header.deferred_logs_bloom_hash()
+                    == state_blame_info.logs_bloom_vec_root;
+            cache.insert(
+                entry.block_hash,
+                (
+                    state_valid,
+                    if state_valid {
+                        None
+                    } else {
+                        Some(state_blame_info)
+                    },
+                ),
+            );
+        }
+
+        let mut epoch_block_anticone_difficulties =
+            deferred.epoch_block_anticone_difficulties;
+        let mut epoch_block_no_reward =
+            Vec::with_capacity(deferred.block_votes.len());
+        for (i, vote) in deferred.block_votes.into_iter().enumerate() {
+            let no_reward = match vote {
+                DeferredBlockRewardVote::Decided { no_reward } => no_reward,
+                DeferredBlockRewardVote::Pivot { pivot_hash } => {
+                    !cache.get(&pivot_hash).expect("pivot cached").0
+                }
+                DeferredBlockRewardVote::NonPivot {
+                    valid_ancestor_hash,
+                    invalid_ancestor_hashes,
+                } => {
+                    !(valid_ancestor_hash
+                        .map_or(true, |h| cache.get(&h).expect("ancestor cached").0)
+                        && invalid_ancestor_hashes
+                            .iter()
+                            .all(|h| !cache.get(h).expect("ancestor cached").0))
+                }
+            };
+            if no_reward {
+                epoch_block_anticone_difficulties[i] = U512::zero();
+            }
+            epoch_block_no_reward.push(no_reward);
+        }
+
+        RewardExecutionInfo {
+            past_block_count: deferred.past_block_count,
+            epoch_blocks: deferred.epoch_blocks,
+            epoch_block_no_reward,
+            epoch_block_anticone_difficulties,
         }
     }
 
@@ -890,16 +1614,26 @@ impl ConsensusExecutionHandler {
         recover_mpt_during_construct_pivot_state: bool,
     ) {
         let _timer = MeterTimer::time_func(CONSENSIS_EXECUTION_TIMER.as_ref());
+        let counted_in_queue = task.counted_in_queue;
+        let resolved_reward_info = task.reward_info.map(|info| match info {
+            EpochRewardInfo::Ready(r) => r,
+            EpochRewardInfo::Deferred(d) => {
+                self.resolve_deferred_reward_info(d)
+            }
+        });
         self.compute_epoch(
             &task.epoch_hash,
             &task.epoch_block_hashes,
             task.start_block_number,
-            &task.reward_info,
+            &resolved_reward_info,
             task.on_local_pivot,
             debug_record,
             task.force_recompute,
             recover_mpt_during_construct_pivot_state,
         );
+        if counted_in_queue {
+            self.pending_execution_epochs.fetch_sub(1, Relaxed);
+        }
     }
 
     fn handle_get_result_task(&self, task: GetExecutionResultTask) {
@@ -1008,11 +1742,20 @@ impl ConsensusExecutionHandler {
         // note: we need to persist before execution because in some cases,
         // execution is skipped. when `compute_epoch` is called, it is
         // guaranteed that `epoch_hash` is on the current pivot chain.
-        for (index, hash) in epoch_block_hashes.iter().enumerate() {
-            let block_number =
-                compute_block_number(start_block_number, index as u64);
-            self.data_man
-                .insert_hash_by_block_number(block_number, hash);
+        let mut db_batch = EpochDbBatch::new();
+        {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecHashByBlockNumDb,
+            );
+            for (index, hash) in epoch_block_hashes.iter().enumerate() {
+                let block_number =
+                    compute_block_number(start_block_number, index as u64);
+                self.data_man.insert_hash_by_block_number_batched(
+                    block_number,
+                    hash,
+                    &mut db_batch,
+                );
+            }
         }
         let end_block_number =
             start_block_number + epoch_block_hashes.len() as u64 - 1;
@@ -1038,6 +1781,7 @@ impl ConsensusExecutionHandler {
                 pivot_block_header.height(),
             )
         {
+            self.data_man.flush_epoch_db_batch(db_batch);
             self.update_on_skipped_execution(
                 epoch_hash,
                 &pivot_block_header,
@@ -1047,13 +1791,17 @@ impl ConsensusExecutionHandler {
         }
 
         // Get blocks in this epoch after skip checking
-        let epoch_blocks = self
-            .data_man
-            .blocks_by_hash_list(
-                epoch_block_hashes,
-                true, /* update_cache */
-            )
-            .expect("blocks exist");
+        let epoch_blocks = {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecLoadBlocks,
+            );
+            self.data_man
+                .blocks_by_hash_list(
+                    epoch_block_hashes,
+                    true, /* update_cache */
+                )
+                .expect("blocks exist")
+        };
         let pivot_block = epoch_blocks.last().expect("Not empty");
 
         debug!(
@@ -1062,9 +1810,13 @@ impl ConsensusExecutionHandler {
             epoch_blocks.len(),
         );
 
-        let mut state = self
-            .new_state(pivot_block, recover_mpt_during_construct_pivot_state)
-            .expect("Cannot init state");
+        let mut state = {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecNewState,
+            );
+            self.new_state(pivot_block, recover_mpt_during_construct_pivot_state)
+                .expect("Cannot init state")
+        };
 
         let epoch_receipts = self
             .process_epoch_transactions(
@@ -1073,48 +1825,73 @@ impl ConsensusExecutionHandler {
                 start_block_number,
                 on_local_pivot,
                 /* virtual_call */ None,
+                Some(&mut db_batch),
             )
             // TODO: maybe propagate the error all the way up so that the
             // program may restart by itself.
             .expect("Can not handle db error in consensus, crashing.");
 
-        if let Some(reward_execution_info) = reward_execution_info {
-            let spec = self
-                .machine
-                .spec(end_block_number, pivot_block.block_header.height());
-            // Calculate the block reward for blocks inside the epoch
-            // All transaction fees are shared among blocks inside one epoch
-            self.process_rewards_and_fees(
-                &mut state,
-                &reward_execution_info,
-                epoch_hash,
-                on_local_pivot,
-                debug_record.as_deref_mut(),
-                spec,
+        {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecRewardsAndPos,
             );
+            if let Some(reward_execution_info) = reward_execution_info {
+                let spec = self
+                    .machine
+                    .spec(end_block_number, pivot_block.block_header.height());
+                // Calculate the block reward for blocks inside the epoch
+                // All transaction fees are shared among blocks inside one epoch
+                self.process_rewards_and_fees(
+                    &mut state,
+                    &reward_execution_info,
+                    epoch_hash,
+                    on_local_pivot,
+                    debug_record.as_deref_mut(),
+                    spec,
+                    &mut db_batch,
+                );
+            }
+
+            self.process_pos_interest(
+                &mut state,
+                &pivot_block.block_header,
+                end_block_number,
+                &mut db_batch,
+            )
+            .expect("db error");
         }
 
-        self.process_pos_interest(
-            &mut state,
-            &pivot_block.block_header,
-            end_block_number,
-        )
-        .expect("db error");
-
-        let commit_result = state
-            .commit(*epoch_hash, debug_record.as_deref_mut())
-            .expect(&concat!(file!(), ":", line!(), ":", column!()));
+        let commit_result = {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecStateCommitTotal,
+            );
+            state
+                .commit(*epoch_hash, debug_record.as_deref_mut())
+                .expect(&concat!(file!(), ":", line!(), ":", column!()))
+        };
 
         if on_local_pivot {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecNotifyTxpool,
+            );
             self.notify_txpool(&commit_result, epoch_hash);
         };
 
-        self.data_man.insert_epoch_execution_commitment(
-            pivot_block.hash(),
-            commit_result.state_root.clone(),
-            compute_receipts_root(&epoch_receipts),
-            BlockHeaderBuilder::compute_block_logs_bloom_hash(&epoch_receipts),
-        );
+        {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecCommitmentDb,
+            );
+            self.data_man.insert_epoch_execution_commitment_batched(
+                pivot_block.hash(),
+                commit_result.state_root.clone(),
+                compute_receipts_root(&epoch_receipts),
+                BlockHeaderBuilder::compute_block_logs_bloom_hash(
+                    &epoch_receipts,
+                ),
+                &mut db_batch,
+            );
+            self.data_man.flush_epoch_db_batch(db_batch);
+        }
 
         let epoch_execution_commitment = self
             .data_man
@@ -1128,13 +1905,47 @@ impl ConsensusExecutionHandler {
             .state_availability_boundary
             .write()
             .adjust_upper_bound(&pivot_block.block_header);
+
+        if cfx_internal_common::sync_profiler::is_enabled() {
+            static START: std::sync::OnceLock<std::time::Instant> =
+                std::sync::OnceLock::new();
+            static EPOCHS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            static BLOCKS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            static TXS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+
+            let start = START.get_or_init(std::time::Instant::now);
+            let e = EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let b = BLOCKS.fetch_add(
+                epoch_blocks.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            ) + epoch_blocks.len() as u64;
+            let tx_cnt: u64 =
+                epoch_blocks.iter().map(|blk| blk.transactions.len() as u64).sum();
+            let t = TXS.fetch_add(tx_cnt, std::sync::atomic::Ordering::Relaxed) + tx_cnt;
+            let height = pivot_block.block_header.height();
+            if height > 0 && height % 1000 == 0 {
+                info!(
+                    "sync_profile @ height {}:\n{}",
+                    height,
+                    cfx_internal_common::sync_profiler::format_report(
+                        start.elapsed().as_nanos() as u64,
+                        e,
+                        b,
+                        t,
+                    )
+                );
+            }
+        }
     }
 
     fn update_on_skipped_execution(
         &self, epoch_hash: &H256, pivot_block_header: &BlockHeader,
         on_local_pivot: bool,
     ) {
-        if on_local_pivot {
+        if on_local_pivot && self.tx_pool.ready_for_mining() {
             // Unwrap is safe here because it's guaranteed by outer if.
             let state_root = &self
                 .data_man
@@ -1167,7 +1978,7 @@ impl ConsensusExecutionHandler {
 
     fn process_pos_interest(
         &self, state: &mut State, pivot_header: &BlockHeader,
-        current_block_number: u64,
+        current_block_number: u64, db_batch: &mut EpochDbBatch,
     ) -> DbResult<()> {
         // TODO(peilun): Specify if we unlock before or after executing the
         // transactions.
@@ -1209,9 +2020,10 @@ impl ConsensusExecutionHandler {
                         reward_event.rewards(),
                         current_block_number,
                     )?;
-                self.data_man.insert_pos_reward(
+                self.data_man.insert_pos_reward_batched(
                     *pos_epoch,
                     &PosRewardInfo::new(account_rewards, pivot_header.hash()),
+                    db_batch,
                 )
             }
         }
@@ -1221,20 +2033,16 @@ impl ConsensusExecutionHandler {
     fn notify_txpool(
         &self, commit_result: &StateCommitResult, epoch_hash: &H256,
     ) {
-        // FIXME: We may want to propagate the error up.
+        // Skip per-epoch txpool state rebuilds and notifications during
+        // catch-up; `ConsensusGraph::enter_normal_phase()` syncs txpool once
+        // the node reaches the tip.
+        if !self.tx_pool.ready_for_mining() {
+            return;
+        }
 
-        let accounts_for_txpool = commit_result.accounts_for_txpool.clone();
-        {
-            debug!("Notify epoch[{}]", epoch_hash);
-
-            // TODO: use channel to deliver the message.
-            let txpool_clone = self.tx_pool.clone();
-            std::thread::Builder::new()
-                .name("txpool_update_state".into())
-                .spawn(move || {
-                    txpool_clone.notify_modified_accounts(accounts_for_txpool);
-                })
-                .expect("can not notify tx pool to start state");
+        debug!("Notify epoch[{}]", epoch_hash);
+        if let Some(ref sender) = *self.txpool_notify_sender.lock() {
+            let _ = sender.send(commit_result.accounts_for_txpool.clone());
         }
 
         self.tx_pool
@@ -1259,6 +2067,7 @@ impl ConsensusExecutionHandler {
         &self, state: &mut State, reward_info: &RewardExecutionInfo,
         epoch_later: &H256, on_local_pivot: bool,
         mut debug_record: Option<&mut ComputeEpochDebugRecord>, spec: Spec,
+        db_batch: &mut EpochDbBatch,
     ) {
         /// (Fee, SetOfPackingBlockHash)
         struct TxExecutionInfo(U256, BTreeSet<H256>);
@@ -1518,7 +2327,7 @@ impl ConsensusExecutionHandler {
                 ));
             }
             if on_local_pivot {
-                self.data_man.insert_block_reward_result(
+                self.data_man.insert_block_reward_result_batched(
                     block_hash,
                     epoch_later,
                     BlockRewardResult {
@@ -1527,6 +2336,7 @@ impl ConsensusExecutionHandler {
                         base_reward,
                     },
                     true,
+                    db_batch,
                 );
                 self.data_man
                     .receipts_retain_epoch(&block_hash, &reward_epoch_hash);
@@ -1583,6 +2393,7 @@ impl ConsensusExecutionHandler {
             start_block_number,
             false,
             /* virtual_call */ None,
+            None,
         )
     }
 
@@ -1719,6 +2530,7 @@ impl ConsensusExecutionHandler {
             start_block_number,
             false,
             Some(virtual_call),
+            None,
         )?;
 
         Ok(answer)
@@ -1777,4 +2589,84 @@ impl ConsensusExecutionHandler {
 
 pub struct ConsensusExecutionConfiguration {
     pub executive_trace: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_blame_info_matches_incremental_chain() {
+        let s1 = H256::from_low_u64_be(11);
+        let r1 = H256::from_low_u64_be(12);
+        let b1 = H256::from_low_u64_be(13);
+
+        // Parent is valid -> blame 0 with raw roots.
+        let info0 = ConsensusExecutionHandler::compute_blame_info_from_parent(
+            true, None, s1, r1, b1,
+        );
+        assert_eq!(info0.blame, 0);
+        assert_eq!(info0.state_vec_root, s1);
+        assert_eq!(info0.receipts_vec_root, r1);
+        assert_eq!(info0.logs_bloom_vec_root, b1);
+
+        // Suppose block 1 was invalid -> block 2 has blame 1.
+        let s2 = H256::from_low_u64_be(21);
+        let r2 = H256::from_low_u64_be(22);
+        let b2 = H256::from_low_u64_be(23);
+        let info1 = ConsensusExecutionHandler::compute_blame_info_from_parent(
+            false,
+            Some(info0),
+            s2,
+            r2,
+            b2,
+        );
+        assert_eq!(info1.blame, 1);
+        assert_eq!(
+            info1.state_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(s2, s1)
+        );
+        assert_eq!(
+            info1.receipts_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(r2, r1)
+        );
+        assert_eq!(
+            info1.logs_bloom_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(b2, b1)
+        );
+
+        // Suppose block 2 was also invalid -> block 3 has blame 2.
+        let s3 = H256::from_low_u64_be(31);
+        let r3 = H256::from_low_u64_be(32);
+        let b3 = H256::from_low_u64_be(33);
+        let info2 = ConsensusExecutionHandler::compute_blame_info_from_parent(
+            false,
+            Some(info1),
+            s3,
+            r3,
+            b3,
+        );
+        assert_eq!(info2.blame, 2);
+        assert_eq!(
+            info2.state_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(
+                s3,
+                info1.state_vec_root
+            )
+        );
+        assert_eq!(
+            info2.receipts_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(
+                r3,
+                info1.receipts_vec_root
+            )
+        );
+        assert_eq!(
+            info2.logs_bloom_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(
+                b3,
+                info1.logs_bloom_vec_root
+            )
+        );
+    }
 }

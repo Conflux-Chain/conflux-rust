@@ -1,6 +1,7 @@
 // Copyright 2019 Conflux Foundation. All rights reserved.
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
+pub mod era_checkpoint;
 mod error;
 pub mod message;
 pub mod request_manager;
@@ -17,6 +18,7 @@ mod synchronization_state;
 pub mod utils;
 
 pub use self::{
+    era_checkpoint::EraCheckpointConfig,
     error::Error,
     state::StateSyncConfiguration,
     synchronization_graph::{

@@ -37,11 +37,18 @@ pub struct StateTrees {
 pub struct StateManager {
     storage_manager: Arc<StorageManager>,
     single_mpt_storage_manager: Option<Arc<SingleMptStorageManager>>,
+    #[ignore_malloc_size_of = "v2 storage engine"]
+    v2_manager: Option<Arc<V2StateManager>>,
     pub number_committed_nodes: AtomicUsize,
 }
 
 impl Drop for StateManager {
-    fn drop(&mut self) { self.storage_manager.graceful_shutdown(); }
+    fn drop(&mut self) {
+        if let Some(v2) = &self.v2_manager {
+            v2.graceful_shutdown();
+        }
+        self.storage_manager.graceful_shutdown();
+    }
 }
 
 impl StateManager {
@@ -51,25 +58,39 @@ impl StateManager {
         // system disk.
         std::env::set_var("SQLITE_TMPDIR", conf.path_snapshot_dir.clone());
 
-        let single_mpt_storage_manager = if conf.enable_single_mpt_storage {
-            Some(SingleMptStorageManager::new_arc(
-                conf.path_storage_dir.join("single_mpt"),
-                conf.single_mpt_space,
-                conf.full_state_start_height().expect("enabled"),
-                conf.single_mpt_cache_start_size,
-                conf.single_mpt_cache_size,
-                conf.single_mpt_slab_idle_size,
-            ))
+        let v2_manager = if conf.storage_engine == StorageEngine::V2 {
+            Some(Arc::new(V2StateManager::new(&conf)?))
         } else {
             None
         };
+
+        let single_mpt_storage_manager =
+            if conf.storage_engine != StorageEngine::V2
+                && conf.enable_single_mpt_storage
+            {
+                Some(SingleMptStorageManager::new_arc(
+                    conf.path_storage_dir.join("single_mpt"),
+                    conf.single_mpt_space,
+                    conf.full_state_start_height().expect("enabled"),
+                    conf.single_mpt_cache_start_size,
+                    conf.single_mpt_cache_size,
+                    conf.single_mpt_slab_idle_size,
+                ))
+            } else {
+                None
+            };
 
         let storage_manager = StorageManager::new_arc(conf)?;
         Ok(Self {
             storage_manager,
             single_mpt_storage_manager,
+            v2_manager,
             number_committed_nodes: Default::default(),
         })
+    }
+
+    pub fn get_v2_manager(&self) -> Option<&Arc<V2StateManager>> {
+        self.v2_manager.as_ref()
     }
 
     pub fn log_usage(&self) {
@@ -723,6 +744,9 @@ impl StateManagerTrait for StateManager {
         self: &Arc<Self>, state_index: StateIndex, try_open: bool,
         space: Option<Space>,
     ) -> Result<Option<Box<dyn StateTrait>>> {
+        if let Some(v2) = &self.v2_manager {
+            return v2.get_state_no_commit(&state_index);
+        }
         let maybe_state_trees =
             self.get_state_trees(&state_index, try_open, false);
         // If there is an error, we will continue to search for an available
@@ -761,6 +785,9 @@ impl StateManagerTrait for StateManager {
     }
 
     fn get_state_for_genesis_write(self: &Arc<Self>) -> Box<dyn StateTrait> {
+        if let Some(v2) = &self.v2_manager {
+            return Box::new(v2.get_state_for_genesis_write());
+        }
         let state = self.get_state_for_genesis_write_inner();
         if self.single_mpt_storage_manager.is_none() {
             return Box::new(state);
@@ -795,6 +822,11 @@ impl StateManagerTrait for StateManager {
         self: &Arc<Self>, parent_epoch_id: StateIndex,
         recover_mpt_during_construct_pivot_state: bool,
     ) -> Result<Option<Box<dyn StateTrait>>> {
+        if let Some(v2) = &self.v2_manager {
+            return v2
+                .get_state_for_next_epoch(&parent_epoch_id)
+                .map(|opt| opt.map(|s| Box::new(s) as Box<dyn StateTrait>));
+        }
         let mut parent_epoch = parent_epoch_id.epoch_id;
         let parent_height = parent_epoch_id.maybe_height;
         let state = self.get_state_for_next_epoch_inner(
@@ -855,12 +887,13 @@ use crate::{
             single_mpt_storage_manager::SingleMptStorageManager,
             storage_manager::StorageManager,
         },
+        v2::V2StateManager,
     },
     state::*,
     state_manager::*,
     storage_db::*,
     utils::guarded_value::GuardedValue,
-    StorageConfiguration,
+    StorageConfiguration, StorageEngine,
 };
 use cfx_types::Space;
 use malloc_size_of_derive::MallocSizeOf as MallocSizeOfDerive;

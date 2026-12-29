@@ -2096,8 +2096,10 @@ dependencies = [
  "rand 0.9.3",
  "rand_chacha 0.9.0",
  "random-crash",
+ "rayon",
  "rlp 0.6.1",
  "rlp-derive",
+ "rocksdb",
  "rustc-hex",
  "serde",
  "sqlite",
@@ -2217,6 +2219,7 @@ dependencies = [
  "executor-types",
  "fail",
  "fallible-iterator",
+ "flate2",
  "futures 0.3.30",
  "geth-tracer",
  "hashbrown 0.7.2",
@@ -8636,6 +8639,29 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.114",
+]
+
+[[package]]
+name = "sync_bench"
+version = "3.0.0"
+dependencies = [
+ "cfx-executor",
+ "cfx-internal-common",
+ "cfx-parameters",
+ "cfx-storage",
+ "cfx-types",
+ "cfxcore",
+ "cfxkey",
+ "clap",
+ "db",
+ "diem-config",
+ "diem-crypto",
+ "diem-types",
+ "parking_lot 0.12.1",
+ "primitives",
+ "rand 0.8.6",
+ "rayon",
+ "threadpool",
 ]
 
 [[package]]

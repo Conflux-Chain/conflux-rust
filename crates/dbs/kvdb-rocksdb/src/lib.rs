@@ -18,12 +18,19 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-use std::{cmp, collections::HashMap, error, fs, io, mem, path::Path, result};
+use std::{
+    cmp,
+    collections::HashMap,
+    error, fs, io, mem,
+    path::Path,
+    result,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use rocksdb::{
-    BlockBasedOptions, CFHandle, ColumnFamilyOptions, DBOptions, ReadOptions,
-    Writable, WriteBatch, WriteOptions, DB,
+    BlockBasedOptions, CFHandle, ColumnFamilyOptions, DBCompressionType,
+    DBOptions, ReadOptions, Writable, WriteBatch, WriteOptions, DB,
 };
 
 use fs_swap::{swap, swap_nonatomic};
@@ -253,6 +260,16 @@ fn col_config(
     let mut opts = ColumnFamilyOptions::default();
 
     opts.set_level_compaction_dynamic_level_bytes(true);
+    opts.compression_per_level(&[
+        DBCompressionType::No,
+        DBCompressionType::No,
+        DBCompressionType::Lz4,
+        DBCompressionType::Lz4,
+        DBCompressionType::Lz4,
+        DBCompressionType::Zstd,
+        DBCompressionType::Zstd,
+    ]);
+    opts.bottommost_compression(DBCompressionType::Zstd);
     opts.set_block_based_table_factory(block_opts);
     opts.optimize_level_style_compaction(config.memory_budget_per_col() as i32);
     opts.set_target_file_size_base(config.compaction.initial_file_size);
@@ -279,6 +296,9 @@ pub struct Database {
     block_opts: BlockBasedOptions,
     // Dirty values added with `write_buffered`. Cleaned on `flush`.
     overlay: RwLock<Vec<HashMap<DBKey, KeyState>>>,
+    // Fast-path flag so unbuffered `write()`/`get()` skip locking `overlay`.
+    #[ignore_malloc_size_of = "insignificant"]
+    has_overlay: AtomicBool,
     // Values currently being flushed. Cleared when `flush` completes.
     flushing: RwLock<Vec<HashMap<DBKey, KeyState>>>,
     // Prevents concurrent flushes.
@@ -432,6 +452,7 @@ impl Database {
             overlay: RwLock::new(
                 (0..=num_cols).map(|_| HashMap::new()).collect(),
             ),
+            has_overlay: AtomicBool::new(false),
             flushing: RwLock::new(
                 (0..=num_cols).map(|_| HashMap::new()).collect(),
             ),
@@ -448,7 +469,11 @@ impl Database {
 
     /// Commit transaction to database.
     pub fn write_buffered(&self, tr: DBTransaction) {
+        if tr.ops.is_empty() {
+            return;
+        }
         let mut overlay = self.overlay.write();
+        self.has_overlay.store(true, Ordering::Release);
         let ops = tr.ops;
         for op in ops {
             match op {
@@ -472,10 +497,11 @@ impl Database {
         match *self.db.read() {
             Some(ref cfs) => {
                 let batch = WriteBatch::default();
-                mem::swap(
-                    &mut *self.overlay.write(),
-                    &mut *self.flushing.write(),
-                );
+                {
+                    let mut overlay = self.overlay.write();
+                    mem::swap(&mut *overlay, &mut *self.flushing.write());
+                    self.has_overlay.store(false, Ordering::Release);
+                }
                 {
                     for (c, column) in self.flushing.read().iter().enumerate() {
                         for (key, state) in column.iter() {
@@ -512,6 +538,19 @@ impl Database {
         }
     }
 
+    /// Trigger full range compaction on a single column family to reclaim
+    /// tombstones after bulk deletions/freezing.
+    pub fn compact_column(&self, col: u32) -> io::Result<()> {
+        match *self.db.read() {
+            Some(ref cfs) => {
+                let cf = cfs.get_cf(col as usize);
+                cfs.db.compact_range_cf(cf, None, None);
+                Ok(())
+            }
+            None => Err(other_io_err("Database is closed")),
+        }
+    }
+
     /// Commit buffered changes to database.
     pub fn flush(&self) -> io::Result<()> {
         let mut lock = self.flushing_lock.lock();
@@ -537,19 +576,35 @@ impl Database {
             Some(ref cfs) => {
                 let batch = WriteBatch::default();
                 let ops = tr.ops;
-                for op in ops {
-                    // remove any buffered operation for this key
-                    self.overlay.write()[op.col() as usize].remove(op.key());
-
-                    match op {
-                        DBOp::Insert { col, key, value } => batch
-                            .put_cf(cfs.get_cf(col as usize), &key, &value)
-                            .map_err(other_io_err)?,
-                        DBOp::Delete { col, key } => batch
-                            .delete_cf(cfs.get_cf(col as usize), &key)
-                            .map_err(other_io_err)?,
-                        DBOp::DeletePrefix { .. } => {
-                            unimplemented!("DeletePrefix is not supported")
+                if self.has_overlay.load(Ordering::Acquire) {
+                    let mut overlay = self.overlay.write();
+                    for op in ops {
+                        // remove any buffered operation for this key
+                        overlay[op.col() as usize].remove(op.key());
+                        match op {
+                            DBOp::Insert { col, key, value } => batch
+                                .put_cf(cfs.get_cf(col as usize), &key, &value)
+                                .map_err(other_io_err)?,
+                            DBOp::Delete { col, key } => batch
+                                .delete_cf(cfs.get_cf(col as usize), &key)
+                                .map_err(other_io_err)?,
+                            DBOp::DeletePrefix { .. } => {
+                                unimplemented!("DeletePrefix is not supported")
+                            }
+                        }
+                    }
+                } else {
+                    for op in ops {
+                        match op {
+                            DBOp::Insert { col, key, value } => batch
+                                .put_cf(cfs.get_cf(col as usize), &key, &value)
+                                .map_err(other_io_err)?,
+                            DBOp::Delete { col, key } => batch
+                                .delete_cf(cfs.get_cf(col as usize), &key)
+                                .map_err(other_io_err)?,
+                            DBOp::DeletePrefix { .. } => {
+                                unimplemented!("DeletePrefix is not supported")
+                            }
                         }
                     }
                 }
@@ -567,30 +622,31 @@ impl Database {
     pub fn get(&self, col: u32, key: &[u8]) -> io::Result<Option<DBValue>> {
         match *self.db.read() {
             Some(ref cfs) => {
-                let overlay = &self.overlay.read()[col as usize];
-                match overlay.get(key) {
+                if self.has_overlay.load(Ordering::Acquire) {
+                    let overlay = &self.overlay.read()[col as usize];
+                    match overlay.get(key) {
+                        Some(&KeyState::Insert(ref value)) => {
+                            return Ok(Some(value.clone()));
+                        }
+                        Some(&KeyState::Delete) => return Ok(None),
+                        None => {}
+                    }
+                }
+                let flushing = &self.flushing.read()[col as usize];
+                match flushing.get(key) {
                     Some(&KeyState::Insert(ref value)) => {
                         Ok(Some(value.clone()))
                     }
                     Some(&KeyState::Delete) => Ok(None),
-                    None => {
-                        let flushing = &self.flushing.read()[col as usize];
-                        match flushing.get(key) {
-                            Some(&KeyState::Insert(ref value)) => {
-                                Ok(Some(value.clone()))
-                            }
-                            Some(&KeyState::Delete) => Ok(None),
-                            None => cfs
-                                .db
-                                .get_cf_opt(
-                                    cfs.get_cf(col as usize),
-                                    key,
-                                    &self.read_opts,
-                                )
-                                .map(|r| r.map(|v| v.to_vec()))
-                                .map_err(other_io_err),
-                        }
-                    }
+                    None => cfs
+                        .db
+                        .get_cf_opt(
+                            cfs.get_cf(col as usize),
+                            key,
+                            &self.read_opts,
+                        )
+                        .map(|r| r.map(|v| v.to_vec()))
+                        .map_err(other_io_err),
                 }
             }
             None => Ok(None),
@@ -601,6 +657,7 @@ impl Database {
     fn close(&self) {
         *self.db.write() = None;
         self.overlay.write().clear();
+        self.has_overlay.store(false, Ordering::Release);
         self.flushing.write().clear();
     }
 
@@ -637,6 +694,7 @@ impl Database {
         *self.db.write() = mem::replace(&mut *db.db.write(), None);
         *self.overlay.write() =
             mem::replace(&mut *db.overlay.write(), Vec::new());
+        self.has_overlay.store(false, Ordering::Release);
         *self.flushing.write() =
             mem::replace(&mut *db.flushing.write(), Vec::new());
         Ok(())

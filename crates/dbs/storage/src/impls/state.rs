@@ -17,6 +17,8 @@ pub struct State {
     /// snapshot_db from the intermediate_epoch_id.
     maybe_intermediate_trie_key_padding: Option<DeltaMptKeyPadding>,
     delta_trie: Arc<DeltaMpt>,
+    delta_db: OnceLock<ArcDeltaDbWrapper>,
+    intermediate_db: OnceLock<ArcDeltaDbWrapper>,
     delta_trie_root: Option<NodeRefDeltaMpt>,
     delta_trie_key_padding: DeltaMptKeyPadding,
     intermediate_epoch_id: EpochId,
@@ -52,6 +54,8 @@ impl State {
             maybe_intermediate_trie_key_padding: state_trees
                 .maybe_intermediate_trie_key_padding,
             delta_trie: state_trees.delta_trie,
+            delta_db: OnceLock::new(),
+            intermediate_db: OnceLock::new(),
             delta_trie_root: state_trees.delta_trie_root,
             delta_trie_key_padding: state_trees.delta_trie_key_padding,
             intermediate_epoch_id: state_trees.intermediate_epoch_id,
@@ -98,9 +102,31 @@ impl State {
         }
     }
 
+    fn get_delta_db(&self) -> Result<ArcDeltaDbWrapper> {
+        if let Some(db) = self.delta_db.get() {
+            return Ok(db.clone_pinned());
+        }
+        let opened = self.delta_trie.get_arc_db()?;
+        let _ = self.delta_db.set(opened);
+        Ok(self.delta_db.get().unwrap().clone_pinned())
+    }
+
+    fn get_intermediate_db(&self) -> Result<Option<ArcDeltaDbWrapper>> {
+        if let Some(db) = self.intermediate_db.get() {
+            return Ok(Some(db.clone_pinned()));
+        }
+        let Some(intermediate_trie) = self.maybe_intermediate_trie.as_ref()
+        else {
+            return Ok(None);
+        };
+        let opened = intermediate_trie.get_arc_db()?;
+        let _ = self.intermediate_db.set(opened);
+        Ok(Some(self.intermediate_db.get().unwrap().clone_pinned()))
+    }
+
     fn get_from_delta<WithProof: StaticBool>(
         &self, mpt: &DeltaMpt, maybe_root_node: Option<NodeRefDeltaMpt>,
-        access_key: &[u8],
+        db: ArcDeltaDbWrapper, access_key: &[u8],
     ) -> Result<(MptValue<Box<[u8]>>, Option<TrieProof>)> {
         // Get won't create any new nodes so it's fine to pass an empty
         // owned_node_set.
@@ -110,21 +136,23 @@ impl State {
         match maybe_root_node {
             None => Ok((MptValue::None, None)),
             Some(root_node) => {
-                let maybe_value = SubTrieVisitor::new(
+                let maybe_value = SubTrieVisitor::new_with_db(
                     mpt,
                     root_node.clone(),
                     &mut empty_owned_node_set,
-                )?
+                    db.clone_pinned(),
+                )
                 .get(access_key)?;
 
                 let maybe_proof = match WithProof::value() {
                     false => None,
                     true => Some(
-                        SubTrieVisitor::new(
+                        SubTrieVisitor::new_with_db(
                             mpt,
                             root_node,
                             &mut empty_owned_node_set,
-                        )?
+                            db,
+                        )
                         .get_proof(access_key)?,
                     ),
                 };
@@ -167,6 +195,7 @@ impl State {
             .get_from_delta::<WithProof>(
                 &self.delta_trie,
                 self.delta_trie_root.clone(),
+                self.get_delta_db()?,
                 &access_key
                     .to_delta_mpt_key_bytes(&self.delta_trie_key_padding),
             )?;
@@ -192,6 +221,7 @@ impl State {
                     .get_from_delta::<WithProof>(
                         intermediate_trie,
                         self.intermediate_trie_root.clone(),
+                        self.get_intermediate_db()?.unwrap(),
                         &access_key.to_delta_mpt_key_bytes(
                             &self
                                 .maybe_intermediate_trie_key_padding
@@ -246,11 +276,13 @@ impl StateTrait for State {
         self.pre_modification();
 
         let root_node = self.get_or_create_delta_root_node()?;
-        self.delta_trie_root = SubTrieVisitor::new(
+        let delta_db = self.get_delta_db()?;
+        self.delta_trie_root = SubTrieVisitor::new_with_db(
             &self.delta_trie,
             root_node,
             &mut self.owned_node_set,
-        )?
+            delta_db,
+        )
         .set(
             &access_key.to_delta_mpt_key_bytes(&self.delta_trie_key_padding),
             value,
@@ -273,11 +305,13 @@ impl StateTrait for State {
         match self.get_delta_root_node() {
             None => Ok(None),
             Some(old_root_node) => {
-                let (old_value, _, root_node) = SubTrieVisitor::new(
+                let delta_db = self.get_delta_db()?;
+                let (old_value, _, root_node) = SubTrieVisitor::new_with_db(
                     &self.delta_trie,
                     old_root_node,
                     &mut self.owned_node_set,
-                )?
+                    delta_db,
+                )
                 .delete(
                     &access_key
                         .to_delta_mpt_key_bytes(&self.delta_trie_key_padding),
@@ -321,6 +355,9 @@ impl StateTrait for State {
     }
 
     fn compute_state_root(&mut self) -> Result<StateRootWithAuxInfo> {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::StateMerkleRoot,
+        );
         self.ensure_temp_slab_for_db_load();
 
         let merkle_root = self.compute_merkle_root()?;
@@ -409,25 +446,27 @@ impl StateTraitExt for State {
                     .to_delta_mpt_key_bytes(&self.delta_trie_key_padding);
 
                 let mut owned_node_set = Some(Default::default());
+                let delta_db = self.get_delta_db()?;
 
-                let mut visitor = SubTrieVisitor::new(
+                let mut visitor = SubTrieVisitor::new_with_db(
                     &self.delta_trie,
                     root_node.clone(),
-                    // won't create any new nodes
                     &mut owned_node_set,
-                )?;
+                    delta_db.clone_pinned(),
+                );
 
                 let delta = visitor.get_merkle_hash_wo_compressed_path(&key)?;
 
                 let maybe_proof = match WithProof::value() {
                     false => None,
                     true => Some(
-                        SubTrieVisitor::new(
+                        SubTrieVisitor::new_with_db(
                             &self.delta_trie,
                             root_node.clone(),
                             // won't create any new nodes
                             &mut Some(Default::default()),
-                        )?
+                            delta_db,
+                        )
                         .get_proof(&key)?,
                     ),
                 };
@@ -459,13 +498,14 @@ impl StateTraitExt for State {
                     .to_delta_mpt_key_bytes(&intermediate_trie_key_padding);
 
                 let mut owned_node_set = Some(Default::default());
+                let intermediate_db = self.get_intermediate_db()?.unwrap();
 
-                let mut visitor = SubTrieVisitor::new(
+                let mut visitor = SubTrieVisitor::new_with_db(
                     &intermediate_trie,
                     root_node.clone(),
-                    // won't create any new nodes
                     &mut owned_node_set,
-                )?;
+                    intermediate_db.clone_pinned(),
+                );
 
                 let intermediate =
                     visitor.get_merkle_hash_wo_compressed_path(&key)?;
@@ -473,12 +513,13 @@ impl StateTraitExt for State {
                 let maybe_proof = match WithProof::value() {
                     false => None,
                     true => Some(
-                        SubTrieVisitor::new(
+                        SubTrieVisitor::new_with_db(
                             &intermediate_trie,
                             root_node.clone(),
                             // won't create any new nodes
                             &mut Some(Default::default()),
-                        )?
+                            intermediate_db,
+                        )
                         .get_proof(&key)?,
                     ),
                 };
@@ -608,22 +649,37 @@ impl State {
                 Ok(MERKLE_NULL_NODE)
             }
             Some(root_node) => {
+                let owned_node_set = self.owned_node_set.as_ref().unwrap();
                 let mut cow_root = CowNodeRef::new(
                     root_node.clone(),
-                    self.owned_node_set.as_ref().unwrap(),
+                    owned_node_set,
                     self.delta_trie.get_mpt_id(),
                 );
                 let allocator =
                     self.delta_trie.get_node_memory_manager().get_allocator();
-                let arc_db = self.delta_trie.get_arc_db()?;
-                let merkle = cow_root.get_or_compute_merkle(
-                    &self.delta_trie,
-                    self.owned_node_set.as_mut().unwrap(),
-                    &allocator,
-                    &mut *arc_db.to_owned_read()?,
-                    &mut self.children_merkle_map,
-                    0,
-                )?;
+                let arc_db = self.get_delta_db()?;
+                let merkle = if owned_node_set.dirty_len() >= 512 {
+                    storage_thread_pool().install(|| {
+                        cow_root.get_or_compute_merkle_parallel(
+                            &self.delta_trie,
+                            owned_node_set,
+                            &allocator,
+                            &arc_db,
+                            &mut self.children_merkle_map,
+                            0,
+                            2,
+                        )
+                    })?
+                } else {
+                    cow_root.get_or_compute_merkle(
+                        &self.delta_trie,
+                        owned_node_set,
+                        &allocator,
+                        &mut *arc_db.to_owned_read()?,
+                        &mut self.children_merkle_map,
+                        0,
+                    )?
+                };
                 cow_root.into_child();
 
                 Ok(merkle)
@@ -634,6 +690,9 @@ impl State {
     fn do_db_commit(
         &mut self, epoch_id: EpochId, merkle_root: &MerkleHash,
     ) -> Result<()> {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::StateDbCommit,
+        );
         let maybe_existing_merkle_root =
             self.delta_trie.get_merkle_root_by_epoch_id(&epoch_id)?;
         if maybe_existing_merkle_root.is_some() {
@@ -695,7 +754,7 @@ impl State {
                             .delta_trie
                             .get_node_memory_manager()
                             .get_cache_manager()
-                            .lock(),
+                            .write(),
                         &allocator,
                         &mut self.children_merkle_map,
                     );
@@ -759,7 +818,7 @@ impl State {
         )?;
 
         {
-            let arc_db = self.delta_trie.get_arc_db()?;
+            let arc_db = self.get_delta_db()?;
             commit_transaction
                 .transaction
                 .commit(arc_db.db_ref().as_any())?;
@@ -843,19 +902,22 @@ impl State {
             Some(old_root_node) => {
                 let delta_mpt_key_prefix = access_key_prefix
                     .to_delta_mpt_key_bytes(&self.delta_trie_key_padding);
+                let delta_db = self.get_delta_db()?;
                 let deleted = if AM::READ_ONLY {
-                    SubTrieVisitor::new(
+                    SubTrieVisitor::new_with_db(
                         &self.delta_trie,
                         old_root_node.clone(),
                         &mut self.owned_node_set,
-                    )?
+                        delta_db,
+                    )
                     .traversal(&delta_mpt_key_prefix, &delta_mpt_key_prefix)?
                 } else {
-                    let (deleted, _, root_node) = SubTrieVisitor::new(
+                    let (deleted, _, root_node) = SubTrieVisitor::new_with_db(
                         &self.delta_trie,
                         old_root_node.clone(),
                         &mut self.owned_node_set,
-                    )?
+                        delta_db,
+                    )
                     .delete_all(&delta_mpt_key_prefix, &delta_mpt_key_prefix)?;
                     self.delta_trie_root =
                         root_node.map(|maybe_node| maybe_node.into());
@@ -879,11 +941,13 @@ impl State {
                         .unwrap();
                     let intermediate_mpt_key_prefix = access_key_prefix
                         .to_delta_mpt_key_bytes(intermediate_trie_key_padding);
-                    let values = SubTrieVisitor::new(
+                    let intermediate_db = self.get_intermediate_db()?.unwrap();
+                    let values = SubTrieVisitor::new_with_db(
                         self.maybe_intermediate_trie.as_ref().unwrap(),
                         root_node.clone(),
                         &mut self.owned_node_set,
-                    )?
+                        intermediate_db,
+                    )
                     .traversal(
                         &intermediate_mpt_key_prefix,
                         &intermediate_mpt_key_prefix,
@@ -1028,11 +1092,13 @@ impl State {
             };
             let delta_mpt_key_prefix = access_key_prefix
                 .to_delta_mpt_key_bytes(&self.delta_trie_key_padding);
-            SubTrieVisitor::new(
+            let delta_db = self.get_delta_db()?;
+            SubTrieVisitor::new_with_db(
                 &self.delta_trie,
                 old_root_node.clone(),
                 &mut self.owned_node_set,
-            )?
+                delta_db,
+            )
             .traversal_with_callback(
                 &delta_mpt_key_prefix,
                 &delta_mpt_key_prefix,
@@ -1070,11 +1136,13 @@ impl State {
                     self.maybe_intermediate_trie_key_padding.as_ref().unwrap();
                 let intermediate_mpt_key_prefix = access_key_prefix
                     .to_delta_mpt_key_bytes(intermediate_trie_key_padding);
-                SubTrieVisitor::new(
+                let intermediate_db = self.get_intermediate_db()?.unwrap();
+                SubTrieVisitor::new_with_db(
                     self.maybe_intermediate_trie.as_ref().unwrap(),
                     root_node.clone(),
                     &mut self.owned_node_set,
-                )?
+                    intermediate_db,
+                )
                 .traversal_with_callback(
                     &intermediate_mpt_key_prefix,
                     &intermediate_mpt_key_prefix,
@@ -1136,5 +1204,231 @@ use rustc_hex::ToHex;
 use std::{
     cell::UnsafeCell,
     collections::{BTreeMap, HashSet},
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, OnceLock},
 };
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+    use crate::{
+        impls::state_manager::StateTrees,
+        tests::new_state_manager_for_unit_test,
+    };
+    use cfx_types::H256;
+    use primitives::StorageKey;
+
+    fn genesis_concrete_state(state_manager: &Arc<StateManager>) -> State {
+        let storage_manager = state_manager.get_storage_manager_arc();
+        let snapshot_db = storage_manager
+            .wait_for_snapshot(&NULL_EPOCH, false, true)
+            .unwrap()
+            .unwrap()
+            .into()
+            .1;
+        let delta_trie = storage_manager.get_delta_mpt(&NULL_EPOCH).unwrap();
+        State::new(
+            state_manager.clone(),
+            StateTrees {
+                snapshot_db,
+                snapshot_epoch_id: NULL_EPOCH,
+                snapshot_merkle_root: MERKLE_NULL_NODE,
+                maybe_intermediate_trie: None,
+                intermediate_trie_root: None,
+                intermediate_trie_root_merkle: MERKLE_NULL_NODE,
+                maybe_intermediate_trie_key_padding: None,
+                delta_trie,
+                delta_trie_root: None,
+                delta_trie_key_padding: StorageKeyWithSpace::delta_mpt_padding(
+                    &MERKLE_NULL_NODE,
+                    &MERKLE_NULL_NODE,
+                ),
+                maybe_delta_trie_height: Some(0),
+                maybe_height: Some(0),
+                intermediate_epoch_id: NULL_EPOCH,
+                parent_epoch_id: NULL_EPOCH,
+            },
+            false,
+        )
+    }
+
+    fn make_300_keys() -> Vec<Vec<u8>> {
+        // 300 distinct 20-byte account keys spanning all 16 root nibbles
+        (0u32..300)
+            .map(|i| {
+                let mut key = vec![0u8; 20];
+                key[0] = ((i % 16) as u8) << 4 | ((i / 16) as u8 & 0x0f);
+                key[1] = (i & 0xff) as u8;
+                key[2] = ((i >> 8) & 0xff) as u8;
+                key[19] = (i.wrapping_mul(37) & 0xff) as u8;
+                key
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_parallel_merkle_matches_serial_and_children_map() {
+        let keys = make_300_keys();
+
+        let state_manager_serial = new_state_manager_for_unit_test();
+        let mut state_serial = genesis_concrete_state(&state_manager_serial);
+        for key in &keys {
+            state_serial
+                .set(
+                    StorageKey::AccountKey(key).with_native_space(),
+                    key.clone().into_boxed_slice(),
+                )
+                .unwrap();
+        }
+        let serial_root = {
+            let root_node = state_serial.delta_trie_root.clone().unwrap();
+            let owned_node_set = state_serial.owned_node_set.as_ref().unwrap();
+            let mut cow_root = CowNodeRef::new(
+                root_node,
+                owned_node_set,
+                state_serial.delta_trie.get_mpt_id(),
+            );
+            let allocator = state_serial
+                .delta_trie
+                .get_node_memory_manager()
+                .get_allocator();
+            let arc_db = state_serial.get_delta_db().unwrap();
+            let mut owned_read = arc_db.to_owned_read().unwrap();
+            let merkle = cow_root
+                .get_or_compute_merkle(
+                    &state_serial.delta_trie,
+                    owned_node_set,
+                    &allocator,
+                    &mut *owned_read,
+                    &mut state_serial.children_merkle_map,
+                    0,
+                )
+                .unwrap();
+            cow_root.into_child();
+            merkle
+        };
+        let serial_children_map = state_serial.children_merkle_map.clone();
+        state_serial.revert();
+
+        let state_manager_par = new_state_manager_for_unit_test();
+        let mut state_par = genesis_concrete_state(&state_manager_par);
+        for key in &keys {
+            state_par
+                .set(
+                    StorageKey::AccountKey(key).with_native_space(),
+                    key.clone().into_boxed_slice(),
+                )
+                .unwrap();
+        }
+        let par_root = {
+            let root_node = state_par.delta_trie_root.clone().unwrap();
+            let owned_node_set = state_par.owned_node_set.as_ref().unwrap();
+            assert!(owned_node_set.dirty_len() >= 64);
+            let mut cow_root = CowNodeRef::new(
+                root_node,
+                owned_node_set,
+                state_par.delta_trie.get_mpt_id(),
+            );
+            let allocator = state_par
+                .delta_trie
+                .get_node_memory_manager()
+                .get_allocator();
+            let arc_db = state_par.get_delta_db().unwrap();
+            let merkle = storage_thread_pool().install(|| {
+                cow_root
+                    .get_or_compute_merkle_parallel(
+                        &state_par.delta_trie,
+                        owned_node_set,
+                        &allocator,
+                        &arc_db,
+                        &mut state_par.children_merkle_map,
+                        0,
+                        2,
+                    )
+                    .unwrap()
+            });
+            cow_root.into_child();
+            merkle
+        };
+        let par_children_map = state_par.children_merkle_map.clone();
+        state_par.revert();
+
+        assert_eq!(serial_root, par_root);
+        assert_eq!(
+            serial_children_map.len(),
+            par_children_map.len(),
+            "children_merkle_map length mismatch"
+        );
+        for (slot, table) in &serial_children_map {
+            let par_table = par_children_map
+                .get(slot)
+                .expect("missing slot in parallel children_merkle_map");
+            assert_eq!(table.get_children_count(), par_table.get_children_count());
+            for i in 0..16 {
+                assert_eq!(table.get_child(i), par_table.get_child(i));
+            }
+        }
+    }
+
+    #[test]
+    fn test_collect_sharded_for_snapshot_matches_serial() {
+        let keys = make_300_keys();
+        let state_manager = new_state_manager_for_unit_test();
+        let mut state = genesis_concrete_state(&state_manager);
+        for (idx, key) in keys.iter().enumerate() {
+            let sk = StorageKey::AccountKey(key).with_native_space();
+            if idx % 10 == 0 {
+                state.delete(sk).unwrap();
+            } else {
+                state.set(sk, key.clone().into_boxed_slice()).unwrap();
+            }
+        }
+        let mut epoch_id = H256::default();
+        epoch_id.as_bytes_mut()[0] = 42;
+        state.compute_state_root().unwrap();
+        state.commit(epoch_id).unwrap();
+
+        let iter = DeltaMptIterator {
+            mpt: state.delta_trie.clone(),
+            maybe_root_node: state.delta_trie_root.clone(),
+        };
+
+        struct SerialCollector {
+            sets: BTreeMap<Vec<u8>, Box<[u8]>>,
+            deletes: HashSet<Vec<u8>>,
+        }
+        impl KVInserter<MptKeyValue> for SerialCollector {
+            fn push(&mut self, x: MptKeyValue) -> Result<()> {
+                let (mpt_key, val) = x;
+                let sk = StorageKeyWithSpace::from_delta_mpt_key(&mpt_key)
+                    .to_key_bytes();
+                if !val.is_empty() {
+                    self.sets.insert(sk, val);
+                } else {
+                    self.deletes.insert(sk);
+                }
+                Ok(())
+            }
+        }
+
+        let mut serial = SerialCollector {
+            sets: BTreeMap::new(),
+            deletes: HashSet::new(),
+        };
+        iter.iterate(&mut serial).unwrap();
+
+        let buckets = iter.collect_sharded_for_snapshot(32).unwrap();
+        let mut par_sets: BTreeMap<Vec<u8>, Box<[u8]>> = BTreeMap::new();
+        let mut par_deletes: HashSet<Vec<u8>> = HashSet::new();
+        for (sets, deletes) in buckets {
+            for (k, v) in sets {
+                assert!(par_sets.insert(k, v).is_none());
+            }
+            for k in deletes {
+                assert!(par_deletes.insert(k));
+            }
+        }
+
+        assert_eq!(serial.sets, par_sets);
+        assert_eq!(serial.deletes, par_deletes);
+    }
+}

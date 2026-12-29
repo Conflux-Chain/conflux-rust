@@ -89,6 +89,32 @@ impl ConsensusGraph {
     pub fn enter_normal_phase(&self) {
         self.ready_for_mining.store(true, Ordering::SeqCst);
         self.update_best_info(true);
+        // Sync txpool's best executed state once when transitioning out of
+        // catch-up (since per-epoch txpool updates are skipped during
+        // catch-up).
+        let maybe_latest_state = {
+            let boundary = self.data_man.state_availability_boundary.read();
+            let height = boundary.upper_bound;
+            height
+                .checked_sub(boundary.lower_bound)
+                .and_then(|idx| boundary.pivot_chain.get(idx as usize).copied())
+                .filter(|hash| boundary.check_availability(height, hash))
+                .and_then(|hash| {
+                    self.data_man
+                        .get_epoch_execution_commitment(&hash)
+                        .map(|c| {
+                            cfx_storage::StateIndex::new_for_readonly(
+                                &hash,
+                                &c.state_root_with_aux_info,
+                            )
+                        })
+                })
+        };
+        if let Some(state_index) = maybe_latest_state {
+            self.txpool
+                .set_best_executed_state_by_epoch(state_index)
+                .expect("No DB error");
+        }
         self.txpool.set_ready_for_mining();
         self.txpool
             .notify_new_best_info(self.best_info.read_recursive().clone())
@@ -145,6 +171,11 @@ impl ConsensusGraph {
     }
 
     // FIXME store this in BlockDataManager
+    /// Return the number of epoch execution tasks currently queued or running.
+    pub fn pending_execution_epoch_count(&self) -> usize {
+        self.executor.pending_epoch_count()
+    }
+
     /// Return the sequence number of the current era genesis hash.
     pub fn current_era_genesis_seq_num(&self) -> u64 {
         self.inner.read_recursive().current_era_genesis_seq_num()

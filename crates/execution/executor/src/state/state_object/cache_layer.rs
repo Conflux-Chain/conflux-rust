@@ -63,46 +63,15 @@ impl State {
         })
     }
 
-    /// Prefetch an account with required extension fields. This function does
-    /// not hold a write lock during loading db, enabling parallel prefetch.
-    pub(super) fn prefetch(
+    /// Load an account and required extension fields without locking
+    /// `self.cache`, suitable for parallel prefetch.
+    pub(super) fn load_account_for_prefetch(
         &self, address: &AddressWithSpace, require: RequireFields,
-    ) -> DbResult<()> {
-        // TODO: this logic seems useless, since the prefetch is always called
-        // on a newly inited state.
-        if let Some(account_entry) = self.cache.read().get(address) {
-            if let Some(account) = account_entry.account() {
-                if !account.should_load_ext_fields(require) {
-                    // Return if the account has been loaded and no more field
-                    // needs to be loaded
-                    return Ok(());
-                }
-            } else {
-                // Return if the account is known be absent in db.
-                return Ok(());
-            }
-        }
-
-        // Performance Consideration: If an account already exists but
-        // additional fields are requested, this implementation reloads
-        // the account, which may result in some performance loss.
-        // However, to ensure code clarity and maintainability, and to safeguard
-        // checkpoint logic integrity, we choose not to optimize this
-        // behavior. Currently, this case does not occur in the existing
-        // codebase.
-
-        // Load the account and insert to cache
+    ) -> DbResult<AccountEntry> {
         let mut account_entry =
             AccountEntry::new_loaded(self.db.get_account(address)?);
         Self::load_account_ext_fields(require, &mut account_entry, &self.db)?;
-
-        // The prefetch phase's warm bit is not important because it will soon
-        // be written from the cache to the committed cache, which does not
-        // include the warm bit.
-        self.cache
-            .write()
-            .insert(*address, account_entry.with_warm(false));
-        Ok(())
+        Ok(account_entry)
     }
 }
 

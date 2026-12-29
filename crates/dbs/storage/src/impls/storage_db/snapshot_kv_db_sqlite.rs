@@ -460,9 +460,15 @@ impl SnapshotDbTrait for SnapshotKvDbSqlite {
 
     fn start_transaction(&mut self) -> Result<()> {
         if let Some(connections) = self.maybe_db_connections.as_mut() {
-            for connection in connections.iter_mut() {
-                connection.execute("BEGIN IMMEDIATE", SQLITE_NO_PARAM)?;
-            }
+            storage_thread_pool().install(|| {
+                connections.par_iter_mut().try_for_each(
+                    |connection| -> Result<()> {
+                        connection
+                            .execute("BEGIN IMMEDIATE", SQLITE_NO_PARAM)?;
+                        Ok(())
+                    },
+                )
+            })?;
         }
 
         Ok(())
@@ -470,9 +476,14 @@ impl SnapshotDbTrait for SnapshotKvDbSqlite {
 
     fn commit_transaction(&mut self) -> Result<()> {
         if let Some(connections) = self.maybe_db_connections.as_mut() {
-            for connection in connections.iter_mut() {
-                connection.execute("COMMIT", SQLITE_NO_PARAM)?;
-            }
+            storage_thread_pool().install(|| {
+                connections.par_iter_mut().try_for_each(
+                    |connection| -> Result<()> {
+                        connection.execute("COMMIT", SQLITE_NO_PARAM)?;
+                        Ok(())
+                    },
+                )
+            })?;
         }
 
         Ok(())
@@ -571,12 +582,35 @@ impl SnapshotKvDbSqlite {
             )?;
         }
 
-        // Dump code.
-        self.start_transaction()?;
-        delta_mpt.iterate(&mut DeltaMptMergeDumperSqlite {
-            connections: self.maybe_db_connections.as_mut().unwrap(),
+        // Dump code in parallel across delta subtrees and SQLite shards.
+        let connections = self.maybe_db_connections.as_mut().unwrap();
+        let buckets = delta_mpt.collect_sharded_for_snapshot(connections.len())?;
+        storage_thread_pool().install(|| {
+            connections
+                .par_iter_mut()
+                .zip(buckets.into_par_iter())
+                .try_for_each(|(conn, (sets, deletes))| -> Result<()> {
+                    conn.execute("BEGIN IMMEDIATE", SQLITE_NO_PARAM)?;
+                    for (key, value) in sets {
+                        KvdbSqliteBorrowMut::<Box<[u8]>>::new((
+                            Some(conn),
+                            &SNAPSHOT_DB_STATEMENTS
+                                .delta_mpt_set_keys_statements,
+                        ))
+                        .put_impl(&key, &value)?;
+                    }
+                    for key in deletes {
+                        KvdbSqliteBorrowMut::<()>::new((
+                            Some(conn),
+                            &SNAPSHOT_DB_STATEMENTS
+                                .delta_mpt_delete_keys_statements,
+                        ))
+                        .put_impl(&key, &())?;
+                    }
+                    conn.execute("COMMIT", SQLITE_NO_PARAM)?;
+                    Ok(())
+                })
         })?;
-        self.commit_transaction()?;
 
         Ok(())
     }
@@ -617,32 +651,29 @@ impl SnapshotKvDbSqlite {
 
     fn apply_update_to_kvdb(&mut self) -> Result<()> {
         // Safe to unwrap since we are not on a NULL snapshot.
-        for sqlite in self.maybe_db_connections.as_mut().unwrap().iter_mut() {
-            sqlite
-                .execute(
-                    format!(
-                        "DELETE FROM {} WHERE KEY IN (SELECT key FROM {})",
-                        Self::SNAPSHOT_KV_TABLE_NAME,
-                        Self::DELTA_KV_DELETE_TABLE_NAME
-                    )
-                    .as_str(),
-                    SQLITE_NO_PARAM,
-                )?
-                .finish_ignore_rows()?;
-            sqlite
-                .execute(
-                    format!(
-                        "INSERT OR REPLACE INTO {} (key, value) \
-                         SELECT key, value FROM {}",
-                        Self::SNAPSHOT_KV_TABLE_NAME,
-                        Self::DELTA_KV_SET_TABLE_NAME
-                    )
-                    .as_str(),
-                    SQLITE_NO_PARAM,
-                )?
-                .finish_ignore_rows()?;
-        }
-        Ok(())
+        let connections = self.maybe_db_connections.as_mut().unwrap();
+        let delete_sql = format!(
+            "DELETE FROM {} WHERE KEY IN (SELECT key FROM {})",
+            Self::SNAPSHOT_KV_TABLE_NAME,
+            Self::DELTA_KV_DELETE_TABLE_NAME
+        );
+        let insert_sql = format!(
+            "INSERT OR REPLACE INTO {} (key, value) \
+             SELECT key, value FROM {}",
+            Self::SNAPSHOT_KV_TABLE_NAME,
+            Self::DELTA_KV_SET_TABLE_NAME
+        );
+        storage_thread_pool().install(|| {
+            connections.par_iter_mut().try_for_each(|sqlite| -> Result<()> {
+                sqlite
+                    .execute(delete_sql.as_str(), SQLITE_NO_PARAM)?
+                    .finish_ignore_rows()?;
+                sqlite
+                    .execute(insert_sql.as_str(), SQLITE_NO_PARAM)?
+                    .finish_ignore_rows()?;
+                Ok(())
+            })
+        })
     }
 
     fn snapshot_mpt_iterator(
@@ -667,10 +698,6 @@ impl SnapshotKvDbSqlite {
             bail!("mpt_snapshot is not in current db");
         }
     }
-}
-
-pub struct DeltaMptMergeDumperSqlite<'a> {
-    connections: &'a mut [SqliteConnection],
 }
 
 pub struct DeltaMptDumperSetDb<'a> {
@@ -719,35 +746,13 @@ impl KvdbSqliteShardedDestructureTrait for DeltaMptDumperDeleteDb<'_> {
     }
 }
 
-impl<'a> KVInserter<MptKeyValue> for DeltaMptMergeDumperSqlite<'a> {
-    fn push(&mut self, x: MptKeyValue) -> Result<()> {
-        // TODO: what about multi-threading put?
-        let (mpt_key, value) = x;
-        let snapshot_key =
-            StorageKeyWithSpace::from_delta_mpt_key(&mpt_key).to_key_bytes();
-        if value.len() > 0 {
-            DeltaMptDumperSetDb {
-                connections: *&mut self.connections,
-            }
-            .put_impl(&snapshot_key, &value)?;
-        } else {
-            DeltaMptDumperDeleteDb {
-                connections: *&mut self.connections,
-            }
-            .put_impl(&snapshot_key, &())?;
-        }
-
-        Ok(())
-    }
-}
-
 use crate::{
     impls::{
-        delta_mpt::DeltaMptIterator,
+        delta_mpt::{storage_thread_pool, DeltaMptIterator},
         errors::*,
         merkle_patricia_trie::{MptKeyValue, MptMerger},
         storage_db::{
-            kvdb_sqlite::KvdbSqliteStatements,
+            kvdb_sqlite::{KvdbSqliteBorrowMut, KvdbSqliteStatements},
             kvdb_sqlite_sharded::{
                 KvdbSqliteSharded, KvdbSqliteShardedBorrowMut,
                 KvdbSqliteShardedBorrowShared,
@@ -768,10 +773,11 @@ use crate::{
         SnapshotMptTraitReadAndIterate, SnapshotMptTraitRw,
     },
     utils::wrap::Wrap,
-    KVInserter, SnapshotDbManagerSqlite, SqliteConnection,
+    SnapshotDbManagerSqlite, SqliteConnection,
 };
 use fallible_iterator::FallibleIterator;
-use primitives::{MerkleHash, StorageKeyWithSpace};
+use primitives::MerkleHash;
+use rayon::prelude::*;
 use std::{
     fs,
     path::{Path, PathBuf},

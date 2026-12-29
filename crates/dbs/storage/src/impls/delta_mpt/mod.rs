@@ -39,6 +39,22 @@ pub use self::{
 
 pub type DeltaMpt = MultiVersionMerklePatriciaTrie;
 
+pub(crate) fn storage_thread_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("storage-worker-{}", i))
+            .build()
+            .expect("failed to build storage rayon thread pool")
+    })
+}
+
 pub type ChildrenTableDeltaMpt = CompactedChildrenTable<NodeRefDeltaMptCompact>;
 pub type ChildrenTableManagedDeltaMpt = ChildrenTable<NodeRefDeltaMptCompact>;
 

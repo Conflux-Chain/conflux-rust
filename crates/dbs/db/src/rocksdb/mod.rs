@@ -31,6 +31,30 @@ impl SystemDB {
     pub fn key_value(&self) -> &Arc<Database> { &self.key_value }
 
     pub fn new(kvdb: Arc<Database>) -> Self { Self { key_value: kvdb } }
+
+    /// Write a batch of `(col, key, value)` puts in a single RocksDB
+    /// `WriteBatch`.
+    pub fn write_puts(
+        &self, ops: Vec<(u32, Vec<u8>, Vec<u8>)>,
+    ) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.key_value.transaction();
+        for (col, key, value) in ops {
+            tx.put(col, &key, &value);
+        }
+        self.key_value.write(tx)
+    }
+
+    /// Trigger range compaction on the given column families to reclaim
+    /// deleted keys and tombstones.
+    pub fn compact_columns(&self, cols: &[u32]) -> io::Result<()> {
+        for &col in cols {
+            self.key_value.compact_column(col)?;
+        }
+        Ok(())
+    }
 }
 
 /// db compaction profile

@@ -44,11 +44,6 @@ impl Handleable for GetCompactBlocksResponse {
             self.blocks.len()
         );
 
-        if ctx.manager.is_block_queue_full() {
-            warn!("recover_public_queue is full, discard GetCompactBlocksResponse");
-            return Ok(());
-        }
-
         let req = ctx.match_request(self.request_id)?;
         let delay = req.delay;
         let mut to_relay_blocks = Vec::new();
@@ -167,7 +162,7 @@ impl Handleable for GetCompactBlocksResponse {
             None, /* preferred_node_type_for_block_request */
         );
 
-        ctx.manager.recover_public_queue.dispatch(
+        ctx.manager.enqueue_recover_public_task(
             ctx.io,
             RecoverPublicTask::new(
                 self.blocks,
