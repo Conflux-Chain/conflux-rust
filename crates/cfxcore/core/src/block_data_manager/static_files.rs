@@ -14,14 +14,28 @@ use std::{
 };
 
 use cfx_types::H256;
+use flate2::{
+    read::DeflateDecoder, write::DeflateEncoder, Compression,
+};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
-const SEG_MAGIC: &[u8; 8] = b"CFXSF001";
-const IDX_MAGIC: &[u8; 8] = b"CFXSI001";
+const SEG_MAGIC_V1: &[u8; 8] = b"CFXSF001";
+const IDX_MAGIC_V1: &[u8; 8] = b"CFXSI001";
+const SEG_MAGIC_V2: &[u8; 8] = b"CFXSF002";
+const IDX_MAGIC_V2: &[u8; 8] = b"CFXSI002";
 const IDX_HEADER_SIZE: u64 = 16; // magic (8) + entry_count (8)
-const IDX_ENTRY_SIZE: u64 = 44; // key (32) + offset (8) + len (4)
+const IDX_ENTRY_SIZE_V1: u64 = 44; // key (32) + offset (8) + len (4)
+const IDX_ENTRY_SIZE_V2: u64 = 48; // key (32) + frame_offset (8) + in_frame_offset (4) + raw_len (4)
+const FRAME_HEADER_SIZE: usize = 8; // compressed_len (4) + raw_len (4)
+const FRAME_TARGET_RAW_BYTES: usize = 64 * 1024;
 const FROZEN_META_FILE: &str = "frozen_era.meta";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentVersion {
+    V1,
+    V2,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StaticFileKind {
@@ -67,6 +81,7 @@ pub struct FreezeStats {
 
 struct SegmentReader {
     era_id: u64,
+    version: SegmentVersion,
     entry_count: u64,
     min_key: [u8; 32],
     max_key: [u8; 32],
@@ -75,9 +90,11 @@ struct SegmentReader {
     #[cfg(unix)]
     idx_file: File,
     #[cfg(not(unix))]
-    seg_file: parking_lot::Mutex<File>,
+    seg_file: Mutex<File>,
     #[cfg(not(unix))]
-    idx_file: parking_lot::Mutex<File>,
+    idx_file: Mutex<File>,
+    /// Single-frame cache avoiding redundant decompression on sequential reads.
+    last_frame: Mutex<Option<(u64, Arc<Vec<u8>>)>>,
 }
 
 impl SegmentReader {
@@ -127,12 +144,16 @@ impl SegmentReader {
             let mut sf = &seg_file;
             sf.read_exact(&mut seg_hdr)?;
         }
-        if &seg_hdr != SEG_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid static file segment magic",
-            ));
-        }
+        let version = match &seg_hdr {
+            SEG_MAGIC_V1 => SegmentVersion::V1,
+            SEG_MAGIC_V2 => SegmentVersion::V2,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid static file segment magic",
+                ));
+            }
+        };
 
         let mut idx_hdr = [0u8; IDX_HEADER_SIZE as usize];
         #[cfg(unix)]
@@ -146,14 +167,22 @@ impl SegmentReader {
             let mut ix = &idx_file;
             ix.read_exact(&mut idx_hdr)?;
         }
-        if &idx_hdr[..8] != IDX_MAGIC {
+        let expected_idx_magic = match version {
+            SegmentVersion::V1 => IDX_MAGIC_V1,
+            SegmentVersion::V2 => IDX_MAGIC_V2,
+        };
+        if &idx_hdr[..8] != expected_idx_magic {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid static file index magic",
             ));
         }
+        let entry_size = match version {
+            SegmentVersion::V1 => IDX_ENTRY_SIZE_V1,
+            SegmentVersion::V2 => IDX_ENTRY_SIZE_V2,
+        };
         let entry_count = u64::from_le_bytes(idx_hdr[8..16].try_into().unwrap());
-        let expected_idx_len = IDX_HEADER_SIZE + entry_count * IDX_ENTRY_SIZE;
+        let expected_idx_len = IDX_HEADER_SIZE + entry_count * entry_size;
         let actual_idx_len = idx_file.metadata()?.len();
         if actual_idx_len < expected_idx_len {
             return Err(io::Error::new(
@@ -163,28 +192,31 @@ impl SegmentReader {
         }
 
         #[cfg(unix)]
-        let reader = Self {
+        let mut reader = Self {
             era_id,
+            version,
             entry_count,
             min_key: [0u8; 32],
             max_key: [0u8; 32],
             seg_file,
             idx_file,
+            last_frame: Mutex::new(None),
         };
         #[cfg(not(unix))]
-        let reader = Self {
+        let mut reader = Self {
             era_id,
+            version,
             entry_count,
             min_key: [0u8; 32],
             max_key: [0u8; 32],
-            seg_file: parking_lot::Mutex::new(seg_file),
-            idx_file: parking_lot::Mutex::new(idx_file),
+            seg_file: Mutex::new(seg_file),
+            idx_file: Mutex::new(idx_file),
+            last_frame: Mutex::new(None),
         };
 
-        let mut reader = reader;
         if entry_count > 0 {
-            let (min_key, _, _) = reader.read_index_entry(0)?;
-            let (max_key, _, _) = reader.read_index_entry(entry_count - 1)?;
+            let min_key = reader.read_index_key(0)?;
+            let max_key = reader.read_index_key(entry_count - 1)?;
             reader.min_key = min_key;
             reader.max_key = max_key;
         }
@@ -192,14 +224,72 @@ impl SegmentReader {
     }
 
     #[inline]
-    fn read_index_entry(&self, idx: u64) -> io::Result<([u8; 32], u64, u32)> {
-        let mut rec = [0u8; IDX_ENTRY_SIZE as usize];
-        self.read_idx_at(IDX_HEADER_SIZE + idx * IDX_ENTRY_SIZE, &mut rec)?;
+    fn entry_size(&self) -> u64 {
+        match self.version {
+            SegmentVersion::V1 => IDX_ENTRY_SIZE_V1,
+            SegmentVersion::V2 => IDX_ENTRY_SIZE_V2,
+        }
+    }
+
+    #[inline]
+    fn read_index_key(&self, idx: u64) -> io::Result<[u8; 32]> {
+        let mut key = [0u8; 32];
+        self.read_idx_at(IDX_HEADER_SIZE + idx * self.entry_size(), &mut key)?;
+        Ok(key)
+    }
+
+    #[inline]
+    fn read_index_entry_v1(&self, idx: u64) -> io::Result<([u8; 32], u64, u32)> {
+        let mut rec = [0u8; IDX_ENTRY_SIZE_V1 as usize];
+        self.read_idx_at(IDX_HEADER_SIZE + idx * IDX_ENTRY_SIZE_V1, &mut rec)?;
         let mut key = [0u8; 32];
         key.copy_from_slice(&rec[0..32]);
         let offset = u64::from_le_bytes(rec[32..40].try_into().unwrap());
         let len = u32::from_le_bytes(rec[40..44].try_into().unwrap());
         Ok((key, offset, len))
+    }
+
+    #[inline]
+    fn read_index_entry_v2(
+        &self, idx: u64,
+    ) -> io::Result<([u8; 32], u64, u32, u32)> {
+        let mut rec = [0u8; IDX_ENTRY_SIZE_V2 as usize];
+        self.read_idx_at(IDX_HEADER_SIZE + idx * IDX_ENTRY_SIZE_V2, &mut rec)?;
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&rec[0..32]);
+        let frame_offset = u64::from_le_bytes(rec[32..40].try_into().unwrap());
+        let in_frame_offset =
+            u32::from_le_bytes(rec[40..44].try_into().unwrap());
+        let raw_len = u32::from_le_bytes(rec[44..48].try_into().unwrap());
+        Ok((key, frame_offset, in_frame_offset, raw_len))
+    }
+
+    fn read_frame_decompressed(&self, frame_offset: u64) -> io::Result<Arc<Vec<u8>>> {
+        if let Some((cached_off, ref data)) = *self.last_frame.lock() {
+            if cached_off == frame_offset {
+                return Ok(data.clone());
+            }
+        }
+        let mut hdr = [0u8; FRAME_HEADER_SIZE];
+        self.read_seg_at(frame_offset, &mut hdr)?;
+        let compressed_len =
+            u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let raw_len =
+            u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let mut compressed = vec![0u8; compressed_len];
+        self.read_seg_at(frame_offset + FRAME_HEADER_SIZE as u64, &mut compressed)?;
+        let mut decoder = DeflateDecoder::new(&compressed[..]);
+        let mut raw = Vec::with_capacity(raw_len);
+        io::Read::read_to_end(&mut decoder, &mut raw)?;
+        if raw.len() != raw_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed static file frame length mismatch",
+            ));
+        }
+        let arc = Arc::new(raw);
+        *self.last_frame.lock() = Some((frame_offset, arc.clone()));
+        Ok(arc)
     }
 
     fn get(&self, target: &[u8; 32]) -> io::Result<Option<Vec<u8>>> {
@@ -214,14 +304,39 @@ impl SegmentReader {
         let mut hi = self.entry_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let (k, offset, len) = self.read_index_entry(mid)?;
-            match k.cmp(target) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    let mut buf = vec![0u8; len as usize];
-                    self.read_seg_at(offset, &mut buf)?;
-                    return Ok(Some(buf));
+            match self.version {
+                SegmentVersion::V1 => {
+                    let (k, offset, len) = self.read_index_entry_v1(mid)?;
+                    match k.cmp(target) {
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Greater => hi = mid,
+                        std::cmp::Ordering::Equal => {
+                            let mut buf = vec![0u8; len as usize];
+                            self.read_seg_at(offset, &mut buf)?;
+                            return Ok(Some(buf));
+                        }
+                    }
+                }
+                SegmentVersion::V2 => {
+                    let (k, frame_offset, in_frame_offset, raw_len) =
+                        self.read_index_entry_v2(mid)?;
+                    match k.cmp(target) {
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Greater => hi = mid,
+                        std::cmp::Ordering::Equal => {
+                            let frame =
+                                self.read_frame_decompressed(frame_offset)?;
+                            let start = in_frame_offset as usize;
+                            let end = start + raw_len as usize;
+                            if end > frame.len() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "static file record out of frame bounds",
+                                ));
+                            }
+                            return Ok(Some(frame[start..end].to_vec()));
+                        }
+                    }
                 }
             }
         }
@@ -378,8 +493,8 @@ impl StaticFileStore {
                 .truncate(true)
                 .open(&seg_tmp)?,
         );
-        seg_writer.write_all(SEG_MAGIC)?;
-        let mut offset = SEG_MAGIC.len() as u64;
+        seg_writer.write_all(SEG_MAGIC_V2)?;
+        let mut frame_offset = SEG_MAGIC_V2.len() as u64;
 
         let mut idx_writer = BufWriter::new(
             OpenOptions::new()
@@ -388,8 +503,56 @@ impl StaticFileStore {
                 .truncate(true)
                 .open(&idx_tmp)?,
         );
-        idx_writer.write_all(IDX_MAGIC)?;
+        idx_writer.write_all(IDX_MAGIC_V2)?;
         idx_writer.write_all(&(entries.len() as u64).to_le_bytes())?;
+
+        let mut frame_raw: Vec<u8> = Vec::with_capacity(FRAME_TARGET_RAW_BYTES);
+        let mut pending_idx: Vec<([u8; 32], u32, u32)> = Vec::new();
+
+        let flush_frame =
+            |frame_raw: &mut Vec<u8>,
+             pending_idx: &mut Vec<([u8; 32], u32, u32)>,
+             frame_offset: &mut u64,
+             seg_writer: &mut BufWriter<File>,
+             idx_writer: &mut BufWriter<File>|
+             -> io::Result<()> {
+                if pending_idx.is_empty() {
+                    return Ok(());
+                }
+                let raw_len = u32::try_from(frame_raw.len()).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "static file frame exceeds u32::MAX",
+                    )
+                })?;
+                let mut encoder =
+                    DeflateEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(frame_raw)?;
+                let compressed = encoder.finish()?;
+                let compressed_len =
+                    u32::try_from(compressed.len()).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "compressed static file frame exceeds u32::MAX",
+                        )
+                    })?;
+
+                let this_frame_offset = *frame_offset;
+                seg_writer.write_all(&compressed_len.to_le_bytes())?;
+                seg_writer.write_all(&raw_len.to_le_bytes())?;
+                seg_writer.write_all(&compressed)?;
+                *frame_offset +=
+                    FRAME_HEADER_SIZE as u64 + compressed.len() as u64;
+
+                for (k, in_frame_off, rec_len) in pending_idx.drain(..) {
+                    idx_writer.write_all(&k)?;
+                    idx_writer.write_all(&this_frame_offset.to_le_bytes())?;
+                    idx_writer.write_all(&in_frame_off.to_le_bytes())?;
+                    idx_writer.write_all(&rec_len.to_le_bytes())?;
+                }
+                frame_raw.clear();
+                Ok(())
+            };
 
         for (key, payload) in &entries {
             let len = u32::try_from(payload.len()).map_err(|_| {
@@ -398,16 +561,33 @@ impl StaticFileStore {
                     "static file record exceeds u32::MAX",
                 )
             })?;
-            seg_writer.write_all(&len.to_le_bytes())?;
-            offset += 4;
-            let payload_offset = offset;
-            seg_writer.write_all(payload)?;
-            offset += payload.len() as u64;
-
-            idx_writer.write_all(key)?;
-            idx_writer.write_all(&payload_offset.to_le_bytes())?;
-            idx_writer.write_all(&len.to_le_bytes())?;
+            if !frame_raw.is_empty()
+                && frame_raw.len() + payload.len() > FRAME_TARGET_RAW_BYTES
+            {
+                flush_frame(
+                    &mut frame_raw,
+                    &mut pending_idx,
+                    &mut frame_offset,
+                    &mut seg_writer,
+                    &mut idx_writer,
+                )?;
+            }
+            let in_frame_off = u32::try_from(frame_raw.len()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "static file in-frame offset exceeds u32::MAX",
+                )
+            })?;
+            frame_raw.extend_from_slice(payload);
+            pending_idx.push((*key, in_frame_off, len));
         }
+        flush_frame(
+            &mut frame_raw,
+            &mut pending_idx,
+            &mut frame_offset,
+            &mut seg_writer,
+            &mut idx_writer,
+        )?;
 
         let seg_file = seg_writer.into_inner()?;
         seg_file.sync_all()?;
@@ -694,5 +874,71 @@ mod tests {
         assert_eq!(got_tx_idx.block_hash, block_hash);
         assert_eq!(got_tx_idx.real_index, 0);
         assert_eq!(got_tx_idx.rpc_index, Some(0));
+    }
+
+    #[test]
+    fn test_static_files_v2_compression_ratio_and_v1_compat() {
+        let dir = TempDir::new("cfx_static_v2_compat_test");
+        let store = StaticFileStore::open(dir.path()).unwrap();
+
+        // 1. Write 500 repetitive records spanning multiple 64 KiB frames.
+        let mut entries = Vec::new();
+        let mut raw_total = 0usize;
+        for i in 0..500u64 {
+            let k = key_u64(i);
+            let mut v = format!("receipt-log-prefix-{:04}-", i % 5).into_bytes();
+            v.extend(std::iter::repeat(b'A' + (i % 4) as u8).take(512));
+            raw_total += v.len();
+            entries.push((k.0, v));
+        }
+        assert_eq!(
+            store
+                .write_era_segment(StaticFileKind::Receipts, 1, entries.clone())
+                .unwrap(),
+            500
+        );
+        let (seg_path, _) = segment_paths(dir.path(), StaticFileKind::Receipts, 1);
+        let seg_len = fs::metadata(&seg_path).unwrap().len() as usize;
+        assert!(
+            seg_len * 100 < raw_total * 45,
+            "expected <45% compression ratio, got seg_len={} vs raw_total={}",
+            seg_len,
+            raw_total
+        );
+        for (k, expected) in &entries {
+            assert_eq!(store.get(StaticFileKind::Receipts, &H256(*k)).as_ref(), Some(expected));
+        }
+        drop(store);
+
+        // 2. Hand-craft a legacy V1 segment (CFXSF001/CFXSI001) and verify read compat.
+        let (v1_seg, v1_idx) = segment_paths(dir.path(), StaticFileKind::Headers, 0);
+        let v1_key = key_u64(42).0;
+        let v1_val = b"legacy-v1-header-rlp".to_vec();
+        let mut seg_bytes = Vec::new();
+        seg_bytes.extend_from_slice(SEG_MAGIC_V1);
+        seg_bytes.extend_from_slice(&(v1_val.len() as u32).to_le_bytes());
+        let payload_off = seg_bytes.len() as u64;
+        seg_bytes.extend_from_slice(&v1_val);
+        fs::write(&v1_seg, seg_bytes).unwrap();
+
+        let mut idx_bytes = Vec::new();
+        idx_bytes.extend_from_slice(IDX_MAGIC_V1);
+        idx_bytes.extend_from_slice(&1u64.to_le_bytes());
+        idx_bytes.extend_from_slice(&v1_key);
+        idx_bytes.extend_from_slice(&payload_off.to_le_bytes());
+        idx_bytes.extend_from_slice(&(v1_val.len() as u32).to_le_bytes());
+        fs::write(&v1_idx, idx_bytes).unwrap();
+
+        let reopened = StaticFileStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get(StaticFileKind::Headers, &H256(v1_key)),
+            Some(v1_val)
+        );
+        for (k, expected) in &entries {
+            assert_eq!(
+                reopened.get(StaticFileKind::Receipts, &H256(*k)).as_ref(),
+                Some(expected)
+            );
+        }
     }
 }

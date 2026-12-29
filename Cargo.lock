@@ -2219,6 +2219,7 @@ dependencies = [
  "executor-types",
  "fail",
  "fallible-iterator",
+ "flate2",
  "futures 0.3.30",
  "geth-tracer",
  "hashbrown 0.7.2",

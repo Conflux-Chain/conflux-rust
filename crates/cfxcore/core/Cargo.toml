@@ -25,6 +25,7 @@ dag = { workspace = true }
 db = { workspace = true }
 either = { workspace = true }
 fallible-iterator = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true, features = ["compat"] }
 hashbrown = { workspace = true }
 hibitset = { workspace = true }
