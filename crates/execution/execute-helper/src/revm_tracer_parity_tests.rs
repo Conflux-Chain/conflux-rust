@@ -13,7 +13,7 @@ use cfx_executor::{
         ChargeCollateral, ExecutionOutcome, ExecutiveContext, TransactOptions,
         TransactSettings,
     },
-    machine::{Machine, VmEngine, VmFactory},
+    machine::{Machine, VmFactory},
     spec::CommonParams,
     state::State,
 };
@@ -30,13 +30,10 @@ use typemap::ShareDebugMap;
 
 const MOCK_TX_HASH: H256 = H256([0x11; 32]);
 
-fn make_machine(engine: VmEngine) -> Arc<Machine> {
+fn make_machine() -> Arc<Machine> {
     let mut params: CommonParams = Default::default();
     params.transition_heights.align_evm = u64::MAX;
-    Arc::new(Machine::new_with_builtin(
-        params,
-        VmFactory::new_with_engine(1024, engine),
-    ))
+    Arc::new(Machine::new_with_builtin(params, VmFactory::new(1024)))
 }
 
 fn make_env() -> Env {
@@ -114,7 +111,11 @@ fn setup_state() -> (State, Address, Address) {
     // Fallthrough bytecode (no explicit STOP): PUSH1 0x01
     setup_contract(&mut state, callee_fallthrough, vec![0x60, 0x01]);
     // Revert bytecode: PUSH1 0x00, PUSH1 0x00, REVERT
-    setup_contract(&mut state, callee_revert, vec![0x60, 0x00, 0x60, 0x00, 0xfd]);
+    setup_contract(
+        &mut state,
+        callee_revert,
+        vec![0x60, 0x00, 0x60, 0x00, 0xfd],
+    );
     // Empty bytecode contract
     setup_contract(&mut state, callee_empty, vec![]);
 
@@ -122,27 +123,22 @@ fn setup_state() -> (State, Address, Address) {
     // CALL(fallthrough), STATICCALL(revert), CALL(empty), CREATE(empty initcode).
     let root_code = vec![
         // SLOAD(0) -> POP
-        0x60, 0x00, 0x54, 0x50,
-        // SSTORE(0, 7)
-        0x60, 0x07, 0x60, 0x00, 0x55,
-        // MSTORE(0, 0xaa)
-        0x60, 0xaa, 0x60, 0x00, 0x52,
-        // BALANCE(0x2005) -> POP
-        0x61, 0x20, 0x05, 0x31, 0x50,
-        // EXTCODESIZE(0x2002) -> POP
+        0x60, 0x00, 0x54, 0x50, // SSTORE(0, 7)
+        0x60, 0x07, 0x60, 0x00, 0x55, // MSTORE(0, 0xaa)
+        0x60, 0xaa, 0x60, 0x00, 0x52, // BALANCE(0x2005) -> POP
+        0x61, 0x20, 0x05, 0x31, 0x50, // EXTCODESIZE(0x2002) -> POP
         0x61, 0x20, 0x02, 0x3b, 0x50,
         // CALL(gas=50000, addr=0x2002, val=0, 0,0,0,0) -> POP
-        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
-        0x61, 0x20, 0x02, 0x61, 0xc3, 0x50, 0xf1, 0x50,
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 0x20,
+        0x02, 0x61, 0xc3, 0x50, 0xf1, 0x50,
         // STATICCALL(gas=50000, addr=0x2003, 0,0,0,0) -> POP
-        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
-        0x61, 0x20, 0x03, 0x61, 0xc3, 0x50, 0xfa, 0x50,
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 0x20, 0x03, 0x61,
+        0xc3, 0x50, 0xfa, 0x50,
         // CALL(gas=50000, addr=0x2004, val=0, 0,0,0,0) -> POP
-        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00,
-        0x61, 0x20, 0x04, 0x61, 0xc3, 0x50, 0xf1, 0x50,
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x61, 0x20,
+        0x04, 0x61, 0xc3, 0x50, 0xf1, 0x50,
         // CREATE(val=0, off=0, size=0) -> POP
-        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x50,
-        // STOP
+        0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x50, // STOP
         0x00,
     ];
     setup_contract(&mut state, root, root_code);
@@ -152,13 +148,12 @@ fn setup_state() -> (State, Address, Address) {
 }
 
 fn run_with_observer(
-    engine: VmEngine,
     make_observer: impl FnOnce(Arc<Machine>, TxExecContext) -> Observer,
 ) -> (u64, ShareDebugMap) {
     let (mut state, sender, root) = setup_state();
     let env = make_env();
     let spec = make_spec();
-    let machine = make_machine(engine);
+    let machine = make_machine();
     let tx_gas = 500_000u64;
     let tx = Eip155Transaction {
         nonce: U256::zero(),
@@ -199,25 +194,37 @@ fn run_with_observer(
 }
 
 #[test]
-fn access_list_inspector_matches_legacy_and_revm() {
-    let (gas_legacy, map_legacy) = run_with_observer(VmEngine::Legacy, |_, _| {
-        Observer::access_list_inspector(AccessList::new(), HashSet::new())
-    });
-    let (gas_revm, map_revm) = run_with_observer(VmEngine::Revm, |_, _| {
+fn access_list_inspector_records_expected_addresses_and_slots() {
+    let (gas_used, map) = run_with_observer(|_, _| {
         Observer::access_list_inspector(AccessList::new(), HashSet::new())
     });
 
-    assert_eq!(gas_legacy, gas_revm);
-    let al_legacy = map_legacy
-        .get::<AccessListKey>()
-        .expect("legacy access list");
-    let al_revm = map_revm.get::<AccessListKey>().expect("revm access list");
-    assert!(!al_legacy.is_empty());
-    assert_eq!(al_legacy, al_revm);
+    assert!(gas_used > 0);
+    let al = map.get::<AccessListKey>().expect("access list");
+    assert!(!al.is_empty());
+
+    let addrs: HashSet<Address> = al.iter().map(|item| item.address).collect();
+    for expected in [0x2002u64, 0x2003, 0x2004, 0x2005] {
+        assert!(
+            addrs.contains(&Address::from_low_u64_be(expected)),
+            "expected address {:#x} in access list {:?}",
+            expected,
+            addrs
+        );
+    }
+    let root_item = al
+        .iter()
+        .find(|item| item.address == Address::from_low_u64_be(0x2001))
+        .expect("root contract in access list");
+    assert!(
+        root_item.storage_keys.contains(&H256::zero()),
+        "expected slot 0 in root storage keys {:?}",
+        root_item.storage_keys
+    );
 }
 
 #[test]
-fn geth_call_tracer_matches_legacy_and_revm() {
+fn geth_call_tracer_records_nested_calls_and_create() {
     let opts = GethDebugTracingOptions {
         tracer: Some(GethDebugTracerType::BuiltInTracer(
             GethDebugBuiltInTracerType::CallTracer,
@@ -229,23 +236,30 @@ fn geth_call_tracer_matches_legacy_and_revm() {
         ..Default::default()
     };
 
-    let (gas_legacy, map_legacy) =
-        run_with_observer(VmEngine::Legacy, |machine, tx_ctx| {
-            Observer::geth_tracer(tx_ctx, machine, opts.clone())
-        });
-    let (gas_revm, map_revm) =
-        run_with_observer(VmEngine::Revm, |machine, tx_ctx| {
-            Observer::geth_tracer(tx_ctx, machine, opts.clone())
-        });
+    let (gas_used, map) = run_with_observer(|machine, tx_ctx| {
+        Observer::geth_tracer(tx_ctx, machine, opts)
+    });
 
-    assert_eq!(gas_legacy, gas_revm);
-    let trace_legacy = map_legacy.get::<GethTraceKey>().expect("legacy trace");
-    let trace_revm = map_revm.get::<GethTraceKey>().expect("revm trace");
-    assert_eq!(trace_legacy, trace_revm);
+    assert!(gas_used > 0);
+    let GethTrace::CallTracer(frame) =
+        map.get::<GethTraceKey>().expect("call trace")
+    else {
+        panic!("expected CallTracer frame");
+    };
+    assert!(!frame.gas_used.is_zero());
+    assert_eq!(frame.calls.len(), 4);
+    assert_eq!(frame.calls[0].typ, "CALL");
+    assert!(frame.calls[0].error.is_none());
+    assert_eq!(frame.calls[1].typ, "STATICCALL");
+    assert!(frame.calls[1].error.is_some());
+    assert_eq!(frame.calls[2].typ, "CALL");
+    assert!(frame.calls[2].error.is_none());
+    assert_eq!(frame.calls[3].typ, "CREATE");
+    assert!(frame.calls[3].error.is_none());
 }
 
 #[test]
-fn geth_struct_logger_matches_legacy_and_revm() {
+fn geth_struct_logger_records_clean_steps_without_synthetic_stop() {
     let opts = GethDebugTracingOptions {
         config: GethDefaultTracingOptions {
             enable_memory: Some(true),
@@ -256,43 +270,48 @@ fn geth_struct_logger_matches_legacy_and_revm() {
         ..Default::default()
     };
 
-    let (gas_legacy, map_legacy) =
-        run_with_observer(VmEngine::Legacy, |machine, tx_ctx| {
-            Observer::geth_tracer(tx_ctx, machine, opts.clone())
-        });
-    let (gas_revm, map_revm) =
-        run_with_observer(VmEngine::Revm, |machine, tx_ctx| {
-            Observer::geth_tracer(tx_ctx, machine, opts.clone())
-        });
+    let (gas_used, map) = run_with_observer(|machine, tx_ctx| {
+        Observer::geth_tracer(tx_ctx, machine, opts)
+    });
 
-    assert_eq!(gas_legacy, gas_revm);
-    let GethTrace::Default(legacy) =
-        map_legacy.get::<GethTraceKey>().expect("legacy trace")
+    assert!(gas_used > 0);
+    let GethTrace::Default(trace) =
+        map.get::<GethTraceKey>().expect("default trace")
     else {
         panic!("expected default struct logger trace");
     };
-    let GethTrace::Default(revm) =
-        map_revm.get::<GethTraceKey>().expect("revm trace")
-    else {
-        panic!("expected default struct logger trace");
-    };
-    assert_eq!(legacy.gas, revm.gas);
-    assert_eq!(legacy.failed, revm.failed);
-    assert_eq!(legacy.return_value, revm.return_value);
-    assert_eq!(legacy.struct_logs.len(), revm.struct_logs.len());
-    for (idx, (l, r)) in legacy
+    assert!(!trace.failed);
+    assert!(!trace.struct_logs.is_empty());
+    assert_eq!(trace.struct_logs[0].op, "PUSH1");
+
+    let ops: HashSet<&str> =
+        trace.struct_logs.iter().map(|s| s.op.as_ref()).collect();
+    for expected in [
+        "SLOAD",
+        "SSTORE",
+        "MSTORE",
+        "BALANCE",
+        "EXTCODESIZE",
+        "CALL",
+        "STATICCALL",
+        "CREATE",
+        "STOP",
+    ] {
+        assert!(ops.contains(expected), "missing opcode {} in trace", expected);
+    }
+
+    // The first nested call (CALL to 0x2002, fallthrough code [0x60, 0x01])
+    // runs at depth 2 and must contain only PUSH1 with no synthetic STOP at pc=2.
+    let first_call_idx = trace
         .struct_logs
         .iter()
-        .zip(revm.struct_logs.iter())
-        .enumerate()
-    {
-        assert_eq!(l.pc, r.pc, "step {} pc mismatch", idx);
-        assert_eq!(l.op, r.op, "step {} op mismatch", idx);
-        assert_eq!(l.depth, r.depth, "step {} depth mismatch", idx);
-        assert_eq!(l.gas, r.gas, "step {} gas mismatch", idx);
-        assert_eq!(l.gas_cost, r.gas_cost, "step {} gas_cost mismatch", idx);
-        assert_eq!(l.stack, r.stack, "step {} stack mismatch", idx);
-        assert_eq!(l.memory, r.memory, "step {} memory mismatch", idx);
-        assert_eq!(l.error, r.error, "step {} error mismatch", idx);
-    }
+        .position(|s| s.op == "CALL")
+        .expect("CALL step present");
+    let after_call: Vec<_> = trace.struct_logs[first_call_idx + 1..]
+        .iter()
+        .take_while(|s| s.depth == 2)
+        .collect();
+    assert_eq!(after_call.len(), 1);
+    assert_eq!(after_call[0].pc, 0);
+    assert_eq!(after_call[0].op, "PUSH1");
 }

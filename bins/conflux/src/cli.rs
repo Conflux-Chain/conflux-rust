@@ -61,10 +61,6 @@ pub struct Cli {
     #[arg(id = "log-level", long = "log-level", value_name = "LEVEL")]
     pub log_level: Option<String>,
 
-    /// Selects EVM execution engine: legacy, revm, or dual-diff.
-    #[arg(id = "vm-engine", long = "vm-engine", value_name = "ENGINE")]
-    pub vm_engine: Option<String>,
-
     /// Sets a custom log config file.
     #[arg(id = "log-conf", long = "log-conf", value_name = "FILE")]
     pub log_conf: Option<String>,

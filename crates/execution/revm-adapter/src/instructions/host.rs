@@ -11,7 +11,7 @@ use revm_interpreter::{
     instructions::utility::IntoAddress,
     interpreter::resize_memory,
     interpreter_types::{InterpreterTypes, MemoryTr, RuntimeFlag, StackTr},
-    Host, InstructionContext, InstructionResult,
+    Host, InstructionContext, InstructionExecResult, InstructionResult,
 };
 
 /// Conflux `SSTORE` override.
@@ -22,17 +22,13 @@ use revm_interpreter::{
 /// double-counted.
 pub fn cfx_sstore<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     if context.interpreter.runtime_flag.is_static() {
-        context
-            .interpreter
-            .halt(InstructionResult::StateChangeDuringStaticCall);
-        return;
+        return Err(InstructionResult::StateChangeDuringStaticCall);
     }
 
     let Some([index, value]) = context.interpreter.stack.popn::<2>() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let spec = context.host.cfx_spec().clone();
@@ -44,22 +40,19 @@ pub fn cfx_sstore<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     {
         (spec.sstore_reset_gas, 0)
     } else if current_gas <= spec.call_stipend as u64 {
-        context
-            .interpreter
-            .halt(InstructionResult::ReentrancySentryOOG);
-        return;
+        return Err(InstructionResult::ReentrancySentryOOG);
     } else {
         let key = revm_u256_to_h256_be(index);
         let new_val = u256_from_revm(value);
 
-        let warm_val = match context.host.cfx_is_warm_storage_entry(&key) {
-            Ok(v) => v,
-            Err(_) => return context.interpreter.halt_fatal(),
-        };
-        let cur_val = match context.host.cfx_storage_at(&key) {
-            Ok(v) => v,
-            Err(_) => return context.interpreter.halt_fatal(),
-        };
+        let warm_val = context
+            .host
+            .cfx_is_warm_storage_entry(&key)
+            .map_err(|_| InstructionResult::FatalExternalError)?;
+        let cur_val = context
+            .host
+            .cfx_storage_at(&key)
+            .map_err(|_| InstructionResult::FatalExternalError)?;
 
         if !spec.cip645.eip_sstore_and_refund_gas {
             if cur_val.is_zero() && !new_val.is_zero() {
@@ -71,7 +64,7 @@ pub fn cfx_sstore<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
             let ori_val = match context.host.cfx_origin_storage_at(&key) {
                 Ok(Some(v)) => v,
                 Ok(None) => cur_val,
-                Err(_) => return context.interpreter.halt_fatal(),
+                Err(_) => return Err(InstructionResult::FatalExternalError),
             };
 
             let is_noop = new_val == cur_val;
@@ -123,20 +116,25 @@ pub fn cfx_sstore<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         }
     };
 
-    if !context.interpreter.gas.record_cost(charge_gas as u64) {
-        context.interpreter.halt_oog();
-        return;
+    if !context
+        .interpreter
+        .gas
+        .record_regular_cost(charge_gas as u64)
+    {
+        return Err(InstructionResult::OutOfGas);
     }
 
     let key = revm_u256_to_h256_be(index);
     let new_val = u256_from_revm(value);
-    if context.host.cfx_set_storage(key, new_val).is_err() {
-        return context.interpreter.halt_fatal();
-    }
+    context
+        .host
+        .cfx_set_storage(key, new_val)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
 
     if refund_gas != 0 {
         context.host.cfx_record_refund(refund_gas);
     }
+    Ok(())
 }
 
 /// Conflux `SELFDESTRUCT` override.
@@ -146,17 +144,13 @@ pub fn cfx_sstore<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
 /// mutation to `context.suicide`.
 pub fn cfx_selfdestruct<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     if context.interpreter.runtime_flag.is_static() {
-        context
-            .interpreter
-            .halt(InstructionResult::StateChangeDuringStaticCall);
-        return;
+        return Err(InstructionResult::StateChangeDuringStaticCall);
     }
 
     let Some([target]) = context.interpreter.stack.popn::<1>() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let target_addr = addr_from_revm(target.into_address());
@@ -164,10 +158,11 @@ pub fn cfx_selfdestruct<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     let space = context.host.cfx_space();
 
     let mut gas = spec.suicide_gas as u64;
-    let is_value_transfer = match context.host.cfx_origin_balance() {
-        Ok(bal) => !bal.is_zero(),
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    let is_value_transfer = !context
+        .host
+        .cfx_origin_balance()
+        .map_err(|_| InstructionResult::FatalExternalError)?
+        .is_zero();
 
     if spec.cip645.eip_cold_warm_access
         && !context.host.cfx_is_warm_account(&target_addr)
@@ -176,10 +171,10 @@ pub fn cfx_selfdestruct<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     }
 
     if is_value_transfer {
-        let exists = match context.host.cfx_exists_and_not_null(&target_addr) {
-            Ok(v) => v,
-            Err(_) => return context.interpreter.halt_fatal(),
-        };
+        let exists = context
+            .host
+            .cfx_exists_and_not_null(&target_addr)
+            .map_err(|_| InstructionResult::FatalExternalError)?;
         if !exists {
             let ratio = if space == Space::Ethereum {
                 spec.evm_gas_ratio
@@ -192,16 +187,16 @@ pub fn cfx_selfdestruct<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         }
     }
 
-    if !context.interpreter.gas.record_cost(gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
-    if context.host.cfx_suicide(&target_addr).is_err() {
-        return context.interpreter.halt_fatal();
-    }
+    context
+        .host
+        .cfx_suicide(&target_addr)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
 
-    context.interpreter.halt(InstructionResult::SelfDestruct);
+    Err(InstructionResult::SelfDestruct)
 }
 
 /// Conflux `SLOAD` override.
@@ -210,10 +205,9 @@ pub fn cfx_selfdestruct<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
 /// post-CIP-645 EIP-2929 warm/cold pricing.
 pub fn cfx_sload<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     let Some(top) = context.interpreter.stack.top() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let key = revm_u256_to_h256_be(*top);
@@ -226,34 +220,33 @@ pub fn cfx_sload<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         )
     };
     let gas = if eip_cw {
-        let is_warm = match context.host.cfx_is_warm_storage_entry(&key) {
-            Ok(v) => v,
-            Err(_) => return context.interpreter.halt_fatal(),
-        };
+        let is_warm = context
+            .host
+            .cfx_is_warm_storage_entry(&key)
+            .map_err(|_| InstructionResult::FatalExternalError)?;
         if is_warm { warm_gas } else { cold_gas }
     } else {
         cold_gas
     } as u64;
 
-    if !context.interpreter.gas.record_cost(gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
-    let val = match context.host.cfx_storage_at(&key) {
-        Ok(v) => v,
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    let val = context
+        .host
+        .cfx_storage_at(&key)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
     *top = u256_to_revm(val);
+    Ok(())
 }
 
 /// Conflux `BALANCE` override.
 pub fn cfx_balance<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     let Some(top) = context.interpreter.stack.top() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let addr = addr_from_revm(top.into_address());
@@ -268,25 +261,24 @@ pub fn cfx_balance<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         spec.balance_gas
     } as u64;
 
-    if !context.interpreter.gas.record_cost(gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
-    let bal = match context.host.cfx_balance(&addr) {
-        Ok(v) => v,
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    let bal = context
+        .host
+        .cfx_balance(&addr)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
     *top = u256_to_revm(bal);
+    Ok(())
 }
 
 /// Conflux `EXTCODESIZE` override.
 pub fn cfx_extcodesize<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     let Some(top) = context.interpreter.stack.top() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let addr = addr_from_revm(top.into_address());
@@ -301,16 +293,16 @@ pub fn cfx_extcodesize<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         spec.extcodesize_gas
     } as u64;
 
-    if !context.interpreter.gas.record_cost(gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
-    let size = match context.host.cfx_extcodesize(&addr) {
-        Ok(v) => v,
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    let size = context
+        .host
+        .cfx_extcodesize(&addr)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
     *top = alloy_primitives::U256::from(size);
+    Ok(())
 }
 
 /// Conflux `EXTCODEHASH` override.
@@ -319,10 +311,9 @@ pub fn cfx_extcodesize<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
 /// pre- and post-`cip645.fix_extcodehash` semantics match legacy exactly.
 pub fn cfx_extcodehash<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     let Some(top) = context.interpreter.stack.top() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let addr = addr_from_revm(top.into_address());
@@ -337,16 +328,16 @@ pub fn cfx_extcodehash<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         spec.extcodehash_gas
     } as u64;
 
-    if !context.interpreter.gas.record_cost(gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
-    let hash = match context.host.cfx_extcodehash(&addr) {
-        Ok(v) => v,
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    let hash = context
+        .host
+        .cfx_extcodehash(&addr)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
     *top = alloy_primitives::U256::from_be_bytes(hash.0);
+    Ok(())
 }
 
 /// Conflux `EXTCODECOPY` override.
@@ -355,12 +346,11 @@ pub fn cfx_extcodehash<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
 /// warming matches legacy execution.
 pub fn cfx_extcodecopy<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     let Some([addr_u256, mem_off_u256, code_off_u256, len_u256]) =
         context.interpreter.stack.popn::<4>()
     else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let addr = addr_from_revm(addr_u256.into_address());
@@ -376,8 +366,7 @@ pub fn cfx_extcodecopy<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     } as u64;
 
     let Ok(len) = usize::try_from(len_u256) else {
-        context.interpreter.halt_oog();
-        return;
+        return Err(InstructionResult::OutOfGas);
     };
 
     let Some(total_gas) = (len as u64)
@@ -386,42 +375,36 @@ pub fn cfx_extcodecopy<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         .and_then(|w| w.checked_mul(spec.copy_gas as u64))
         .and_then(|g| g.checked_add(base_gas))
     else {
-        context.interpreter.halt_oog();
-        return;
+        return Err(InstructionResult::OutOfGas);
     };
 
-    if !context.interpreter.gas.record_cost(total_gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(total_gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
     let mem_off = if len != 0 {
         let Ok(off) = usize::try_from(mem_off_u256) else {
-            context.interpreter.halt_memory_oog();
-            return;
+            return Err(InstructionResult::MemoryOOG);
         };
         if off.checked_add(len).is_none() {
-            context.interpreter.halt_memory_oog();
-            return;
+            return Err(InstructionResult::MemoryOOG);
         }
-        if !resize_memory(
+        resize_memory(
             &mut context.interpreter.gas,
             &mut context.interpreter.memory,
+            context.host.gas_params(),
             off,
             len,
-        ) {
-            context.interpreter.halt_memory_oog();
-            return;
-        }
+        )?;
         off
     } else {
         0
     };
 
-    let code = match context.host.cfx_extcode(&addr) {
-        Ok(c) => c,
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    let code = context
+        .host
+        .cfx_extcode(&addr)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
 
     if len != 0 {
         let slice = code.as_deref().map_or(&[][..], |b| b.as_slice());
@@ -432,4 +415,5 @@ pub fn cfx_extcodecopy<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
             .memory
             .set_data(mem_off, code_off, len, slice);
     }
+    Ok(())
 }

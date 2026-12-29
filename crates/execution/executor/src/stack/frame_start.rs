@@ -102,12 +102,8 @@ impl<'a> FreshFrame<'a> {
             transfer_balance(&params, resources.state)?
         };
 
-        let executable = make_executable(
-            &frame_local,
-            params,
-            resources.tracer,
-            resources.vm_engine_override,
-        );
+        let executable =
+            make_executable(&frame_local, params, resources.tracer);
         run_executable(executable, frame_local, resources)
     }
 }

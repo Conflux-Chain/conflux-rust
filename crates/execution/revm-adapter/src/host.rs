@@ -18,6 +18,7 @@ use cfx_types::{Address, Space, H256, U256};
 use cfx_vm_types::{self as vm, ActionParams};
 use std::sync::Arc;
 use revm_context_interface::{
+    cfg::GasParams,
     context::{SStoreResult, SelfDestructResult, StateLoad},
     host::LoadError,
     journaled_state::AccountInfoLoad,
@@ -70,6 +71,7 @@ pub trait CfxHostExt {
 pub struct RevmHost<'a> {
     pub context: &'a mut dyn vm::Context,
     pub params: &'a ActionParams,
+    gas_params: GasParams,
     pending_error: Option<vm::Error>,
 }
 
@@ -77,9 +79,11 @@ impl<'a> RevmHost<'a> {
     pub fn new(
         context: &'a mut dyn vm::Context, params: &'a ActionParams,
     ) -> Self {
+        let spec_id = crate::spec_map::spec_to_revm_spec_id(context.spec());
         Self {
             context,
             params,
+            gas_params: GasParams::new_spec(spec_id),
             pending_error: None,
         }
     }
@@ -257,6 +261,8 @@ impl<'a> Host for RevmHost<'a> {
         addr_to_revm(self.context.env().author)
     }
 
+    fn slot_num(&self) -> RevmU256 { RevmU256::ZERO }
+
     fn chain_id(&self) -> RevmU256 {
         RevmU256::from(self.context.chain_id())
     }
@@ -276,6 +282,10 @@ impl<'a> Host for RevmHost<'a> {
     fn max_initcode_size(&self) -> usize {
         self.context.spec().init_code_data_limit
     }
+
+    fn gas_params(&self) -> &GasParams { &self.gas_params }
+
+    fn is_amsterdam_eip8037_enabled(&self) -> bool { false }
 
     fn block_hash(&mut self, number: u64) -> Option<B256> {
         match self.context.blockhash(&U256::from(number)) {

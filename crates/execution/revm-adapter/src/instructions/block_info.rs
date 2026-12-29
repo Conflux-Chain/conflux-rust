@@ -8,7 +8,7 @@ use cfx_types::{Space, U256};
 use cfx_vm_types::BlockHashSource;
 use revm_interpreter::{
     interpreter_types::{InterpreterTypes, StackTr},
-    Host, InstructionContext,
+    Host, InstructionContext, InstructionExecResult, InstructionResult,
 };
 
 /// Conflux `BLOCKHASH` override.
@@ -18,10 +18,9 @@ use revm_interpreter::{
 /// cost).
 pub fn cfx_blockhash<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, WIRE>,
-) {
+) -> InstructionExecResult {
     let Some(top) = context.interpreter.stack.top() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let requested = u256_from_revm(*top);
@@ -51,17 +50,17 @@ pub fn cfx_blockhash<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
         }
     };
 
-    if !context.interpreter.gas.record_cost(gas as u64) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas as u64) {
+        return Err(InstructionResult::OutOfGas);
     }
 
-    let hash = match context.host.cfx_blockhash(requested) {
-        Ok(h) => h,
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    let hash = context
+        .host
+        .cfx_blockhash(requested)
+        .map_err(|_| InstructionResult::FatalExternalError)?;
 
     if let Some(top) = context.interpreter.stack.top() {
         *top = RevmU256::from_be_bytes(hash.0);
     }
+    Ok(())
 }

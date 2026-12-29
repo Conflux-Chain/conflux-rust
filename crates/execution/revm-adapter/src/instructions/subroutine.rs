@@ -11,7 +11,7 @@ use cfx_vm_types as vm;
 use revm_interpreter::{
     interpreter::resize_memory,
     interpreter_types::{Jumps, MemoryTr, RuntimeFlag, StackTr},
-    Host, InstructionContext, InstructionResult,
+    Host, InstructionContext, InstructionExecResult, InstructionResult,
 };
 use std::sync::Arc;
 
@@ -59,32 +59,26 @@ impl SubJumpTable {
 /// storage instead of transient storage.
 pub fn cfx_beginsub_tload<H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, CfxWire>,
-) {
+) -> InstructionExecResult {
     let spec = context.host.cfx_spec();
     if !spec.cancun_opcodes {
         let gas = spec.tier_step_gas[1] as u64;
-        if !context.interpreter.gas.record_cost(gas) {
-            context.interpreter.halt_oog();
-            return;
+        if !context.interpreter.gas.record_regular_cost(gas) {
+            return Err(InstructionResult::OutOfGas);
         }
         context.interpreter.extend.custom_error =
             Some(vm::Error::InvalidSubEntry);
-        context
-            .interpreter
-            .halt(InstructionResult::FatalExternalError);
-        return;
+        return Err(InstructionResult::FatalExternalError);
     }
 
     let Some(top) = context.interpreter.stack.top() else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let gas = spec.warm_access_gas as u64;
     let use_transient = spec.cip154;
-    if !context.interpreter.gas.record_cost(gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
     let key = revm_u256_to_h256_be(*top);
@@ -92,24 +86,21 @@ pub fn cfx_beginsub_tload<H: CfxHostExt + Host + ?Sized>(
         context.host.cfx_transient_storage_at(&key)
     } else {
         context.host.cfx_storage_at(&key)
-    };
-    let val = match val {
-        Ok(v) => v,
-        Err(_) => return context.interpreter.halt_fatal(),
-    };
+    }
+    .map_err(|_| InstructionResult::FatalExternalError)?;
     *top = u256_to_revm(val);
+    Ok(())
 }
 
 /// Opcode `0x5d`: `RETURNSUB` (pre-Cancun) / `TSTORE` (Cancun+).
 pub fn cfx_returnsub_tstore<H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, CfxWire>,
-) {
+) -> InstructionExecResult {
     let spec = context.host.cfx_spec();
     if !spec.cancun_opcodes {
         let gas = spec.tier_step_gas[3] as u64;
-        if !context.interpreter.gas.record_cost(gas) {
-            context.interpreter.halt_oog();
-            return;
+        if !context.interpreter.gas.record_regular_cost(gas) {
+            return Err(InstructionResult::OutOfGas);
         }
         let Some(pos) = context.interpreter.extend.return_stack.pop() else {
             context.interpreter.extend.custom_error =
@@ -117,49 +108,38 @@ pub fn cfx_returnsub_tstore<H: CfxHostExt + Host + ?Sized>(
                     wanted: 1,
                     on_stack: 0,
                 });
-            context
-                .interpreter
-                .halt(InstructionResult::FatalExternalError);
-            return;
+            return Err(InstructionResult::FatalExternalError);
         };
         let orig_len = context.interpreter.bytecode.original_bytes().len();
         if pos >= orig_len {
-            context.interpreter.halt(InstructionResult::Stop);
-        } else {
-            context.interpreter.bytecode.absolute_jump(pos);
+            return Err(InstructionResult::Stop);
         }
-        return;
+        context.interpreter.bytecode.absolute_jump(pos);
+        return Ok(());
     }
 
     let Some([key, val]) = StackTr::popn::<2>(&mut context.interpreter.stack)
     else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let gas = spec.warm_access_gas as u64;
-    if !context.interpreter.gas.record_cost(gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
     if context.interpreter.runtime_flag.is_static() {
-        context
-            .interpreter
-            .halt(InstructionResult::StateChangeDuringStaticCall);
-        return;
+        return Err(InstructionResult::StateChangeDuringStaticCall);
     }
 
-    if context
+    context
         .host
         .cfx_transient_set_storage(
             revm_u256_to_h256_be(key),
             u256_from_revm(val),
         )
-        .is_err()
-    {
-        context.interpreter.halt_fatal();
-    }
+        .map_err(|_| InstructionResult::FatalExternalError)?;
+    Ok(())
 }
 
 /// Opcode `0x5e`: `JUMPSUB` (pre-Cancun) / `MCOPY` (Cancun+).
@@ -169,19 +149,17 @@ pub fn cfx_returnsub_tstore<H: CfxHostExt + Host + ?Sized>(
 /// checking overflow on both `dst + len` and `src + len`.
 pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, CfxWire>,
-) {
+) -> InstructionExecResult {
     let spec = context.host.cfx_spec();
     if !spec.cancun_opcodes {
         let Some([dest]) = StackTr::popn::<1>(&mut context.interpreter.stack)
         else {
-            context.interpreter.halt_underflow();
-            return;
+            return Err(InstructionResult::StackUnderflow);
         };
 
         let gas = spec.tier_step_gas[5] as u64;
-        if !context.interpreter.gas.record_cost(gas) {
-            context.interpreter.halt_oog();
-            return;
+        if !context.interpreter.gas.record_regular_cost(gas) {
+            return Err(InstructionResult::OutOfGas);
         }
 
         if context.interpreter.extend.return_stack.len() >= MAX_SUB_STACK_SIZE {
@@ -190,10 +168,7 @@ pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
                     wanted: 1,
                     limit: MAX_SUB_STACK_SIZE,
                 });
-            context
-                .interpreter
-                .halt(InstructionResult::FatalExternalError);
-            return;
+            return Err(InstructionResult::FatalExternalError);
         }
 
         if context.interpreter.extend.sub_entrypoints.is_none() {
@@ -217,10 +192,7 @@ pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
                 Some(vm::Error::BadJumpDestination {
                     destination: dest.as_limbs()[0] as usize,
                 });
-            context
-                .interpreter
-                .halt(InstructionResult::FatalExternalError);
-            return;
+            return Err(InstructionResult::FatalExternalError);
         };
 
         let ret_pc = context.interpreter.bytecode.pc();
@@ -228,23 +200,20 @@ pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
         let orig_len = context.interpreter.bytecode.original_bytes().len();
         let target = pos + 1;
         if target >= orig_len {
-            context.interpreter.halt(InstructionResult::Stop);
-        } else {
-            context.interpreter.bytecode.absolute_jump(target);
+            return Err(InstructionResult::Stop);
         }
-        return;
+        context.interpreter.bytecode.absolute_jump(target);
+        return Ok(());
     }
 
     let Some([dst_u256, src_u256, len_u256]) =
         StackTr::popn::<3>(&mut context.interpreter.stack)
     else {
-        context.interpreter.halt_underflow();
-        return;
+        return Err(InstructionResult::StackUnderflow);
     };
 
     let Ok(len) = usize::try_from(len_u256) else {
-        context.interpreter.halt_oog();
-        return;
+        return Err(InstructionResult::OutOfGas);
     };
 
     let base_gas = if spec.cip645.opcode_update {
@@ -261,58 +230,50 @@ pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
         .and_then(|w| w.checked_mul(copy_word_gas))
         .and_then(|g| g.checked_add(base_gas))
     else {
-        context.interpreter.halt_oog();
-        return;
+        return Err(InstructionResult::OutOfGas);
     };
 
     if len == 0 {
-        if !context.interpreter.gas.record_cost(base_gas) {
-            context.interpreter.halt_oog();
+        if !context.interpreter.gas.record_regular_cost(base_gas) {
+            return Err(InstructionResult::OutOfGas);
         }
-        return;
+        return Ok(());
     }
 
     let (Ok(dst), Ok(src)) =
         (usize::try_from(dst_u256), usize::try_from(src_u256))
     else {
-        context.interpreter.halt_oog();
-        return;
+        return Err(InstructionResult::OutOfGas);
     };
     if dst.checked_add(len).is_none() || src.checked_add(len).is_none() {
-        context.interpreter.halt_oog();
-        return;
+        return Err(InstructionResult::OutOfGas);
     }
 
-    if !context.interpreter.gas.record_cost(total_gas) {
-        context.interpreter.halt_oog();
-        return;
+    if !context.interpreter.gas.record_regular_cost(total_gas) {
+        return Err(InstructionResult::OutOfGas);
     }
 
     if fix_eip5656 {
         let max_off = std::cmp::max(dst, src);
-        if !resize_memory(
+        resize_memory(
             &mut context.interpreter.gas,
             &mut context.interpreter.memory,
+            context.host.gas_params(),
             max_off,
             len,
-        ) {
-            context.interpreter.halt_memory_oog();
-            return;
-        }
+        )?;
         context.interpreter.memory.copy(dst, src, len);
     } else {
-        if !resize_memory(
+        resize_memory(
             &mut context.interpreter.gas,
             &mut context.interpreter.memory,
+            context.host.gas_params(),
             dst,
             len,
-        ) {
-            context.interpreter.halt_memory_oog();
-            return;
-        }
+        )?;
         let mem_len = context.interpreter.memory.size();
         if src >= mem_len {
-            return;
+            return Ok(());
         }
         let copy_len = std::cmp::min(mem_len - src, len);
         let tmp = context.interpreter.memory.slice_len(src, copy_len).to_vec();
@@ -322,4 +283,5 @@ pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
             context.interpreter.memory.set(dst + copy_len, &zeros);
         }
     }
+    Ok(())
 }

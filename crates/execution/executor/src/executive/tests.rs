@@ -2455,17 +2455,10 @@ fn test_tload() {
     );
 }
 
-mod revm_dual_diff_tests {
-    use super::{
-        pre_checked_executive::{compare_frame_results, exec_vm_with_engine},
-        *,
-    };
-    use crate::{
-        machine::VmEngine,
-        stack::{FrameResult, FrameReturn},
-        state::State,
-    };
-    use cfx_vm_types::{ReturnData, Spec};
+mod revm_execution_tests {
+    use super::{pre_checked_executive::exec_vm, *};
+    use crate::{stack::FrameResult, state::State};
+    use cfx_vm_types::Spec;
     use keccak_hash::keccak;
     use std::sync::Arc;
 
@@ -2507,41 +2500,19 @@ mod revm_dual_diff_tests {
         env
     }
 
-    fn run_dual_diff(
+    fn run_revm(
         state: &mut State, env: &Env, spec: &Spec, params: ActionParams,
-    ) -> (FrameResult, FrameResult) {
+    ) -> FrameResult {
         let machine = make_byzantium_machine(1024);
 
         state.checkpoint();
         let revm_res = {
             let mut ex = ExecutiveContext::new(state, env, &machine, spec);
             let mut tracer = ();
-            exec_vm_with_engine(
-                &mut ex,
-                params.clone(),
-                &mut tracer,
-                Some(VmEngine::Revm),
-            )
-            .expect("no db error")
+            exec_vm(&mut ex, params, &mut tracer).expect("no db error")
         };
         state.revert_to_checkpoint();
-
-        state.checkpoint();
-        let legacy_res = {
-            let mut ex = ExecutiveContext::new(state, env, &machine, spec);
-            let mut tracer = ();
-            exec_vm_with_engine(
-                &mut ex,
-                params.clone(),
-                &mut tracer,
-                Some(VmEngine::Legacy),
-            )
-            .expect("no db error")
-        };
-        state.revert_to_checkpoint();
-
-        compare_frame_results(&legacy_res, &revm_res, &params);
-        (legacy_res, revm_res)
+        revm_res
     }
 
     fn setup_contract(state: &mut State, addr: Address, code: Vec<u8>) {
@@ -2552,7 +2523,9 @@ mod revm_dual_diff_tests {
             .unwrap();
     }
 
-    fn call_params(sender: Address, target: Address, code: Vec<u8>) -> ActionParams {
+    fn call_params(
+        sender: Address, target: Address, code: Vec<u8>,
+    ) -> ActionParams {
         ActionParams {
             space: Space::Ethereum,
             code_address: target,
@@ -2573,7 +2546,7 @@ mod revm_dual_diff_tests {
     }
 
     #[test]
-    fn dual_diff_arithmetic_sstore_revert_call_create() {
+    fn revm_arithmetic_sstore_revert_call_create() {
         let sender = Address::from_low_u64_be(0x1001);
         let contract = Address::from_low_u64_be(0x2001);
         let callee = Address::from_low_u64_be(0x3001);
@@ -2591,18 +2564,19 @@ mod revm_dual_diff_tests {
             0x00, 0xf3,
         ];
         setup_contract(&mut state, contract, arith_code.clone());
-        let (l, r) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &spec,
             call_params(sender, contract, arith_code),
         );
-        assert_eq!(U256::from_big_endian(&l.unwrap().return_data), U256::from(5u64));
-        assert_eq!(U256::from_big_endian(&r.unwrap().return_data), U256::from(5u64));
+        assert_eq!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::from(5u64)
+        );
 
         // 2. SSTORE write + clear refund check
         let sstore_addr = Address::from_low_u64_be(0x2002);
-        // Set slot 0 = 7, then slot 0 = 0 (no refund on 0->7->0? wait: sets refund for restoring clean 0!)
         let sstore_code = vec![
             0x60, 0x07, 0x60, 0x00, 0x55, // SSTORE(0, 7)
             0x60, 0x00, 0x60, 0x00, 0x55, // SSTORE(0, 0)
@@ -2610,13 +2584,13 @@ mod revm_dual_diff_tests {
             0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
         ];
         setup_contract(&mut state, sstore_addr, sstore_code.clone());
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &spec,
             call_params(sender, sstore_addr, sstore_code),
         );
-        assert!(l.unwrap().substate.unwrap().refund_gas > 0);
+        assert!(r.unwrap().substate.unwrap().refund_gas > 0);
 
         // 3. REVERT with payload
         let revert_addr = Address::from_low_u64_be(0x2003);
@@ -2624,15 +2598,15 @@ mod revm_dual_diff_tests {
             0x60, 0xaa, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xfd,
         ];
         setup_contract(&mut state, revert_addr, revert_code.clone());
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &spec,
             call_params(sender, revert_addr, revert_code),
         );
-        let l = l.unwrap();
-        assert!(!l.apply_state);
-        assert_eq!(&l.return_data[..], &[0xaa]);
+        let r = r.unwrap();
+        assert!(!r.apply_state);
+        assert_eq!(&r.return_data[..], &[0xaa]);
 
         // 4. Nested CALL returning 0x2a
         let callee_code = vec![
@@ -2653,18 +2627,19 @@ mod revm_dual_diff_tests {
             0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN mem[0..32]
         ];
         setup_contract(&mut state, caller_addr, caller_code.clone());
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &spec,
             call_params(sender, caller_addr, caller_code),
         );
-        assert_eq!(U256::from_big_endian(&l.unwrap().return_data), U256::from(0x2au64));
+        assert_eq!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::from(0x2au64)
+        );
 
         // 5. CREATE deploying 1-byte runtime code (0x00 = STOP)
         let creator_addr = Address::from_low_u64_be(0x2005);
-        // Initcode: PUSH1 1, PUSH1 0, RETURN (returns 1 zero byte from mem[0])
-        // Bytecode: 60 01 60 00 f3 (5 bytes)
         let creator_code = vec![
             0x64, 0x60, 0x01, 0x60, 0x00, 0xf3, // PUSH5 initcode
             0x60, 0x00, 0x52, // MSTORE at 0 (right-aligned at offset 27..32)
@@ -2675,87 +2650,16 @@ mod revm_dual_diff_tests {
             0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
         ];
         setup_contract(&mut state, creator_addr, creator_code.clone());
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &spec,
             call_params(sender, creator_addr, creator_code),
         );
-        assert_ne!(U256::from_big_endian(&l.unwrap().return_data), U256::zero());
-    }
-
-    #[test]
-    #[should_panic(expected = "DualDiff mismatch")]
-    fn compare_frame_results_panics_on_gas_mismatch() {
-        let params = call_params(
-            Address::from_low_u64_be(1),
-            Address::from_low_u64_be(2),
-            Vec::new(),
+        assert_ne!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::zero()
         );
-        let mk = |gas: u64| {
-            Ok(FrameReturn {
-                space: Space::Ethereum,
-                gas_left: U256::from(gas),
-                apply_state: true,
-                return_data: ReturnData::empty(),
-                create_address: None,
-                substate: Some(Substate::new()),
-            })
-        };
-        compare_frame_results(&mk(100), &mk(99), &params);
-    }
-
-    #[test]
-    #[should_panic(expected = "DualDiff mismatch")]
-    fn compare_frame_results_panics_on_refund_mismatch() {
-        let params = call_params(
-            Address::from_low_u64_be(1),
-            Address::from_low_u64_be(2),
-            Vec::new(),
-        );
-        let mk = |refund: i128| {
-            let mut s = Substate::new();
-            s.refund_gas = refund;
-            Ok(FrameReturn {
-                space: Space::Ethereum,
-                gas_left: U256::from(100u64),
-                apply_state: true,
-                return_data: ReturnData::empty(),
-                create_address: None,
-                substate: Some(s),
-            })
-        };
-        compare_frame_results(&mk(4800), &mk(9600), &params);
-    }
-
-    #[test]
-    fn compare_frame_results_allows_exceptional_halt_precedence_diff() {
-        let params = call_params(
-            Address::from_low_u64_be(1),
-            Address::from_low_u64_be(2),
-            Vec::new(),
-        );
-        let legacy: FrameResult = Err(vm::Error::StackUnderflow {
-            instruction: "ADD",
-            wanted: 2,
-            on_stack: 0,
-        });
-        let revm: FrameResult = Err(vm::Error::OutOfGas);
-        compare_frame_results(&legacy, &revm, &params);
-    }
-
-    #[test]
-    #[should_panic(expected = "DualDiff error variant mismatch")]
-    fn compare_frame_results_panics_on_non_halt_error_mismatch() {
-        let params = call_params(
-            Address::from_low_u64_be(1),
-            Address::from_low_u64_be(2),
-            Vec::new(),
-        );
-        let legacy: FrameResult =
-            Err(vm::Error::NonceOverflow(Address::from_low_u64_be(1)));
-        let revm: FrameResult = Err(vm::Error::OutOfGas);
-        compare_frame_results(&legacy, &revm, &params);
     }
 
     fn space_call_params(
@@ -2777,7 +2681,7 @@ mod revm_dual_diff_tests {
     }
 
     #[test]
-    fn dual_diff_historical_cips_and_dual_space() {
+    fn revm_historical_cips_and_dual_space() {
         let sender = Address::from_low_u64_be(0x1010);
         let mut env = make_env();
         env.number = 123;
@@ -2796,14 +2700,19 @@ mod revm_dual_diff_tests {
         genesis_spec.overwrite_gas_plan_by_cip();
         let sub_addr = Address::from_low_u64_be(0x4001);
         let sub_code = vec![0x60, 0x04, 0x5e, 0x00, 0x5c, 0x5d];
-        setup_space_contract(&mut state, Space::Native, sub_addr, sub_code.clone());
-        let (l, _) = run_dual_diff(
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            sub_addr,
+            sub_code.clone(),
+        );
+        let r = run_revm(
             &mut state,
             &env,
             &genesis_spec,
             space_call_params(Space::Native, sender, sub_addr, sub_code),
         );
-        assert!(l.is_ok());
+        assert!(r.is_ok());
 
         let core_ops_addr = Address::from_low_u64_be(0x4002);
         // NUMBER, BALANCE(self), SLOAD(0), CREATE(0,0,1), MSTORE, RETURN
@@ -2818,7 +2727,7 @@ mod revm_dual_diff_tests {
             core_ops_addr,
             core_ops_code.clone(),
         );
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &genesis_spec,
@@ -2829,7 +2738,7 @@ mod revm_dual_diff_tests {
                 core_ops_code,
             ),
         );
-        assert!(l.is_ok());
+        assert!(r.is_ok());
 
         // 2. CIP-119 (PUSH0 enabled vs disabled)
         let push0_addr = Address::from_low_u64_be(0x4003);
@@ -2840,22 +2749,27 @@ mod revm_dual_diff_tests {
             push0_addr,
             push0_code.clone(),
         );
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &genesis_spec,
-            space_call_params(Space::Native, sender, push0_addr, push0_code.clone()),
+            space_call_params(
+                Space::Native,
+                sender,
+                push0_addr,
+                push0_code.clone(),
+            ),
         );
-        assert!(l.is_err());
+        assert!(r.is_err());
         let mut cip119_spec = genesis_spec.clone();
         cip119_spec.cip119 = true;
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &cip119_spec,
             space_call_params(Space::Native, sender, push0_addr, push0_code),
         );
-        assert!(l.is_ok());
+        assert!(r.is_ok());
 
         // 3. Cancun pre-CIP-154/pre-CIP-645 vs post-CIP-154/pre-CIP-645
         let mut cancun_pre = Spec::genesis_spec();
@@ -2865,6 +2779,7 @@ mod revm_dual_diff_tests {
         cancun_pre.cip154 = false;
         cancun_pre.overwrite_gas_plan_by_cip();
 
+        let basefee = env.base_gas_price[Space::Ethereum];
         let tload_addr = Address::from_low_u64_be(0x4004);
         // SSTORE(0, 9), TSTORE(0, 42), TLOAD(0), MCOPY(0, 64, 32), BASEFEE, RETURN
         let tload_code = vec![
@@ -2878,22 +2793,33 @@ mod revm_dual_diff_tests {
             tload_addr,
             tload_code.clone(),
         );
-        let (l, _) = run_dual_diff(
+        let r_pre = run_revm(
             &mut state,
             &env,
             &cancun_pre,
-            space_call_params(Space::Ethereum, sender, tload_addr, tload_code.clone()),
+            space_call_params(
+                Space::Ethereum,
+                sender,
+                tload_addr,
+                tload_code.clone(),
+            ),
         );
-        assert!(l.is_ok());
+        assert_eq!(
+            U256::from_big_endian(&r_pre.unwrap().return_data),
+            U256::from(9u64) + basefee
+        );
         let mut cancun_post154 = cancun_pre.clone();
         cancun_post154.cip154 = true;
-        let (l, _) = run_dual_diff(
+        let r_post = run_revm(
             &mut state,
             &env,
             &cancun_post154,
             space_call_params(Space::Ethereum, sender, tload_addr, tload_code),
         );
-        assert!(l.is_ok());
+        assert_eq!(
+            U256::from_big_endian(&r_post.unwrap().return_data),
+            U256::from(42u64) + basefee
+        );
 
         // 4. Post-CIP-645 with align_evm = false (evm_gas_ratio = 2) on both spaces
         let mut cip645_spec = make_espace_cancun_spec();
@@ -2907,27 +2833,32 @@ mod revm_dual_diff_tests {
             0x3b, 0x01, 0x61, 0x99, 0x99, 0x3f, 0x01, 0x60, 0x00, 0x52, 0x60,
             0x20, 0x60, 0x00, 0xf3,
         ];
-        setup_space_contract(&mut state, Space::Native, es_addr, es_code.clone());
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            es_addr,
+            es_code.clone(),
+        );
         setup_space_contract(
             &mut state,
             Space::Ethereum,
             es_addr,
             es_code.clone(),
         );
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &cip645_spec,
             space_call_params(Space::Native, sender, es_addr, es_code.clone()),
         );
-        assert!(l.is_ok());
-        let (l, _) = run_dual_diff(
+        assert!(r.is_ok());
+        let r = run_revm(
             &mut state,
             &env,
             &cip645_spec,
             space_call_params(Space::Ethereum, sender, es_addr, es_code),
         );
-        assert!(l.is_ok());
+        assert!(r.is_ok());
 
         // 5. CIP-7702 skipped call delegation warming (false and true)
         let delegator = Address::from_low_u64_be(0x4010);
@@ -2954,10 +2885,11 @@ mod revm_dual_diff_tests {
             skip_caller,
             skip_code.clone(),
         );
+        state.commit_cache(false);
         let mut spec_7702 = make_espace_cancun_spec();
         spec_7702.cip7702 = true;
         spec_7702.warm_skipped_call_delegation = false;
-        let (l, _) = run_dual_diff(
+        let r_unwarmed = run_revm(
             &mut state,
             &env,
             &spec_7702,
@@ -2967,16 +2899,18 @@ mod revm_dual_diff_tests {
                 skip_caller,
                 skip_code.clone(),
             ),
-        );
-        assert!(l.is_ok());
+        )
+        .unwrap();
+        state.commit_cache(false);
         spec_7702.warm_skipped_call_delegation = true;
-        let (l, _) = run_dual_diff(
+        let r_warmed = run_revm(
             &mut state,
             &env,
             &spec_7702,
             space_call_params(Space::Ethereum, sender, skip_caller, skip_code),
-        );
-        assert!(l.is_ok());
+        )
+        .unwrap();
+        assert_eq!(r_warmed.gas_left - r_unwarmed.gas_left, U256::from(2500u64));
 
         // 6. CIP-166 (CLZ)
         let mut osaka_spec = spec_7702;
@@ -2991,12 +2925,15 @@ mod revm_dual_diff_tests {
             clz_addr,
             clz_code.clone(),
         );
-        let (l, _) = run_dual_diff(
+        let r = run_revm(
             &mut state,
             &env,
             &osaka_spec,
             space_call_params(Space::Ethereum, sender, clz_addr, clz_code),
         );
-        assert_eq!(U256::from_big_endian(&l.unwrap().return_data), U256::from(252u64));
+        assert_eq!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::from(252u64)
+        );
     }
 }

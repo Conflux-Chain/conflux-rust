@@ -83,6 +83,7 @@ impl RevmExec {
                 params.data.as_deref().map_or(&[][..], |b| b),
             )),
             call_value: u256_to_revm(params.value.value()),
+            depth,
         };
 
         let spec_id = spec_to_revm_spec_id(spec);
@@ -171,6 +172,7 @@ impl RevmExec {
         &mut self, context: &mut dyn Context,
     ) -> (InterpreterAction, Option<vm::Error>) {
         let table = crate::instructions::cfx_instruction_table::<RevmHost<'_>>();
+        let gas_table = crate::instructions::cfx_gas_table();
         let mut host = RevmHost::new(context, &self.params);
 
         let action = if host.context.opcode_trace_enabled() {
@@ -198,7 +200,13 @@ impl RevmExec {
                     host.context.trace_step(&info);
                 }
 
-                self.interpreter.step(&table, &mut host);
+                if let Err(e) =
+                    self.interpreter.step(&table, &gas_table, &mut host)
+                {
+                    if self.interpreter.bytecode.action().is_none() {
+                        self.interpreter.halt(e);
+                    }
+                }
 
                 scratch.snapshot(&self.interpreter);
                 {
@@ -214,7 +222,7 @@ impl RevmExec {
             }
             self.interpreter.take_next_action()
         } else {
-            self.interpreter.run_plain(&table, &mut host)
+            self.interpreter.run_plain(&table, &gas_table, &mut host)
         };
 
         let pending_err = host.take_pending_error();
@@ -419,7 +427,7 @@ impl vm::Exec for RevmExec {
                     // Clear return data buffer before starting/skipping create.
                     self.interpreter.return_data.0.clear();
 
-                    let value_u256 = u256_from_revm(create_inputs.value);
+                    let value_u256 = u256_from_revm(create_inputs.value());
                     let has_balance = if value_u256.is_zero() {
                         true
                     } else {
@@ -430,13 +438,13 @@ impl vm::Exec for RevmExec {
                     };
 
                     if !has_balance || self.depth >= context.spec().max_depth {
-                        self.interpreter.gas.erase_cost(create_inputs.gas_limit);
+                        self.interpreter.gas.erase_cost(create_inputs.gas_limit());
                         self.interpreter.return_data.0.clear();
                         let _ = self.interpreter.stack.push(RevmU256::ZERO);
                         continue;
                     }
 
-                    let address_scheme = match create_inputs.scheme {
+                    let address_scheme = match create_inputs.scheme() {
                         CreateScheme::Create => match context.space() {
                             Space::Native => CreateContractAddressType::FromSenderNonceAndCodeHash,
                             Space::Ethereum => CreateContractAddressType::FromSenderNonce,
@@ -452,9 +460,9 @@ impl vm::Exec for RevmExec {
                     };
 
                     let create_res = match context.create(
-                        &U256::from(create_inputs.gas_limit),
+                        &U256::from(create_inputs.gas_limit()),
                         &value_u256,
-                        create_inputs.init_code.as_ref(),
+                        create_inputs.init_code().as_ref(),
                         address_scheme,
                     ) {
                         Ok(r) => r,
@@ -466,7 +474,7 @@ impl vm::Exec for RevmExec {
                     match create_res {
                         Err(TrapKind::Create(sub_params)) => {
                             self.pending_create_gas_limit =
-                                create_inputs.gas_limit;
+                                create_inputs.gas_limit();
                             return TrapResult::SubCallCreate(
                                 TrapError::Create(sub_params, self),
                             );
@@ -478,7 +486,7 @@ impl vm::Exec for RevmExec {
                         }
                         Ok(res) => {
                             self.apply_create_result(
-                                create_inputs.gas_limit,
+                                create_inputs.gas_limit(),
                                 res,
                             );
                             continue;
