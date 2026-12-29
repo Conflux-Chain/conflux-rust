@@ -343,6 +343,14 @@ fn generate_options(config: &DatabaseConfig) -> DBOptions {
     opts.set_max_open_files(config.max_open_files);
     opts.set_bytes_per_sync(1 * MB as u64);
     opts.set_keep_log_file_num(1);
+    // Cap total live WAL size so cold column families (e.g. COL_MISC) are
+    // flushed automatically instead of pinning gigabytes of obsolete `.log`
+    // files across many column families.
+    let max_total_wal_size = cmp::min(
+        256 * MB as u64,
+        cmp::max(1 * MB as u64, config.memory_budget() as u64),
+    );
+    opts.set_max_total_wal_size(max_total_wal_size);
     opts.increase_parallelism(cmp::max(1, num_cpus::get() as i32 / 2));
     opts.enable_statistics(true);
     opts.create_missing_column_families(true);
@@ -999,5 +1007,52 @@ mod tests {
         assert!(db_and_col
             .static_property_or_warn(0, "rocksdb.fake-property")
             .is_none());
+    }
+
+    #[test]
+    fn max_total_wal_size_bounds_wal_with_cold_cf() {
+        let tempdir = tempdir().unwrap();
+        let config = DatabaseConfig {
+            columns: 2,
+            memory_budget: Some(1),
+            ..DatabaseConfig::default()
+        };
+        let db =
+            Database::open(&config, tempdir.path().to_str().unwrap()).unwrap();
+
+        // Write once to cold CF 0 and never touch it again.
+        let mut cold_tx = db.transaction();
+        cold_tx.put(0, b"cold_key", b"cold_val");
+        db.write(cold_tx).unwrap();
+
+        // Write ~6 MiB to hot CF 1 across many batches to force WAL rollovers.
+        let payload = vec![0xABu8; 4 * KB];
+        for batch_idx in 0u32..30 {
+            let mut tx = db.transaction();
+            for item_idx in 0u32..50 {
+                let id = batch_idx * 50 + item_idx;
+                tx.put(1, &id.to_be_bytes(), &payload);
+            }
+            db.write(tx).unwrap();
+        }
+
+        let wal_bytes: u64 = fs::read_dir(tempdir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry.path().extension().and_then(|e| e.to_str()) == Some("log")
+            })
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum();
+
+        assert!(
+            wal_bytes < 4 * MB as u64,
+            "expected RocksDB max_total_wal_size to bound WAL below 4 MiB, got {} bytes",
+            wal_bytes
+        );
+        assert_eq!(
+            db.get(0, b"cold_key").unwrap().as_deref(),
+            Some(&b"cold_val"[..])
+        );
     }
 }
