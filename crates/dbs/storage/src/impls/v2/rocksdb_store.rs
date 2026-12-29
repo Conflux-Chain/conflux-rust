@@ -64,6 +64,8 @@ pub const META_WINDOW_CHECKPOINT: &[u8] = b"window_checkpoint";
 pub const META_ARCHIVE_MAX_HEIGHT: &[u8] = b"archive_max_h";
 pub const META_ARCHIVE_EP_HEIGHT_PREFIX: &[u8] = b"archive_ep_h_";
 
+const V2_MAX_TOTAL_WAL_SIZE: u64 = 256 * 1024 * 1024;
+
 fn map_rdb_err(msg: String) -> Error {
     Error::Msg(format!("v2 rocksdb error: {}", msg))
 }
@@ -116,6 +118,8 @@ impl V2RocksDb {
         db_opts.create_if_missing(true);
         db_opts.create_missing_column_families(true);
         db_opts.set_max_open_files(2048);
+        db_opts.set_max_total_wal_size(V2_MAX_TOTAL_WAL_SIZE);
+        db_opts.set_keep_log_file_num(1);
 
         let cf_descriptors: Vec<ColumnFamilyDescriptor> = ALL_CFS
             .iter()
