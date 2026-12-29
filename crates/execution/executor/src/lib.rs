@@ -9,7 +9,6 @@ extern crate log;
 extern crate lazy_static;
 #[macro_use]
 extern crate cfx_util_macros;
-use substrate_bn as bn;
 
 /// Ethereum Builtins: Implements Ethereum's builtin contracts, ranging from
 /// address `0x1` to `0x9`.

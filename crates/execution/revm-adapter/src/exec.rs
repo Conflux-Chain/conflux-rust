@@ -11,7 +11,7 @@ use crate::{
     error::map_instruction_result,
     host::RevmHost,
     spec_map::spec_to_revm_spec_id,
-    tracer_bridge::{RevmInterpreterInfo, TraceScratch},
+    tracer_bridge::RevmInterpreterInfo,
 };
 use alloy_primitives::{Bytes, U256 as RevmU256};
 use cfx_types::{CreateContractAddressType, Space, U256};
@@ -176,7 +176,6 @@ impl RevmExec {
         let mut host = RevmHost::new(context, &self.params);
 
         let action = if host.context.opcode_trace_enabled() {
-            let mut scratch = TraceScratch::default();
             let original_len = self.interpreter.bytecode.original_bytes().len();
             while self.interpreter.bytecode.is_not_end() {
                 let pc_usize = self.interpreter.bytecode.pc();
@@ -188,11 +187,9 @@ impl RevmExec {
                 let opcode = self.interpreter.bytecode.opcode();
                 self.interpreter.extend.last_opcode = Some(opcode);
 
-                scratch.snapshot(&self.interpreter);
                 {
                     let info = RevmInterpreterInfo::with_pc_and_opcode(
                         &self.interpreter,
-                        &scratch,
                         self.params.address,
                         pc,
                         opcode,
@@ -208,11 +205,9 @@ impl RevmExec {
                     }
                 }
 
-                scratch.snapshot(&self.interpreter);
                 {
                     let info = RevmInterpreterInfo::with_pc_and_opcode(
                         &self.interpreter,
-                        &scratch,
                         self.params.address,
                         pc,
                         opcode,

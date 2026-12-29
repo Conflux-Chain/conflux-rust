@@ -121,12 +121,14 @@ impl OpcodeTracer for AccessListInspector {
         let op = interp.current_opcode();
         match op {
             opcode::SLOAD | opcode::SSTORE => {
-                if let Some(slot) = interp.stack().last() {
+                let stack_len = interp.stack_len();
+                if stack_len >= 1 {
+                    let slot = interp.stack_at(stack_len - 1);
                     let cur_contract = interp.contract_address();
                     self.touched_slots
                         .entry(cur_contract)
                         .or_default()
-                        .insert(u256_to_h256_be(*slot));
+                        .insert(u256_to_h256_be(slot));
                 }
             }
             opcode::EXTCODECOPY
@@ -138,11 +140,11 @@ impl OpcodeTracer for AccessListInspector {
                     opcode::EXTCODECOPY => 4,
                     _ => 1,
                 };
-                let stack = interp.stack();
-                if stack.len() >= operands {
+                let stack_len = interp.stack_len();
+                if stack_len >= operands {
                     // The address is these instructions' first operand, so it
                     // sits on top of the stack.
-                    let address = stack[stack.len() - 1];
+                    let address = interp.stack_at(stack_len - 1);
                     self.record_address(u256_to_address_be(address));
                 }
             }
@@ -160,9 +162,9 @@ impl OpcodeTracer for AccessListInspector {
                     // the same, without `value`
                     _ => 6,
                 };
-                let stack = interp.stack();
-                if stack.len() >= operands {
-                    let address = stack[stack.len() - 2];
+                let stack_len = interp.stack_len();
+                if stack_len >= operands {
+                    let address = interp.stack_at(stack_len - 2);
                     self.record_address(u256_to_address_be(address));
                 }
             }

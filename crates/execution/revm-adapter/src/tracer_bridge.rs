@@ -6,37 +6,13 @@ use crate::{convert::u256_from_revm, exec::CfxWire};
 use cfx_types::{Address, U256};
 use cfx_vm_types::InterpreterInfo;
 use revm_interpreter::{interpreter_types::Jumps, Interpreter};
+use std::cell::Ref;
 
-/// Reusable buffers populated only when opcode tracing is enabled.
-#[derive(Default)]
-pub struct TraceScratch {
-    pub mem: Vec<u8>,
-    pub stack: Vec<U256>,
-    pub return_stack: Vec<usize>,
-}
-
-impl TraceScratch {
-    pub fn snapshot(&mut self, interpreter: &Interpreter<CfxWire>) {
-        self.mem.clear();
-        self.mem
-            .extend_from_slice(interpreter.memory.context_memory().as_ref());
-
-        self.stack.clear();
-        self.stack.extend(
-            interpreter.stack.data().iter().copied().map(u256_from_revm),
-        );
-
-        self.return_stack.clear();
-        self.return_stack
-            .extend_from_slice(&interpreter.extend.return_stack);
-    }
-}
-
-/// Adapter implementing Conflux's [`InterpreterInfo`] over a REVM
-/// [`Interpreter`] for opcode-level tracers.
+/// Zero-copy adapter implementing Conflux's [`InterpreterInfo`] directly over
+/// a REVM [`Interpreter`] for opcode-level tracers.
 pub struct RevmInterpreterInfo<'a> {
     interpreter: &'a Interpreter<CfxWire>,
-    scratch: &'a TraceScratch,
+    mem: Ref<'a, [u8]>,
     contract_address: Address,
     pc: u64,
     opcode: u8,
@@ -44,12 +20,11 @@ pub struct RevmInterpreterInfo<'a> {
 
 impl<'a> RevmInterpreterInfo<'a> {
     pub fn new(
-        interpreter: &'a Interpreter<CfxWire>, scratch: &'a TraceScratch,
-        contract_address: Address,
+        interpreter: &'a Interpreter<CfxWire>, contract_address: Address,
     ) -> Self {
         Self {
+            mem: interpreter.memory.context_memory(),
             interpreter,
-            scratch,
             contract_address,
             pc: interpreter.bytecode.pc() as u64,
             opcode: interpreter.bytecode.opcode(),
@@ -57,12 +32,12 @@ impl<'a> RevmInterpreterInfo<'a> {
     }
 
     pub fn with_pc_and_opcode(
-        interpreter: &'a Interpreter<CfxWire>, scratch: &'a TraceScratch,
-        contract_address: Address, pc: u64, opcode: u8,
+        interpreter: &'a Interpreter<CfxWire>, contract_address: Address,
+        pc: u64, opcode: u8,
     ) -> Self {
         Self {
+            mem: interpreter.memory.context_memory(),
             interpreter,
-            scratch,
             contract_address,
             pc,
             opcode,
@@ -84,11 +59,13 @@ impl<'a> InterpreterInfo for RevmInterpreterInfo<'a> {
         bytes.get(pc as usize).copied()
     }
 
-    fn mem(&self) -> &Vec<u8> { &self.scratch.mem }
+    fn mem(&self) -> &[u8] { &self.mem }
 
-    fn stack(&self) -> &Vec<U256> { &self.scratch.stack }
+    fn stack_len(&self) -> usize { self.interpreter.stack.data().len() }
 
-    fn return_stack(&self) -> &Vec<usize> { &self.scratch.return_stack }
+    fn stack_at(&self, index: usize) -> U256 {
+        u256_from_revm(self.interpreter.stack.data()[index])
+    }
 
     fn contract_address(&self) -> Address { self.contract_address }
 }
