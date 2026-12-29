@@ -303,6 +303,14 @@ impl PosHandler {
         self.pos().latest_block()
     }
 
+    /// Return `(epoch, round, pivot_decision)` of the latest committed PoS
+    /// block, or `None` if PoS has not been initialized. Used for logging.
+    pub fn latest_committed_summary(&self) -> Option<(u64, u64, H256)> {
+        let pos = self.pos.get()?;
+        let block = pos.get_committed_block(&pos.latest_block())?;
+        Some((block.epoch, block.round, block.pivot_decision))
+    }
+
     pub fn get_pos_view(&self, h: &PosBlockId) -> Option<u64> {
         self.pos().get_committed_block(h).map(|b| b.view)
     }

@@ -316,6 +316,15 @@ impl EpochManager {
                 .epoch(ledger_info.ledger_info().next_block_epoch()),
             "Received verified epoch change",
         );
+        // Use the `log` crate so PoS catch-up progress also appears in the
+        // main node log, not only in the PoS log.
+        log::info!(
+            "PoS catch-up: received epoch change proof from peer {}, \
+             local epoch {}, target epoch {}",
+            peer_id,
+            self.epoch(),
+            ledger_info.ledger_info().next_block_epoch(),
+        );
 
         for ledger_info in proof.get_all_ledger_infos() {
             let p = self.processor_mut();
@@ -323,6 +332,11 @@ impl EpochManager {
                 p.sync_to_ledger_info(&ledger_info, peer_id).await?;
                 let epoch_state = self.latest_epoch_state();
                 self.start_processor_with_epoch_state(epoch_state).await;
+                log::info!(
+                    "PoS catch-up: synced to epoch {} (committed round {})",
+                    self.epoch(),
+                    ledger_info.ledger_info().round(),
+                );
             } else {
                 diem_error!(
                     "Unexpected epoch change: me={} get={}",
