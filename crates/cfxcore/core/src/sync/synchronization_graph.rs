@@ -1603,12 +1603,40 @@ impl SynchronizationGraph {
         );
         let _timer = MeterTimer::time_func(SYNC_INSERT_HEADER.as_ref());
         self.statistics.inc_sync_graph_inserted_header_count();
+        let hash = header.hash();
+
+        // Perform PoW / parameter verification before acquiring the global
+        // sync graph write lock so multi-threaded callers do not serialize
+        // Octopus hashing under `self.inner.write()`.
+        let pre_verify_params_result = if need_to_verify && !self.is_consortium()
+        {
+            let (invalid, local_info_opt) =
+                self.data_man.verified_invalid(&hash);
+            let skip_pre_verify = invalid
+                || local_info_opt.is_some_and(|info| {
+                    info.get_seq_num()
+                        < self.consensus.current_era_genesis_seq_num()
+                        || info.get_instance_id()
+                            == self.data_man.get_instance_id()
+                })
+                || self.inner.read().hash_to_arena_indices.contains_key(&hash);
+            if skip_pre_verify {
+                None
+            } else {
+                Some(
+                    self.verification_config
+                        .verify_header_params(&self.pow, header),
+                )
+            }
+        } else {
+            None
+        };
+
         let inner = &mut *self.inner.write();
         if inner.locked_for_catchup {
             // Ignore received headers when we are downloading block bodies.
             return (BlockHeaderInsertionResult::TemporarySkipped, Vec::new());
         }
-        let hash = header.hash();
 
         let (invalid, local_info_opt) = self.data_man.verified_invalid(&hash);
         if invalid {
@@ -1657,9 +1685,11 @@ impl SynchronizationGraph {
         let verification_passed = if need_to_verify {
             self.is_consortium()
                 || !(self.parent_or_referees_invalid(header)
-                    || self
-                        .verification_config
-                        .verify_header_params(&self.pow, header)
+                    || pre_verify_params_result
+                        .unwrap_or_else(|| {
+                            self.verification_config
+                                .verify_header_params(&self.pow, header)
+                        })
                         .or_else(|e| {
                             warn!(
                                 "Invalid header: err={} header={:?}",
@@ -1880,6 +1910,44 @@ impl SynchronizationGraph {
 
         debug!("insert_block {:?}", hash);
 
+        // Quick read check so we avoid verification/serialization work for
+        // ignored or duplicate blocks, and keep CPU-heavy tx-root / compact /
+        // RLP encoding outside the global write lock.
+        {
+            let inner = self.inner.read();
+            match inner.hash_to_arena_indices.get(&hash) {
+                Some(index) => {
+                    if inner.arena[*index].block_ready {
+                        return BlockInsertionResult::AlreadyProcessed;
+                    }
+                }
+                None => return BlockInsertionResult::Ignored,
+            }
+        }
+
+        let pre_verify_res = if need_to_verify {
+            Some(self.verification_config.verify_sync_graph_block_basic(
+                &block,
+                self.consensus.best_chain_id(),
+            ))
+        } else {
+            None
+        };
+        let pre_encoded = if !recover_from_db
+            && pre_verify_res.as_ref().is_none_or(|r| r.is_ok())
+        {
+            Some((
+                block.to_compact(),
+                if persistent {
+                    Some(block.encode_body_with_tx_public())
+                } else {
+                    None
+                },
+            ))
+        } else {
+            None
+        };
+
         let inner = &mut *self.inner.write();
 
         let contains_block =
@@ -1907,11 +1975,7 @@ impl SynchronizationGraph {
         debug_assert!(!inner.arena[me].block_ready);
         inner.arena[me].block_ready = true;
 
-        if need_to_verify {
-            let r = self.verification_config.verify_sync_graph_block_basic(
-                &block,
-                self.consensus.best_chain_id(),
-            );
+        if let Some(r) = pre_verify_res {
             match r {
                 Err(
                     e @ Error::Block(
@@ -1941,16 +2005,25 @@ impl SynchronizationGraph {
             // If we are rebuilding the graph from db, we do not insert all
             // blocks into memory
             if !recover_from_db {
-                // Here we always build a new compact block because we should
-                // not reuse the nonce
-                self.data_man.insert_compact_block(block.to_compact());
-                // block header was inserted in before, only insert block body
-                // here
-                self.data_man.insert_block_body(
-                    block.hash(),
-                    block.clone(),
-                    persistent,
-                );
+                if let Some((compact, encoded_body)) = pre_encoded {
+                    // Here we always build a new compact block because we
+                    // should not reuse the nonce
+                    self.data_man.insert_compact_block(compact);
+                    // block header was inserted before, only insert block body
+                    // here
+                    self.data_man.insert_block_body_encoded(
+                        block.hash(),
+                        block.clone(),
+                        encoded_body,
+                    );
+                } else {
+                    self.data_man.insert_compact_block(block.to_compact());
+                    self.data_man.insert_block_body(
+                        block.hash(),
+                        block.clone(),
+                        persistent,
+                    );
+                }
             }
         }
 

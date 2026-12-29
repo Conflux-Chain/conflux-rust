@@ -42,7 +42,10 @@ use primitives::{
 };
 
 use crate::{
-    block_data_manager::{BlockDataManager, BlockRewardResult, PosRewardInfo},
+    block_data_manager::{
+        db_manager::EpochDbBatch, BlockDataManager, BlockRewardResult,
+        PosRewardInfo,
+    },
     consensus::{
         consensus_inner::{
             consensus_new_block_handler::ConsensusNewBlockHandler,
@@ -846,6 +849,17 @@ pub struct ConsensusExecutionHandler {
     machine: Arc<Machine>,
     pos_verifier: Arc<PosVerifier>,
     execution_state_prefetcher: Option<ThreadPool>,
+    txpool_notify_sender: Mutex<Option<Sender<Vec<primitives::Account>>>>,
+    txpool_notify_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ConsensusExecutionHandler {
+    fn drop(&mut self) {
+        self.txpool_notify_sender.lock().take();
+        if let Some(handle) = self.txpool_notify_thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl ConsensusExecutionHandler {
@@ -855,6 +869,16 @@ impl ConsensusExecutionHandler {
         verification_config: VerificationConfig, machine: Arc<Machine>,
         pos_verifier: Arc<PosVerifier>,
     ) -> Self {
+        let (txpool_tx, txpool_rx) = channel::<Vec<primitives::Account>>();
+        let txpool_clone = tx_pool.clone();
+        let txpool_notify_thread = thread::Builder::new()
+            .name("txpool_notify_worker".into())
+            .spawn(move || {
+                while let Ok(accounts) = txpool_rx.recv() {
+                    txpool_clone.notify_modified_accounts(accounts);
+                }
+            })
+            .expect("cannot spawn txpool notify worker thread");
         ConsensusExecutionHandler {
             tx_pool,
             data_man,
@@ -874,6 +898,8 @@ impl ConsensusExecutionHandler {
             } else {
                 None
             },
+            txpool_notify_sender: Mutex::new(Some(txpool_tx)),
+            txpool_notify_thread: Mutex::new(Some(txpool_notify_thread)),
         }
     }
 
@@ -1014,6 +1040,7 @@ impl ConsensusExecutionHandler {
         // note: we need to persist before execution because in some cases,
         // execution is skipped. when `compute_epoch` is called, it is
         // guaranteed that `epoch_hash` is on the current pivot chain.
+        let mut db_batch = EpochDbBatch::new();
         {
             let _profile = cfx_internal_common::sync_profiler::scope(
                 cfx_internal_common::sync_profiler::Stage::ExecHashByBlockNumDb,
@@ -1021,8 +1048,11 @@ impl ConsensusExecutionHandler {
             for (index, hash) in epoch_block_hashes.iter().enumerate() {
                 let block_number =
                     compute_block_number(start_block_number, index as u64);
-                self.data_man
-                    .insert_hash_by_block_number(block_number, hash);
+                self.data_man.insert_hash_by_block_number_batched(
+                    block_number,
+                    hash,
+                    &mut db_batch,
+                );
             }
         }
         let end_block_number =
@@ -1049,6 +1079,7 @@ impl ConsensusExecutionHandler {
                 pivot_block_header.height(),
             )
         {
+            self.data_man.flush_epoch_db_batch(db_batch);
             self.update_on_skipped_execution(
                 epoch_hash,
                 &pivot_block_header,
@@ -1092,6 +1123,7 @@ impl ConsensusExecutionHandler {
                 start_block_number,
                 on_local_pivot,
                 /* virtual_call */ None,
+                Some(&mut db_batch),
             )
             // TODO: maybe propagate the error all the way up so that the
             // program may restart by itself.
@@ -1114,6 +1146,7 @@ impl ConsensusExecutionHandler {
                     on_local_pivot,
                     debug_record.as_deref_mut(),
                     spec,
+                    &mut db_batch,
                 );
             }
 
@@ -1121,6 +1154,7 @@ impl ConsensusExecutionHandler {
                 &mut state,
                 &pivot_block.block_header,
                 end_block_number,
+                &mut db_batch,
             )
             .expect("db error");
         }
@@ -1145,14 +1179,16 @@ impl ConsensusExecutionHandler {
             let _profile = cfx_internal_common::sync_profiler::scope(
                 cfx_internal_common::sync_profiler::Stage::ExecCommitmentDb,
             );
-            self.data_man.insert_epoch_execution_commitment(
+            self.data_man.insert_epoch_execution_commitment_batched(
                 pivot_block.hash(),
                 commit_result.state_root.clone(),
                 compute_receipts_root(&epoch_receipts),
                 BlockHeaderBuilder::compute_block_logs_bloom_hash(
                     &epoch_receipts,
                 ),
+                &mut db_batch,
             );
+            self.data_man.flush_epoch_db_batch(db_batch);
         }
 
         let epoch_execution_commitment = self
@@ -1207,7 +1243,7 @@ impl ConsensusExecutionHandler {
         &self, epoch_hash: &H256, pivot_block_header: &BlockHeader,
         on_local_pivot: bool,
     ) {
-        if on_local_pivot {
+        if on_local_pivot && self.tx_pool.ready_for_mining() {
             // Unwrap is safe here because it's guaranteed by outer if.
             let state_root = &self
                 .data_man
@@ -1240,7 +1276,7 @@ impl ConsensusExecutionHandler {
 
     fn process_pos_interest(
         &self, state: &mut State, pivot_header: &BlockHeader,
-        current_block_number: u64,
+        current_block_number: u64, db_batch: &mut EpochDbBatch,
     ) -> DbResult<()> {
         // TODO(peilun): Specify if we unlock before or after executing the
         // transactions.
@@ -1282,9 +1318,10 @@ impl ConsensusExecutionHandler {
                         reward_event.rewards(),
                         current_block_number,
                     )?;
-                self.data_man.insert_pos_reward(
+                self.data_man.insert_pos_reward_batched(
                     *pos_epoch,
                     &PosRewardInfo::new(account_rewards, pivot_header.hash()),
+                    db_batch,
                 )
             }
         }
@@ -1294,20 +1331,16 @@ impl ConsensusExecutionHandler {
     fn notify_txpool(
         &self, commit_result: &StateCommitResult, epoch_hash: &H256,
     ) {
-        // FIXME: We may want to propagate the error up.
+        // Skip per-epoch txpool state rebuilds and notifications during
+        // catch-up; `ConsensusGraph::enter_normal_phase()` syncs txpool once
+        // the node reaches the tip.
+        if !self.tx_pool.ready_for_mining() {
+            return;
+        }
 
-        let accounts_for_txpool = commit_result.accounts_for_txpool.clone();
-        {
-            debug!("Notify epoch[{}]", epoch_hash);
-
-            // TODO: use channel to deliver the message.
-            let txpool_clone = self.tx_pool.clone();
-            std::thread::Builder::new()
-                .name("txpool_update_state".into())
-                .spawn(move || {
-                    txpool_clone.notify_modified_accounts(accounts_for_txpool);
-                })
-                .expect("can not notify tx pool to start state");
+        debug!("Notify epoch[{}]", epoch_hash);
+        if let Some(ref sender) = *self.txpool_notify_sender.lock() {
+            let _ = sender.send(commit_result.accounts_for_txpool.clone());
         }
 
         self.tx_pool
@@ -1332,6 +1365,7 @@ impl ConsensusExecutionHandler {
         &self, state: &mut State, reward_info: &RewardExecutionInfo,
         epoch_later: &H256, on_local_pivot: bool,
         mut debug_record: Option<&mut ComputeEpochDebugRecord>, spec: Spec,
+        db_batch: &mut EpochDbBatch,
     ) {
         /// (Fee, SetOfPackingBlockHash)
         struct TxExecutionInfo(U256, BTreeSet<H256>);
@@ -1591,7 +1625,7 @@ impl ConsensusExecutionHandler {
                 ));
             }
             if on_local_pivot {
-                self.data_man.insert_block_reward_result(
+                self.data_man.insert_block_reward_result_batched(
                     block_hash,
                     epoch_later,
                     BlockRewardResult {
@@ -1600,6 +1634,7 @@ impl ConsensusExecutionHandler {
                         base_reward,
                     },
                     true,
+                    db_batch,
                 );
                 self.data_man
                     .receipts_retain_epoch(&block_hash, &reward_epoch_hash);
@@ -1656,6 +1691,7 @@ impl ConsensusExecutionHandler {
             start_block_number,
             false,
             /* virtual_call */ None,
+            None,
         )
     }
 
@@ -1792,6 +1828,7 @@ impl ConsensusExecutionHandler {
             start_block_number,
             false,
             Some(virtual_call),
+            None,
         )?;
 
         Ok(answer)

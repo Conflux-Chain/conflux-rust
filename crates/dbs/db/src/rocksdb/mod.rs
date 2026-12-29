@@ -31,6 +31,21 @@ impl SystemDB {
     pub fn key_value(&self) -> &Arc<Database> { &self.key_value }
 
     pub fn new(kvdb: Arc<Database>) -> Self { Self { key_value: kvdb } }
+
+    /// Write a batch of `(col, key, value)` puts in a single RocksDB
+    /// `WriteBatch`.
+    pub fn write_puts(
+        &self, ops: Vec<(u32, Vec<u8>, Vec<u8>)>,
+    ) -> io::Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.key_value.transaction();
+        for (col, key, value) in ops {
+            tx.put(col, &key, &value);
+        }
+        self.key_value.write(tx)
+    }
 }
 
 /// db compaction profile

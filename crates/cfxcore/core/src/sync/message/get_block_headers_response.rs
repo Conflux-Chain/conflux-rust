@@ -21,6 +21,7 @@ use cfx_types::H256;
 use metrics::MeterTimer;
 use network::node_table::NodeId;
 use primitives::BlockHeader;
+use rayon::prelude::*;
 use rlp_derive::{RlpDecodable, RlpEncodable};
 use std::{
     collections::HashSet,
@@ -49,9 +50,9 @@ impl Handleable for GetBlockHeadersResponse {
         if ctx.io.is_peer_self(&ctx.node_id) {
             let requested = self.headers.iter().map(|h| h.hash()).collect();
 
-            self.handle_block_headers(
+            Self::handle_block_headers(
                 ctx,
-                &self.headers,
+                self.headers,
                 requested,
                 None,
                 None,
@@ -109,9 +110,9 @@ impl Handleable for GetBlockHeadersResponse {
 
         // re-request headers requested but not received
         let requested: HashSet<H256> = req.hashes.iter().cloned().collect();
-        self.handle_block_headers(
+        Self::handle_block_headers(
             ctx,
-            &self.headers,
+            self.headers,
             requested,
             chosen_peer,
             delay,
@@ -124,10 +125,26 @@ impl Handleable for GetBlockHeadersResponse {
 impl GetBlockHeadersResponse {
     // FIXME Remove recursive call if block headers exist db
     fn handle_block_headers(
-        &self, ctx: &Context, block_headers: &Vec<BlockHeader>,
+        ctx: &Context, mut block_headers: Vec<BlockHeader>,
         requested: HashSet<H256>, chosen_peer: Option<NodeId>,
         delay: Option<Duration>,
     ) -> Result<(), Error> {
+        // Pre-verify PoW in parallel across cores before touching
+        // `phase_manager_lock` or `sync_graph.inner.write()`. Errors are
+        // ignored here so `insert_block_header` handles invalid headers with
+        // identical consensus semantics.
+        if !ctx.manager.graph.is_consortium() && block_headers.len() >= 2 {
+            let verification_config = &ctx.manager.graph.verification_config;
+            let pow = &ctx.manager.graph.pow;
+            let graph = &ctx.manager.graph;
+            block_headers.par_iter_mut().for_each(|header| {
+                let hash = header.hash();
+                if !graph.contains_block_header(&hash) {
+                    let _ = verification_config.verify_header_params(pow, header);
+                }
+            });
+        }
+
         // This stores the block hashes for blocks without block body.
         let mut hashes = Vec::new();
         let mut dependent_hashes_bounded = HashSet::new();
@@ -141,7 +158,7 @@ impl GetBlockHeadersResponse {
             .unwrap()
             .as_secs();
         let mut has_invalid_header = false;
-        for header in block_headers {
+        for mut header in block_headers {
             let hash = header.hash();
             returned_headers.insert(hash);
             if ctx.manager.graph.contains_block_header(&hash) {
@@ -200,7 +217,7 @@ impl GetBlockHeadersResponse {
                     return Ok(());
                 }
                 ctx.manager.graph.insert_block_header(
-                    &mut header.clone(),
+                    &mut header,
                     true,  /* need_to_verify */
                     false, /* bench_mode */
                     ctx.manager.insert_header_to_consensus(),

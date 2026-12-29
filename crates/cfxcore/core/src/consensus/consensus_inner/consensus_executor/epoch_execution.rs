@@ -14,7 +14,7 @@ use primitives::{
 };
 
 use crate::{
-    block_data_manager::BlockDataManager,
+    block_data_manager::{db_manager::EpochDbBatch, BlockDataManager},
     consensus::consensus_inner::consensus_executor::GOOD_TPS_METER,
 };
 use cfx_execute_helper::{
@@ -49,6 +49,7 @@ impl ConsensusExecutionHandler {
         &self, state: &mut State, epoch_blocks: &Vec<Arc<Block>>,
         start_block_number: u64, on_local_pivot: bool,
         virtual_call: Option<VirtualCall<'a>>,
+        mut db_batch: Option<&mut EpochDbBatch>,
     ) -> DbResult<Vec<Arc<BlockReceipts>>> {
         self.prefetch_storage_for_execution(state, epoch_blocks);
 
@@ -90,6 +91,7 @@ impl ConsensusExecutionHandler {
                 &block_context,
                 state,
                 &mut epoch_recorder,
+                db_batch.as_deref_mut(),
             )?;
         }
 
@@ -277,6 +279,7 @@ impl ConsensusExecutionHandler {
     fn process_block_transactions(
         &self, block_context: &BlockProcessContext, state: &mut State,
         epoch_recorder: &mut EpochProcessRecorder,
+        mut db_batch: Option<&mut EpochDbBatch>,
     ) -> DbResult<()> {
         let BlockProcessContext {
             epoch_context: &EpochProcessContext { on_local_pivot, .. },
@@ -313,6 +316,7 @@ impl ConsensusExecutionHandler {
                 &mut env,
                 on_local_pivot,
                 &mut block_recorder,
+                db_batch.as_deref_mut(),
             )?;
         }
 
@@ -321,6 +325,7 @@ impl ConsensusExecutionHandler {
             epoch_recorder,
             block_context,
             secondary_reward,
+            db_batch,
         );
 
         Ok(())
@@ -330,6 +335,7 @@ impl ConsensusExecutionHandler {
         &self, idx: usize, transaction: &Arc<SignedTransaction>,
         block_context: &BlockProcessContext, state: &mut State, env: &mut Env,
         on_local_pivot: bool, recorder: &mut BlockProcessRecorder,
+        mut db_batch: Option<&mut EpochDbBatch>,
     ) -> DbResult<()> {
         let rpc_index = recorder.tx_idx[transaction.space()];
 
@@ -390,15 +396,18 @@ impl ConsensusExecutionHandler {
         );
         let hash = transaction.hash();
 
-        self.data_man.insert_transaction_index(
-            &hash,
-            &TransactionIndex {
-                block_hash: block.hash(),
-                real_index: idx,
-                is_phantom: false,
-                rpc_index: Some(rpc_index),
-            },
-        );
+        let tx_index = TransactionIndex {
+            block_hash: block.hash(),
+            real_index: idx,
+            is_phantom: false,
+            rpc_index: Some(rpc_index),
+        };
+        if let Some(batch) = db_batch.as_deref_mut() {
+            self.data_man
+                .insert_transaction_index_batched(&hash, &tx_index, batch);
+        } else {
+            self.data_man.insert_transaction_index(&hash, &tx_index);
+        }
 
         // persist tx index for phantom transactions.
         // note: in some cases, pivot chain reorgs will result in
@@ -410,15 +419,20 @@ impl ConsensusExecutionHandler {
         let evm_tx_index = &mut recorder.tx_idx[Space::Ethereum];
 
         for ptx in phantom_txs {
-            self.data_man.insert_transaction_index(
-                &ptx.into_eip155(evm_chain_id).hash(),
-                &TransactionIndex {
-                    block_hash: block.hash(),
-                    real_index: idx,
-                    is_phantom: true,
-                    rpc_index: Some(*evm_tx_index),
-                },
-            );
+            let ptx_hash = ptx.into_eip155(evm_chain_id).hash();
+            let ptx_index = TransactionIndex {
+                block_hash: block.hash(),
+                real_index: idx,
+                is_phantom: true,
+                rpc_index: Some(*evm_tx_index),
+            };
+            if let Some(batch) = db_batch.as_deref_mut() {
+                self.data_man
+                    .insert_transaction_index_batched(&ptx_hash, &ptx_index, batch);
+            } else {
+                self.data_man
+                    .insert_transaction_index(&ptx_hash, &ptx_index);
+            }
 
             *evm_tx_index += 1;
         }
@@ -679,6 +693,7 @@ impl BlockProcessRecorder {
         self, data_man: &BlockDataManager,
         epoch_recorder: &mut EpochProcessRecorder,
         block_context: &BlockProcessContext, secondary_reward: U256,
+        mut db_batch: Option<&mut EpochDbBatch>,
     ) {
         let BlockProcessContext {
             epoch_context:
@@ -718,19 +733,39 @@ impl BlockProcessRecorder {
             cfx_internal_common::sync_profiler::Stage::ExecBlockResultDb,
         );
         if executive_trace {
-            data_man.insert_block_traces(
+            if let Some(batch) = db_batch.as_deref_mut() {
+                data_man.insert_block_traces_batched(
+                    block.hash(),
+                    self.traces.into(),
+                    pivot_block.hash(),
+                    on_local_pivot,
+                    batch,
+                );
+            } else {
+                data_man.insert_block_traces(
+                    block.hash(),
+                    self.traces.into(),
+                    pivot_block.hash(),
+                    on_local_pivot,
+                );
+            }
+        }
+
+        if let Some(batch) = db_batch {
+            data_man.insert_block_execution_result_batched(
                 block.hash(),
-                self.traces.into(),
                 pivot_block.hash(),
+                block_receipts.clone(),
+                on_local_pivot,
+                batch,
+            );
+        } else {
+            data_man.insert_block_execution_result(
+                block.hash(),
+                pivot_block.hash(),
+                block_receipts.clone(),
                 on_local_pivot,
             );
         }
-
-        data_man.insert_block_execution_result(
-            block.hash(),
-            pivot_block.hash(),
-            block_receipts.clone(),
-            on_local_pivot,
-        );
     }
 }

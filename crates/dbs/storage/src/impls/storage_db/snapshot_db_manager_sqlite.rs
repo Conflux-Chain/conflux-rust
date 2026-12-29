@@ -7,6 +7,11 @@ pub struct SnapshotDbManagerSqlite {
     // FIXME: add an command line option to assert that this method made
     // successfully cow_copy and print error messages if it fails.
     force_cow: bool,
+    // Keep the most recently opened readonly snapshot alive so catch-up
+    // epochs don't close and reopen SQLite on every commit when txpool isn't
+    // pinning `best_executed_state`. Declared before `already_open_snapshots`
+    // and `open_snapshot_semaphore` so it drops first on teardown.
+    pinned_readonly_snapshot: RwLock<Option<(PathBuf, Arc<SnapshotKvDbSqlite>)>>,
     already_open_snapshots: AlreadyOpenSnapshots<SnapshotKvDbSqlite>,
     /// Set a limit on the number of open snapshots. When the limit is reached,
     /// consensus initiated open should wait, other non-critical opens such as
@@ -134,6 +139,7 @@ impl SnapshotDbManagerSqlite {
         Ok(Self {
             snapshot_path,
             force_cow: false,
+            pinned_readonly_snapshot: RwLock::new(None),
             already_open_snapshots: Default::default(),
             open_snapshot_semaphore: Arc::new(Semaphore::new(
                 max_open_snapshots as usize,
@@ -263,9 +269,47 @@ impl SnapshotDbManagerSqlite {
         }
     }
 
+    fn unpin_readonly_snapshot_if<F: FnOnce(&Path) -> bool>(&self, pred: F) {
+        let dropped = {
+            let mut guard = self.pinned_readonly_snapshot.write();
+            if guard.as_ref().map_or(false, |(p, _)| pred(p.as_path())) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        drop(dropped);
+    }
+
+    fn pin_readonly_snapshot(
+        &self, snapshot_path: &Path, snapshot_db: &Arc<SnapshotKvDbSqlite>,
+    ) {
+        if self.max_open_snapshots > 1 {
+            let need_pin = self
+                .pinned_readonly_snapshot
+                .read()
+                .as_ref()
+                .map_or(true, |(p, _)| p.as_path() != snapshot_path);
+            if need_pin {
+                let old = self
+                    .pinned_readonly_snapshot
+                    .write()
+                    .replace((snapshot_path.to_path_buf(), snapshot_db.clone()));
+                drop(old);
+            }
+        }
+    }
+
     fn open_kv_snapshot_readonly(
         &self, snapshot_path: PathBuf, try_open: bool,
     ) -> Result<Option<Arc<SnapshotKvDbSqlite>>> {
+        if let Some((pinned_path, pinned_db)) =
+            self.pinned_readonly_snapshot.read().as_ref()
+        {
+            if *pinned_path == snapshot_path {
+                return Ok(Some(pinned_db.clone()));
+            }
+        }
         if let Some(already_open) =
             self.already_open_snapshots.read().get(&snapshot_path)
         {
@@ -278,6 +322,10 @@ impl SnapshotDbManagerSqlite {
                     match Weak::upgrade(open_shared_weak) {
                         None => {}
                         Some(already_open) => {
+                            self.pin_readonly_snapshot(
+                                snapshot_path.as_path(),
+                                &already_open,
+                            );
                             return Ok(Some(already_open));
                         }
                     }
@@ -286,6 +334,9 @@ impl SnapshotDbManagerSqlite {
         }
         let file_exists = snapshot_path.exists();
         if file_exists {
+            // Release any different pinned snapshot before acquiring the
+            // semaphore so even `max_open_snapshots == 1` cannot deadlock.
+            self.unpin_readonly_snapshot_if(|p| p != snapshot_path.as_path());
             let semaphore_permit = if try_open {
                 self.open_snapshot_semaphore
                     .try_acquire()
@@ -325,6 +376,10 @@ impl SnapshotDbManagerSqlite {
                                 continue;
                             }
                             Some(already_open) => {
+                                self.pin_readonly_snapshot(
+                                    snapshot_path.as_path(),
+                                    &already_open,
+                                );
                                 return Ok(Some(already_open));
                             }
                         }
@@ -341,9 +396,10 @@ impl SnapshotDbManagerSqlite {
 
             semaphore_permit.forget();
             self.already_open_snapshots.write().insert(
-                snapshot_path.into(),
+                snapshot_path.clone().into(),
                 Some(Arc::downgrade(&snapshot_db)),
             );
+            self.pin_readonly_snapshot(snapshot_path.as_path(), &snapshot_db);
 
             return Ok(Some(snapshot_db));
         } else {
@@ -403,6 +459,9 @@ impl SnapshotDbManagerSqlite {
     fn open_kv_snapshot_write(
         &self, snapshot_path: PathBuf, create: bool, new_epoch_height: u64,
     ) -> Result<SnapshotKvDbSqlite> {
+        self.unpin_readonly_snapshot_if(|p| {
+            p == snapshot_path.as_path() || self.max_open_snapshots <= 2
+        });
         if self
             .already_open_snapshots
             .read()
@@ -1298,6 +1357,7 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
     fn destroy_snapshot(&self, snapshot_epoch_id: &EpochId) -> Result<()> {
         debug!("destroy snapshot {:?}", snapshot_epoch_id);
         let path = self.get_snapshot_db_path(snapshot_epoch_id);
+        self.unpin_readonly_snapshot_if(|p| p == path.as_path());
         let maybe_snapshot = loop {
             match self.already_open_snapshots.read().get(&path) {
                 Some(Some(snapshot)) => {

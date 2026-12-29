@@ -79,8 +79,33 @@ fn sqlite_db_table(table: DBTable) -> String {
     .into()
 }
 
+/// Collects DB puts belonging to a single executed epoch so they can be
+/// committed in one RocksDB `WriteBatch` instead of one synchronous write per
+/// transaction / block / reward / commitment.
+#[derive(Default)]
+pub struct EpochDbBatch {
+    ops: Vec<(DBTable, Vec<u8>, Vec<u8>)>,
+}
+
+impl EpochDbBatch {
+    pub fn new() -> Self { Self { ops: Vec::new() } }
+
+    pub fn is_empty(&self) -> bool { self.ops.is_empty() }
+
+    fn push_raw(&mut self, table: DBTable, key: Vec<u8>, value: Vec<u8>) {
+        self.ops.push((table, key, value));
+    }
+
+    fn push_encodable<V: DatabaseEncodable>(
+        &mut self, table: DBTable, key: Vec<u8>, value: &V,
+    ) {
+        self.push_raw(table, key, value.db_encode());
+    }
+}
+
 pub struct DBManager {
     table_db: HashMap<DBTable, Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>>,
+    system_db: Option<Arc<SystemDB>>,
     pow: Arc<PowComputer>,
 }
 
@@ -98,7 +123,11 @@ impl DBManager {
                     as Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>,
             );
         }
-        Self { table_db, pow }
+        Self {
+            table_db,
+            system_db: Some(db),
+            pow,
+        }
     }
 }
 
@@ -131,7 +160,11 @@ impl DBManager {
                     as Box<dyn KeyValueDbTrait<ValueType = Box<[u8]>>>,
             );
         }
-        Self { table_db, pow }
+        Self {
+            table_db,
+            system_db: None,
+            pow,
+        }
     }
 }
 
@@ -278,6 +311,16 @@ impl DBManager {
             DBTable::Blocks,
             &block_body_key(&block.hash()),
             block.encode_body_with_tx_public(),
+        )
+    }
+
+    pub fn insert_block_body_bytes_to_db(
+        &self, block_hash: &H256, encoded_body: Vec<u8>,
+    ) {
+        self.insert_to_db(
+            DBTable::Blocks,
+            &block_body_key(block_hash),
+            encoded_body,
         )
     }
 
@@ -503,6 +546,99 @@ impl DBManager {
             DBTable::RewardByPosEpoch,
             &pos_epoch.to_be_bytes(),
         )
+    }
+
+    pub fn batch_insert_hash_by_block_number(
+        &self, batch: &mut EpochDbBatch, block_number: u64, hash: &H256,
+    ) {
+        batch.push_encodable(
+            DBTable::HashByBlockNumber,
+            block_number.to_be_bytes().to_vec(),
+            hash,
+        );
+    }
+
+    pub fn batch_insert_transaction_index(
+        &self, batch: &mut EpochDbBatch, hash: &H256, value: &TransactionIndex,
+    ) {
+        batch.push_encodable(
+            DBTable::Transactions,
+            hash.as_bytes().to_vec(),
+            value,
+        );
+    }
+
+    pub fn batch_insert_block_traces(
+        &self, batch: &mut EpochDbBatch, block_hash: &H256,
+        block_traces: &BlockTracesWithEpoch,
+    ) {
+        batch.push_encodable(
+            DBTable::BlockTraces,
+            block_hash.as_bytes().to_vec(),
+            block_traces,
+        );
+    }
+
+    pub fn batch_insert_block_execution_result(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        value: &BlockExecutionResultWithEpoch,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            block_execution_result_key(hash),
+            value,
+        );
+    }
+
+    pub fn batch_insert_block_reward_result(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        value: &DataVersionTuple<H256, BlockRewardResult>,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            block_reward_result_key(hash),
+            value,
+        );
+    }
+
+    pub fn batch_insert_pos_reward(
+        &self, batch: &mut EpochDbBatch, pos_epoch: u64,
+        pos_reward: &PosRewardInfo,
+    ) {
+        batch.push_encodable(
+            DBTable::RewardByPosEpoch,
+            pos_epoch.to_be_bytes().to_vec(),
+            pos_reward,
+        );
+    }
+
+    pub fn batch_insert_epoch_execution_commitment(
+        &self, batch: &mut EpochDbBatch, hash: &H256,
+        ctx: &EpochExecutionCommitment,
+    ) {
+        batch.push_encodable(
+            DBTable::Blocks,
+            epoch_consensus_epoch_execution_commitment_key(hash),
+            ctx,
+        );
+    }
+
+    pub fn flush_epoch_batch(&self, batch: EpochDbBatch) {
+        if batch.ops.is_empty() {
+            return;
+        }
+        if let Some(ref db) = self.system_db {
+            let col_ops = batch
+                .ops
+                .into_iter()
+                .map(|(table, key, value)| (rocks_db_col(table), key, value))
+                .collect();
+            db.write_puts(col_ops).expect("db batch insertion failure");
+        } else {
+            for (table, key, value) in batch.ops {
+                self.insert_to_db(table, &key, value);
+            }
+        }
     }
 
     /// The functions below are private utils used by the DBManager to access

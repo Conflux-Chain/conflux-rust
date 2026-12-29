@@ -641,7 +641,11 @@ fn main() {
     let exec_timeout = Duration::from_secs(120);
     while !data_man.epoch_executed(&target_last_hash) {
         if exec_wait_start.elapsed() > exec_timeout {
+            drop(sync);
+            drop(consensus);
+            drop(data_man);
             storage_manager.get_storage_manager().graceful_shutdown();
+            drop(storage_manager);
             if !args.keep_db {
                 let _ = fs::remove_dir_all(&db_dir);
             }
@@ -709,7 +713,11 @@ fn main() {
         )
     );
 
+    drop(sync);
+    drop(consensus);
+    drop(data_man);
     storage_manager.get_storage_manager().graceful_shutdown();
+    drop(storage_manager);
     if !args.keep_db {
         let _ = fs::remove_dir_all(&db_dir);
     }

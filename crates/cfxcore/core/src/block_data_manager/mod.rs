@@ -36,7 +36,8 @@ pub mod db_manager;
 pub mod tx_data_manager;
 use crate::{
     block_data_manager::{
-        db_manager::DBManager, tx_data_manager::TransactionDataManager,
+        db_manager::{DBManager, EpochDbBatch},
+        tx_data_manager::TransactionDataManager,
     },
     consensus::pos_handler::PosVerifier,
 };
@@ -407,6 +408,16 @@ impl BlockDataManager {
         self.blocks.write().insert(hash, block);
     }
 
+    pub fn insert_block_body_encoded(
+        &self, hash: H256, block: Arc<Block>, encoded_body: Option<Vec<u8>>,
+    ) {
+        if let Some(bytes) = encoded_body {
+            self.db_manager.insert_block_body_bytes_to_db(&hash, bytes);
+        }
+        self.cache_man.lock().note_used(CacheId::Block(hash));
+        self.blocks.write().insert(hash, block);
+    }
+
     /// remove block body in memory cache and db
     pub fn remove_block_body(&self, hash: &H256, remove_db: bool) {
         if remove_db {
@@ -554,6 +565,23 @@ impl BlockDataManager {
             persistent,
         );
         trace! {"insert_block_traces ends pivot={:?}", pivot_hash};
+    }
+
+    pub fn insert_block_traces_batched(
+        &self, hash: H256, trace: BlockExecTraces, pivot_hash: H256,
+        persistent: bool, batch: &mut EpochDbBatch,
+    ) {
+        let result = DataVersionTuple(pivot_hash, trace);
+        if persistent {
+            self.db_manager
+                .batch_insert_block_traces(batch, &hash, &result);
+        }
+        self.block_traces
+            .write()
+            .entry(hash)
+            .or_insert(BlockDataWithMultiVersion::default())
+            .insert_current_data(&pivot_hash, result.1);
+        self.cache_man.lock().note_used(CacheId::BlockTraces(hash));
     }
 
     /// remove block traces in memory cache and db
@@ -709,6 +737,37 @@ impl BlockDataManager {
         trace! {"insert_block_traces end pivot={:?}", epoch};
     }
 
+    pub fn insert_block_execution_result_batched(
+        &self, hash: H256, epoch: H256, block_receipts: Arc<BlockReceipts>,
+        persistent: bool, batch: &mut EpochDbBatch,
+    ) {
+        let bloom =
+            block_receipts
+                .receipts
+                .iter()
+                .fold(Bloom::zero(), |mut b, r| {
+                    b.accrue_bloom(&r.log_bloom);
+                    b
+                });
+        let result = DataVersionTuple(
+            epoch,
+            BlockExecutionResult {
+                block_receipts,
+                bloom,
+            },
+        );
+        if persistent {
+            self.db_manager
+                .batch_insert_block_execution_result(batch, &hash, &result);
+        }
+        self.block_receipts
+            .write()
+            .entry(hash)
+            .or_insert(BlockDataWithMultiVersion::default())
+            .insert_current_data(&epoch, result.1);
+        self.cache_man.lock().note_used(CacheId::BlockReceipts(hash));
+    }
+
     pub fn insert_block_reward_result(
         &self, hash: H256, epoch: &H256, block_reward: BlockRewardResult,
         persistent: bool,
@@ -725,6 +784,23 @@ impl BlockDataManager {
             CacheId::BlockRewards(hash),
             persistent,
         );
+    }
+
+    pub fn insert_block_reward_result_batched(
+        &self, hash: H256, epoch: &H256, block_reward: BlockRewardResult,
+        persistent: bool, batch: &mut EpochDbBatch,
+    ) {
+        let result = DataVersionTuple(*epoch, block_reward);
+        if persistent {
+            self.db_manager
+                .batch_insert_block_reward_result(batch, &hash, &result);
+        }
+        self.block_rewards
+            .write()
+            .entry(hash)
+            .or_insert(BlockDataWithMultiVersion::default())
+            .insert_current_data(epoch, result.1);
+        self.cache_man.lock().note_used(CacheId::BlockRewards(hash));
     }
 
     pub fn block_reward_result_by_hash_with_epoch(
@@ -826,6 +902,32 @@ impl BlockDataManager {
         }
     }
 
+    pub fn insert_transaction_index_batched(
+        &self, hash: &H256, tx_index: &TransactionIndex,
+        batch: &mut EpochDbBatch,
+    ) {
+        if self.config.persist_tx_index {
+            self.transaction_indices
+                .write()
+                .entry(*hash)
+                .and_modify(|v| {
+                    *v = tx_index.clone();
+                    self.cache_man
+                        .lock()
+                        .note_used(CacheId::TransactionAddress(*hash));
+                });
+            self.db_manager
+                .batch_insert_transaction_index(batch, hash, tx_index);
+        } else {
+            self.transaction_indices
+                .write()
+                .insert(hash.clone(), tx_index.clone());
+            self.cache_man
+                .lock()
+                .note_used(CacheId::TransactionAddress(*hash));
+        }
+    }
+
     pub fn insert_hash_by_block_number(
         &self, block_number: u64, block_hash: &H256,
     ) {
@@ -843,6 +945,31 @@ impl BlockDataManager {
                 .insert_hash_by_block_number_to_db(block_number, block_hash);
         } else {
             // If not persisted, we will just hold it temporarily in memory
+            self.hash_by_block_number
+                .write()
+                .insert(block_number, *block_hash);
+            self.cache_man
+                .lock()
+                .note_used(CacheId::HashByBlockNumber(block_number));
+        }
+    }
+
+    pub fn insert_hash_by_block_number_batched(
+        &self, block_number: u64, block_hash: &H256, batch: &mut EpochDbBatch,
+    ) {
+        if self.config.persist_block_number_index {
+            self.hash_by_block_number
+                .write()
+                .entry(block_number)
+                .and_modify(|v| {
+                    *v = block_hash.clone();
+                    self.cache_man
+                        .lock()
+                        .note_used(CacheId::HashByBlockNumber(block_number));
+                });
+            self.db_manager
+                .batch_insert_hash_by_block_number(batch, block_number, block_hash);
+        } else {
             self.hash_by_block_number
                 .write()
                 .insert(block_number, *block_hash);
@@ -1190,6 +1317,14 @@ impl BlockDataManager {
         &self, pos_epoch: u64, pos_reward: &PosRewardInfo,
     ) {
         self.db_manager.insert_pos_reward(pos_epoch, pos_reward)
+    }
+
+    pub fn insert_pos_reward_batched(
+        &self, pos_epoch: u64, pos_reward: &PosRewardInfo,
+        batch: &mut EpochDbBatch,
+    ) {
+        self.db_manager
+            .batch_insert_pos_reward(batch, pos_epoch, pos_reward);
     }
 
     pub fn pos_reward_by_pos_epoch(
@@ -1598,8 +1733,35 @@ impl BlockDataManager {
             .recover_unsigned_tx_with_order(transactions)
     }
 
+    pub fn insert_epoch_execution_commitment_batched(
+        &self, block_hash: H256,
+        state_root_with_aux_info: StateRootWithAuxInfo, receipts_root: H256,
+        logs_bloom_hash: H256, batch: &mut EpochDbBatch,
+    ) {
+        let commitment = EpochExecutionCommitment {
+            state_root_with_aux_info,
+            receipts_root,
+            logs_bloom_hash,
+        };
+        self.db_manager
+            .batch_insert_epoch_execution_commitment(batch, &block_hash, &commitment);
+        self.epoch_execution_commitments
+            .write()
+            .insert(block_hash, commitment);
+    }
+
+    pub fn flush_epoch_db_batch(&self, batch: EpochDbBatch) {
+        self.db_manager.flush_epoch_batch(batch);
+    }
+
     pub fn recover_block(&self, block: &mut Block) -> Result<(), DecoderError> {
         self.tx_data_manager.recover_block(block)
+    }
+
+    pub fn recover_blocks_batch(
+        &self, blocks: &mut [Block],
+    ) -> Vec<Result<(), DecoderError>> {
+        self.tx_data_manager.recover_blocks_batch(blocks)
     }
 
     pub fn recover_unsigned_tx_with_order(

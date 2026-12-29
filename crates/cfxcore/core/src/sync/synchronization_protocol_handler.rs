@@ -92,8 +92,8 @@ const EPOCH_SYNC_MAX_RETRY_COUNT: u64 = 20;
 /// If not future epochs can be requested because of `EPOCH_SYNC_MAX_GAP`,
 /// after waiting this timeout we'll request from `best_epoch` again.
 const EPOCH_SYNC_RESTART_TIMEOUT_S: u64 = 60 * 10;
-const EPOCH_SYNC_MAX_INFLIGHT: u64 = 300;
-const EPOCH_SYNC_BATCH_SIZE: u64 = 30;
+const EPOCH_SYNC_MAX_INFLIGHT: u64 = 1200;
+const EPOCH_SYNC_BATCH_SIZE: u64 = 128;
 /// Log a phase update that keeps `phase_manager_lock` longer than this.
 const SLOW_PHASE_UPDATE_LOG_THRESHOLD: Duration = Duration::from_secs(5);
 
@@ -1051,7 +1051,9 @@ impl SynchronizationProtocolHandler {
         let mut need_to_relay = Vec::new();
         let mut received_blocks = HashSet::new();
         let mut dependent_hashes = HashSet::new();
-        for mut block in task.blocks {
+        let mut batch_blocks = Vec::with_capacity(task.blocks.len());
+        let mut candidate_meta = Vec::with_capacity(task.blocks.len());
+        for block in task.blocks {
             let hash = block.hash();
             if self.graph.contains_block(&hash) {
                 // A block might be loaded from db and sent to the local queue
@@ -1074,7 +1076,19 @@ impl SynchronizationProtocolHandler {
                 // backoff.
                 continue;
             }
-            if let Err(e) = self.graph.data_man.recover_block(&mut block) {
+            candidate_meta.push((hash, known_header));
+            batch_blocks.push(block);
+        }
+
+        let recover_results =
+            self.graph.data_man.recover_blocks_batch(&mut batch_blocks);
+
+        for (((hash, known_header), mut block), recover_res) in candidate_meta
+            .into_iter()
+            .zip(batch_blocks.into_iter())
+            .zip(recover_results.into_iter())
+        {
+            if let Err(e) = recover_res {
                 warn!("Recover block {:?} with error {:?}", hash, e);
                 continue;
             }
