@@ -107,7 +107,7 @@ impl ConsensusInnerConfig {
     }
 }
 
-#[derive(Copy, Clone, DeriveMallocSizeOf)]
+#[derive(Copy, Clone, Debug, DeriveMallocSizeOf)]
 pub struct StateBlameInfo {
     pub blame: u32,
     pub state_vec_root: H256,

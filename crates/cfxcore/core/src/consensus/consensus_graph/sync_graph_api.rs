@@ -171,6 +171,11 @@ impl ConsensusGraph {
     }
 
     // FIXME store this in BlockDataManager
+    /// Return the number of epoch execution tasks currently queued or running.
+    pub fn pending_execution_epoch_count(&self) -> usize {
+        self.executor.pending_epoch_count()
+    }
+
     /// Return the sequence number of the current era genesis hash.
     pub fn current_era_genesis_seq_num(&self) -> u64 {
         self.inner.read_recursive().current_era_genesis_seq_num()

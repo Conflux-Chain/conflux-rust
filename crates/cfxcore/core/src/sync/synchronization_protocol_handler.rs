@@ -1906,6 +1906,7 @@ impl SynchronizationProtocolHandler {
 
     pub fn is_block_queue_full(&self) -> bool {
         self.recover_public_queue.is_full()
+            || self.graph.consensus.pending_execution_epoch_count() >= 1024
     }
 }
 

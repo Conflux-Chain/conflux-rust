@@ -30,7 +30,10 @@ use std::{
     cmp::{max, min},
     collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     slice::Iter,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     time::Instant,
 };
 
@@ -53,6 +56,9 @@ pub struct ConsensusNewBlockHandler {
     node_type: NodeType,
 
     pivot_hint: Option<Arc<PivotHint>>,
+
+    /// Counter used to throttle `persist_terminals` DB writes during catch-up.
+    terminals_persist_counter: AtomicU64,
 }
 
 /// ConsensusNewBlockHandler contains all sub-routines for handling new arriving
@@ -81,6 +87,7 @@ impl ConsensusNewBlockHandler {
             blame_verifier,
             node_type,
             pivot_hint,
+            terminals_persist_counter: AtomicU64::new(0),
         }
     }
 
@@ -1480,6 +1487,8 @@ impl ConsensusNewBlockHandler {
         // value will become obsolete
         let old_pivot_chain_height =
             inner.pivot_index_to_height(old_pivot_chain_len);
+        let prev_stable_height = inner.cur_era_stable_height;
+        let prev_genesis_height = inner.cur_era_genesis_height;
 
         if inner.best_epoch_number() > inner.cur_era_stable_height
             && inner.arena
@@ -1713,20 +1722,32 @@ impl ConsensusNewBlockHandler {
                     inner.get_pivot_block_arena_index(state_at);
                 let reward_execution_info = self
                     .executor
-                    .get_reward_execution_info(inner, epoch_arena_index);
-                self.executor.enqueue_epoch(EpochExecutionTask::new(
-                    epoch_arena_index,
-                    inner,
-                    reward_execution_info,
-                    true,  /* on_local_pivot */
-                    false, /* force_recompute */
-                ));
+                    .get_reward_execution_info_deferred(
+                        inner,
+                        epoch_arena_index,
+                    );
+                self.executor.enqueue_epoch(
+                    EpochExecutionTask::new_with_reward_info(
+                        epoch_arena_index,
+                        inner,
+                        reward_execution_info,
+                        true,  /* on_local_pivot */
+                        false, /* force_recompute */
+                    ),
+                );
 
                 state_at += 1;
             }
         }
 
-        self.persist_terminals(inner);
+        let era_moved = inner.cur_era_stable_height != prev_stable_height
+            || inner.cur_era_genesis_height != prev_genesis_height;
+        if self.txpool.ready_for_mining()
+            || era_moved
+            || self.terminals_persist_counter.fetch_add(1, Relaxed) % 64 == 0
+        {
+            self.persist_terminals(inner);
+        }
         debug!(
             "Finish activating block in ConsensusGraph: index={:?} hash={:?} cur_era_stable_height={} cur_era_genesis_height={}",
             me, inner.arena[me].hash, inner.cur_era_stable_height, inner.cur_era_genesis_height

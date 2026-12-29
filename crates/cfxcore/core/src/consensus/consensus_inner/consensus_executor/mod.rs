@@ -6,11 +6,11 @@ mod epoch_execution;
 
 use core::convert::TryFrom;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     convert::From,
     fmt::{Debug, Formatter},
     sync::{
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc::{channel, RecvError, Sender, TryRecvError},
         Arc,
     },
@@ -120,6 +120,47 @@ impl Debug for RewardExecutionInfo {
 }
 
 #[derive(Debug)]
+pub struct PendingStateValidEntry {
+    pub block_hash: H256,
+    pub parent_hash: H256,
+    pub deferred_state_hash: H256,
+}
+
+#[derive(Debug)]
+pub enum DeferredBlockRewardVote {
+    Decided {
+        no_reward: bool,
+    },
+    Pivot {
+        pivot_hash: H256,
+    },
+    NonPivot {
+        valid_ancestor_hash: Option<H256>,
+        invalid_ancestor_hashes: Vec<H256>,
+    },
+}
+
+#[derive(Debug)]
+pub struct DeferredRewardExecutionInfo {
+    pub past_block_count: u64,
+    pub epoch_blocks: Vec<Arc<Block>>,
+    pub epoch_block_anticone_difficulties: Vec<U512>,
+    pub anchor_hash: H256,
+    /// `Some((valid, blame_info))` when anchored in `ConsensusGraphInner`;
+    /// `None` when anchored in `ConsensusExecutionHandler`'s cache from an
+    /// earlier enqueued task.
+    pub anchor_state_valid: Option<(bool, Option<StateBlameInfo>)>,
+    pub pending_state_valid_chain: Vec<PendingStateValidEntry>,
+    pub block_votes: Vec<DeferredBlockRewardVote>,
+}
+
+#[derive(Debug)]
+pub enum EpochRewardInfo {
+    Ready(RewardExecutionInfo),
+    Deferred(DeferredRewardExecutionInfo),
+}
+
+#[derive(Debug)]
 enum ExecutionTask {
     ExecuteEpoch(EpochExecutionTask),
     GetResult(GetExecutionResultTask),
@@ -135,12 +176,13 @@ pub struct EpochExecutionTask {
     epoch_hash: H256,
     epoch_block_hashes: Vec<H256>,
     start_block_number: u64,
-    reward_info: Option<RewardExecutionInfo>,
+    reward_info: Option<EpochRewardInfo>,
     // TODO:
     //  on_local_pivot should be computed at the beginning of the
     //  epoch execution, not to be set from task.
     on_local_pivot: bool,
     force_recompute: bool,
+    counted_in_queue: bool,
 }
 
 impl EpochExecutionTask {
@@ -149,14 +191,29 @@ impl EpochExecutionTask {
         reward_execution_info: Option<RewardExecutionInfo>,
         on_local_pivot: bool, force_recompute: bool,
     ) -> Self {
+        Self::new_with_reward_info(
+            epoch_arena_index,
+            inner,
+            reward_execution_info.map(EpochRewardInfo::Ready),
+            on_local_pivot,
+            force_recompute,
+        )
+    }
+
+    pub fn new_with_reward_info(
+        epoch_arena_index: usize, inner: &ConsensusGraphInner,
+        reward_info: Option<EpochRewardInfo>, on_local_pivot: bool,
+        force_recompute: bool,
+    ) -> Self {
         Self {
             epoch_hash: inner.arena[epoch_arena_index].hash,
             epoch_block_hashes: inner.get_epoch_block_hashes(epoch_arena_index),
             start_block_number: inner
                 .get_epoch_start_block_number(epoch_arena_index),
-            reward_info: reward_execution_info,
+            reward_info,
             on_local_pivot,
             force_recompute,
+            counted_in_queue: false,
         }
     }
 }
@@ -185,6 +242,14 @@ pub struct ConsensusExecutor {
     /// synchronously by the executor itself
     pub handler: Arc<ConsensusExecutionHandler>,
 
+    /// Tracks pivot block hashes already enqueued for deferred `state_valid`
+    /// resolution on the execution worker thread so each task only carries the
+    /// delta chain.
+    enqueued_state_valid: Mutex<HashSet<H256>>,
+
+    /// Number of epoch execution tasks currently queued or executing.
+    pending_execution_epochs: Arc<AtomicUsize>,
+
     consensus_graph_bench_mode: bool,
 }
 
@@ -197,6 +262,7 @@ impl ConsensusExecutor {
         pos_verifier: Arc<PosVerifier>,
     ) -> Arc<Self> {
         let machine = tx_pool.machine();
+        let pending_execution_epochs = Arc::new(AtomicUsize::new(0));
         let handler = Arc::new(ConsensusExecutionHandler::new(
             tx_pool,
             data_man.clone(),
@@ -204,6 +270,7 @@ impl ConsensusExecutor {
             verification_config,
             machine,
             pos_verifier,
+            pending_execution_epochs.clone(),
         ));
         let (sender, receiver) = channel();
 
@@ -212,6 +279,8 @@ impl ConsensusExecutor {
             sender: Mutex::new(sender),
             stopped: AtomicBool::new(false),
             handler: handler.clone(),
+            enqueued_state_valid: Mutex::new(HashSet::new()),
+            pending_execution_epochs,
             consensus_graph_bench_mode: bench_mode,
         };
         let executor = Arc::new(executor_raw);
@@ -337,7 +406,9 @@ impl ConsensusExecutor {
     fn get_optimistic_execution_task(
         &self, inner: &mut ConsensusGraphInner,
     ) -> Option<EpochExecutionTask> {
-        if !inner.inner_conf.enable_optimistic_execution {
+        if !inner.inner_conf.enable_optimistic_execution
+            || !self.handler.tx_pool.ready_for_mining()
+        {
             return None;
         }
 
@@ -496,6 +567,283 @@ impl ConsensusExecutor {
         )
     }
 
+    /// Build reward metadata without blocking on `wait_for_result()` while
+    /// holding `consensus.inner.write()`. Falls back to synchronous resolution
+    /// when debug/expose modes require immediate `ConsensusGraphInner` updates
+    /// or when a valid anchor is not reachable.
+    pub fn get_reward_execution_info_deferred(
+        &self, inner: &mut ConsensusGraphInner, epoch_arena_index: usize,
+    ) -> Option<EpochRewardInfo> {
+        let reward_index = inner.get_pivot_reward_index(epoch_arena_index)?;
+        let (pivot_arena_index, anticone_penalty_cutoff_epoch_arena_index) =
+            reward_index;
+
+        if self.consensus_graph_bench_mode
+            || inner.inner_conf.enable_state_expose
+            || inner.inner_conf.debug_dump_dir_invalid_state_root.is_some()
+            || inner.inner_conf.debug_invalid_state_root_epoch.is_some()
+            || inner.arena[pivot_arena_index].data.state_valid.is_some()
+        {
+            return self
+                .get_reward_execution_info_from_index(
+                    inner,
+                    Some(reward_index),
+                )
+                .map(EpochRewardInfo::Ready);
+        }
+
+        let (anchor_hash, anchor_state_valid, pending_state_valid_chain) = {
+            let enqueued = self.enqueued_state_valid.lock();
+            let mut chain = Vec::new();
+            let mut cur = pivot_arena_index;
+            let anchor = loop {
+                let cur_hash = inner.arena[cur].hash;
+                if enqueued.contains(&cur_hash) {
+                    break Some((cur_hash, None));
+                }
+                if let Some(valid) = inner.arena[cur].data.state_valid {
+                    let blame_info = inner.arena[cur].data.blame_info;
+                    if valid || blame_info.is_some() {
+                        break Some((cur_hash, Some((valid, blame_info))));
+                    }
+                }
+                if inner.arena[cur].height == inner.cur_era_genesis_height {
+                    break None;
+                }
+                let deferred_idx = match inner.get_deferred_state_arena_index(cur) {
+                    Ok(idx) => idx,
+                    Err(_) => break None,
+                };
+                let parent = inner.arena[cur].parent;
+                if parent == super::NULL {
+                    break None;
+                }
+                chain.push(PendingStateValidEntry {
+                    block_hash: cur_hash,
+                    parent_hash: inner.arena[parent].hash,
+                    deferred_state_hash: inner.arena[deferred_idx].hash,
+                });
+                cur = parent;
+            };
+            drop(enqueued);
+            match anchor {
+                Some((anchor_hash, anchor_state_valid)) => {
+                    chain.reverse();
+                    (anchor_hash, anchor_state_valid, chain)
+                }
+                None => {
+                    return self
+                        .get_reward_execution_info_from_index(
+                            inner,
+                            Some(reward_index),
+                        )
+                        .map(EpochRewardInfo::Ready);
+                }
+            }
+        };
+
+        let epoch_blocks = inner.get_executable_epoch_blocks(pivot_arena_index);
+        let ordered_epoch_blocks = inner
+            .get_ordered_executable_epoch_blocks(pivot_arena_index)
+            .clone();
+        let epoch_difficulty = inner.arena[pivot_arena_index].difficulty;
+        let anticone_cutoff_epoch_anticone_set =
+            if let Some(r) = inner
+                .anticone_cache
+                .get(anticone_penalty_cutoff_epoch_arena_index)
+            {
+                r.clone()
+            } else {
+                ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
+                    inner,
+                    anticone_penalty_cutoff_epoch_arena_index,
+                )
+            };
+
+        let mut pending_hashes: HashSet<H256> = pending_state_valid_chain
+            .iter()
+            .map(|e| e.block_hash)
+            .collect();
+        pending_hashes.insert(anchor_hash);
+
+        let enqueued_snapshot = self.enqueued_state_valid.lock();
+        let is_covered = |h: &H256| {
+            pending_hashes.contains(h) || enqueued_snapshot.contains(h)
+        };
+
+        let mut epoch_block_anticone_difficulties =
+            Vec::with_capacity(epoch_blocks.len());
+        let mut block_votes = Vec::with_capacity(epoch_blocks.len());
+        let anticone_penalty_ratio =
+            U512::from(self.handler.machine.params().anticone_penalty_ratio);
+
+        for index in ordered_epoch_blocks.iter() {
+            let partial_invalid = inner.arena[*index].data.partial_invalid;
+            let mut anticone_difficulty: U512 = 0.into();
+            let mut penalized = partial_invalid;
+            if !partial_invalid {
+                let block_consensus_node_anticone =
+                    if let Some(r) = inner.anticone_cache.get(*index) {
+                        r.clone()
+                    } else {
+                        ConsensusNewBlockHandler::compute_anticone_hashset_bruteforce(
+                            inner, *index,
+                        )
+                    };
+                for idx in block_consensus_node_anticone {
+                    if inner.is_same_era(idx, pivot_arena_index)
+                        && !anticone_cutoff_epoch_anticone_set.contains(&idx)
+                    {
+                        anticone_difficulty +=
+                            U512::from(U256::from(inner.block_weight(idx)));
+                    }
+                }
+                if anticone_difficulty / U512::from(epoch_difficulty)
+                    >= anticone_penalty_ratio
+                {
+                    penalized = true;
+                }
+            }
+
+            let vote = if penalized {
+                anticone_difficulty = 0.into();
+                DeferredBlockRewardVote::Decided { no_reward: true }
+            } else if *index == pivot_arena_index {
+                DeferredBlockRewardVote::Pivot {
+                    pivot_hash: inner.arena[pivot_arena_index].hash,
+                }
+            } else {
+                let lca = inner.lca(*index, pivot_arena_index);
+                let lca_height = inner.arena[lca].height;
+                let mut cur = *index;
+                let blame = loop {
+                    let header = self
+                        .handler
+                        .data_man
+                        .block_header_by_hash(&inner.arena[cur].hash)
+                        .unwrap();
+                    let blame = header.blame();
+                    if inner.arena[cur].height > lca_height + 1 + blame as u64 {
+                        cur = inner.ancestor_at(
+                            cur,
+                            inner.arena[cur].height - blame as u64 - 1,
+                        );
+                    } else {
+                        break blame;
+                    }
+                };
+                match ConsensusGraphInner::blame_covered_start_height(
+                    inner.arena[cur].height,
+                    blame,
+                ) {
+                    None => DeferredBlockRewardVote::Decided { no_reward: true },
+                    Some(start_height) => {
+                        let mut cur_height = lca_height;
+                        let mut p = lca;
+                        let mut invalid_by_known = false;
+                        let mut invalid_ancestor_hashes = Vec::new();
+                        let mut uncovered = false;
+                        while cur_height > start_height {
+                            match inner.arena[p].data.state_valid {
+                                Some(true) => {
+                                    invalid_by_known = true;
+                                    break;
+                                }
+                                Some(false) => {}
+                                None => {
+                                    let h = inner.arena[p].hash;
+                                    if !is_covered(&h) {
+                                        uncovered = true;
+                                        break;
+                                    }
+                                    invalid_ancestor_hashes.push(h);
+                                }
+                            }
+                            cur_height -= 1;
+                            p = inner.arena[p].parent;
+                        }
+                        if uncovered {
+                            drop(enqueued_snapshot);
+                            return self
+                                .get_reward_execution_info_from_index(
+                                    inner,
+                                    Some(reward_index),
+                                )
+                                .map(EpochRewardInfo::Ready);
+                        }
+                        if invalid_by_known {
+                            DeferredBlockRewardVote::Decided { no_reward: true }
+                        } else {
+                            let valid_ancestor_hash =
+                                match inner.arena[p].data.state_valid {
+                                    Some(true) => None,
+                                    Some(false) => {
+                                        invalid_by_known = true;
+                                        None
+                                    }
+                                    None => {
+                                        let h = inner.arena[p].hash;
+                                        if !is_covered(&h) {
+                                            drop(enqueued_snapshot);
+                                            return self
+                                                .get_reward_execution_info_from_index(
+                                                    inner,
+                                                    Some(reward_index),
+                                                )
+                                                .map(EpochRewardInfo::Ready);
+                                        }
+                                        Some(h)
+                                    }
+                                };
+                            if invalid_by_known {
+                                DeferredBlockRewardVote::Decided {
+                                    no_reward: true,
+                                }
+                            } else if valid_ancestor_hash.is_none()
+                                && invalid_ancestor_hashes.is_empty()
+                            {
+                                DeferredBlockRewardVote::Decided {
+                                    no_reward: false,
+                                }
+                            } else {
+                                DeferredBlockRewardVote::NonPivot {
+                                    valid_ancestor_hash,
+                                    invalid_ancestor_hashes,
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            epoch_block_anticone_difficulties.push(anticone_difficulty);
+            block_votes.push(vote);
+        }
+        drop(enqueued_snapshot);
+
+        // Record the newly enqueued chain entries only after all fallbacks
+        // have passed so future tasks can anchor directly on them.
+        if !pending_state_valid_chain.is_empty() {
+            let mut enqueued = self.enqueued_state_valid.lock();
+            for entry in &pending_state_valid_chain {
+                enqueued.insert(entry.block_hash);
+            }
+        }
+
+        Some(EpochRewardInfo::Deferred(DeferredRewardExecutionInfo {
+            past_block_count: inner.arena[pivot_arena_index].past_num_blocks,
+            epoch_blocks,
+            epoch_block_anticone_difficulties,
+            anchor_hash,
+            anchor_state_valid,
+            pending_state_valid_chain,
+            block_votes,
+        }))
+    }
+
+    pub fn pending_epoch_count(&self) -> usize {
+        self.pending_execution_epochs.load(Relaxed)
+    }
+
     /// Wait for the deferred state to be executed and compute `state_valid` and
     /// `blame_info` for `me`.
     fn wait_and_compute_state_valid_and_blame_info(
@@ -608,12 +956,21 @@ impl ConsensusExecutor {
     /// Enqueue the epoch to be executed by the background execution thread
     /// The parameters are needed for the thread to execute this epoch without
     /// holding inner lock.
-    pub fn enqueue_epoch(&self, task: EpochExecutionTask) -> bool {
+    pub fn enqueue_epoch(&self, mut task: EpochExecutionTask) -> bool {
         if !self.consensus_graph_bench_mode {
-            self.sender
+            task.counted_in_queue = true;
+            self.pending_execution_epochs.fetch_add(1, Relaxed);
+            if self
+                .sender
                 .lock()
                 .send(ExecutionTask::ExecuteEpoch(task))
                 .is_ok()
+            {
+                true
+            } else {
+                self.pending_execution_epochs.fetch_sub(1, Relaxed);
+                false
+            }
         } else {
             true
         }
@@ -851,6 +1208,8 @@ pub struct ConsensusExecutionHandler {
     execution_state_prefetcher: Option<ThreadPool>,
     txpool_notify_sender: Mutex<Option<Sender<Vec<primitives::Account>>>>,
     txpool_notify_thread: Mutex<Option<JoinHandle<()>>>,
+    state_valid_cache: Mutex<HashMap<H256, (bool, Option<StateBlameInfo>)>>,
+    pending_execution_epochs: Arc<AtomicUsize>,
 }
 
 impl Drop for ConsensusExecutionHandler {
@@ -868,6 +1227,7 @@ impl ConsensusExecutionHandler {
         config: ConsensusExecutionConfiguration,
         verification_config: VerificationConfig, machine: Arc<Machine>,
         pos_verifier: Arc<PosVerifier>,
+        pending_execution_epochs: Arc<AtomicUsize>,
     ) -> Self {
         let (txpool_tx, txpool_rx) = channel::<Vec<primitives::Account>>();
         let txpool_clone = tx_pool.clone();
@@ -900,6 +1260,135 @@ impl ConsensusExecutionHandler {
             },
             txpool_notify_sender: Mutex::new(Some(txpool_tx)),
             txpool_notify_thread: Mutex::new(Some(txpool_notify_thread)),
+            state_valid_cache: Mutex::new(HashMap::new()),
+            pending_execution_epochs,
+        }
+    }
+
+    fn compute_blame_info_from_parent(
+        parent_valid: bool, parent_blame_info: Option<StateBlameInfo>,
+        state_root_hash: H256, receipts_root: H256, logs_bloom_hash: H256,
+    ) -> StateBlameInfo {
+        if parent_valid {
+            StateBlameInfo {
+                blame: 0,
+                state_vec_root: state_root_hash,
+                receipts_vec_root: receipts_root,
+                logs_bloom_vec_root: logs_bloom_hash,
+            }
+        } else {
+            let pb = parent_blame_info
+                .expect("invalid parent must carry blame_info");
+            StateBlameInfo {
+                blame: pb.blame + 1,
+                state_vec_root:
+                    BlockHeaderBuilder::compute_blame_state_root_incremental(
+                        state_root_hash,
+                        pb.state_vec_root,
+                    ),
+                receipts_vec_root:
+                    BlockHeaderBuilder::compute_blame_state_root_incremental(
+                        receipts_root,
+                        pb.receipts_vec_root,
+                    ),
+                logs_bloom_vec_root:
+                    BlockHeaderBuilder::compute_blame_state_root_incremental(
+                        logs_bloom_hash,
+                        pb.logs_bloom_vec_root,
+                    ),
+            }
+        }
+    }
+
+    fn resolve_deferred_reward_info(
+        &self, deferred: DeferredRewardExecutionInfo,
+    ) -> RewardExecutionInfo {
+        let mut cache = self.state_valid_cache.lock();
+        if let Some(anchor_val) = deferred.anchor_state_valid {
+            cache.entry(deferred.anchor_hash).or_insert(anchor_val);
+        }
+
+        for entry in deferred.pending_state_valid_chain {
+            if cache.contains_key(&entry.block_hash) {
+                continue;
+            }
+            let exec_commitment = self
+                .data_man
+                .get_epoch_execution_commitment(&entry.deferred_state_hash)
+                .expect("Commitment exist for deferred state block");
+            let s0 = exec_commitment
+                .state_root_with_aux_info
+                .aux_info
+                .state_root_hash;
+            let r0 = exec_commitment.receipts_root;
+            let b0 = exec_commitment.logs_bloom_hash;
+
+            let &(parent_valid, parent_blame_info) = cache
+                .get(&entry.parent_hash)
+                .expect("parent state_valid cached");
+            let state_blame_info = Self::compute_blame_info_from_parent(
+                parent_valid,
+                parent_blame_info,
+                s0,
+                r0,
+                b0,
+            );
+            let block_header = self
+                .data_man
+                .block_header_by_hash(&entry.block_hash)
+                .unwrap();
+            let state_valid = block_header.blame() == state_blame_info.blame
+                && *block_header.deferred_state_root()
+                    == state_blame_info.state_vec_root
+                && *block_header.deferred_receipts_root()
+                    == state_blame_info.receipts_vec_root
+                && *block_header.deferred_logs_bloom_hash()
+                    == state_blame_info.logs_bloom_vec_root;
+            cache.insert(
+                entry.block_hash,
+                (
+                    state_valid,
+                    if state_valid {
+                        None
+                    } else {
+                        Some(state_blame_info)
+                    },
+                ),
+            );
+        }
+
+        let mut epoch_block_anticone_difficulties =
+            deferred.epoch_block_anticone_difficulties;
+        let mut epoch_block_no_reward =
+            Vec::with_capacity(deferred.block_votes.len());
+        for (i, vote) in deferred.block_votes.into_iter().enumerate() {
+            let no_reward = match vote {
+                DeferredBlockRewardVote::Decided { no_reward } => no_reward,
+                DeferredBlockRewardVote::Pivot { pivot_hash } => {
+                    !cache.get(&pivot_hash).expect("pivot cached").0
+                }
+                DeferredBlockRewardVote::NonPivot {
+                    valid_ancestor_hash,
+                    invalid_ancestor_hashes,
+                } => {
+                    !(valid_ancestor_hash
+                        .map_or(true, |h| cache.get(&h).expect("ancestor cached").0)
+                        && invalid_ancestor_hashes
+                            .iter()
+                            .all(|h| !cache.get(h).expect("ancestor cached").0))
+                }
+            };
+            if no_reward {
+                epoch_block_anticone_difficulties[i] = U512::zero();
+            }
+            epoch_block_no_reward.push(no_reward);
+        }
+
+        RewardExecutionInfo {
+            past_block_count: deferred.past_block_count,
+            epoch_blocks: deferred.epoch_blocks,
+            epoch_block_no_reward,
+            epoch_block_anticone_difficulties,
         }
     }
 
@@ -922,16 +1411,26 @@ impl ConsensusExecutionHandler {
         recover_mpt_during_construct_pivot_state: bool,
     ) {
         let _timer = MeterTimer::time_func(CONSENSIS_EXECUTION_TIMER.as_ref());
+        let counted_in_queue = task.counted_in_queue;
+        let resolved_reward_info = task.reward_info.map(|info| match info {
+            EpochRewardInfo::Ready(r) => r,
+            EpochRewardInfo::Deferred(d) => {
+                self.resolve_deferred_reward_info(d)
+            }
+        });
         self.compute_epoch(
             &task.epoch_hash,
             &task.epoch_block_hashes,
             task.start_block_number,
-            &task.reward_info,
+            &resolved_reward_info,
             task.on_local_pivot,
             debug_record,
             task.force_recompute,
             recover_mpt_during_construct_pivot_state,
         );
+        if counted_in_queue {
+            self.pending_execution_epochs.fetch_sub(1, Relaxed);
+        }
     }
 
     fn handle_get_result_task(&self, task: GetExecutionResultTask) {
@@ -1887,4 +2386,84 @@ impl ConsensusExecutionHandler {
 
 pub struct ConsensusExecutionConfiguration {
     pub executive_trace: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_blame_info_matches_incremental_chain() {
+        let s1 = H256::from_low_u64_be(11);
+        let r1 = H256::from_low_u64_be(12);
+        let b1 = H256::from_low_u64_be(13);
+
+        // Parent is valid -> blame 0 with raw roots.
+        let info0 = ConsensusExecutionHandler::compute_blame_info_from_parent(
+            true, None, s1, r1, b1,
+        );
+        assert_eq!(info0.blame, 0);
+        assert_eq!(info0.state_vec_root, s1);
+        assert_eq!(info0.receipts_vec_root, r1);
+        assert_eq!(info0.logs_bloom_vec_root, b1);
+
+        // Suppose block 1 was invalid -> block 2 has blame 1.
+        let s2 = H256::from_low_u64_be(21);
+        let r2 = H256::from_low_u64_be(22);
+        let b2 = H256::from_low_u64_be(23);
+        let info1 = ConsensusExecutionHandler::compute_blame_info_from_parent(
+            false,
+            Some(info0),
+            s2,
+            r2,
+            b2,
+        );
+        assert_eq!(info1.blame, 1);
+        assert_eq!(
+            info1.state_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(s2, s1)
+        );
+        assert_eq!(
+            info1.receipts_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(r2, r1)
+        );
+        assert_eq!(
+            info1.logs_bloom_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(b2, b1)
+        );
+
+        // Suppose block 2 was also invalid -> block 3 has blame 2.
+        let s3 = H256::from_low_u64_be(31);
+        let r3 = H256::from_low_u64_be(32);
+        let b3 = H256::from_low_u64_be(33);
+        let info2 = ConsensusExecutionHandler::compute_blame_info_from_parent(
+            false,
+            Some(info1),
+            s3,
+            r3,
+            b3,
+        );
+        assert_eq!(info2.blame, 2);
+        assert_eq!(
+            info2.state_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(
+                s3,
+                info1.state_vec_root
+            )
+        );
+        assert_eq!(
+            info2.receipts_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(
+                r3,
+                info1.receipts_vec_root
+            )
+        );
+        assert_eq!(
+            info2.logs_bloom_vec_root,
+            BlockHeaderBuilder::compute_blame_state_root_incremental(
+                b3,
+                info1.logs_bloom_vec_root
+            )
+        );
+    }
 }
