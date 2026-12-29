@@ -43,6 +43,6 @@ pub struct StateTestCmd {
     pub(super) json: bool,
 
     /// EVM execution engine to use (legacy, revm, or dual-diff)
-    #[arg(long, value_enum, default_value_t = VmEngineArg::Legacy)]
+    #[arg(long, value_enum, default_value_t = VmEngineArg::Revm)]
     pub(super) vm_engine: VmEngineArg,
 }

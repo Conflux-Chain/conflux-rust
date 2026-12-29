@@ -2,8 +2,7 @@ use super::{FrameLocal, RuntimeRes};
 use crate::substate::Substate;
 
 use cfx_types::{Address, Space, U256};
-use cfx_vm_interpreter::FinalizationResult;
-use cfx_vm_types::{self as vm, ReturnData};
+use cfx_vm_types::{self as vm, FinalizationResult, ReturnData};
 
 /// Processes the result of a frame's execution and updates the state and
 /// resources accordingly.

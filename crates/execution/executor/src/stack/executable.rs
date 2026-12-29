@@ -5,10 +5,9 @@ use crate::{
 };
 use cfx_statedb::Result as DbResult;
 use cfx_types::{AddressSpaceUtil, U256};
-use cfx_vm_interpreter::{FinalizationResult, Finalize};
 use cfx_vm_types::{
-    self as vm, separate_out_db_error, ActionParams, Exec, GasLeft, ReturnData,
-    TrapError, TrapResult,
+    self as vm, separate_out_db_error, ActionParams, Exec, FinalizationResult,
+    Finalize, GasLeft, ReturnData, TrapError, TrapResult,
 };
 
 /// `Executable` is a trait representing an object that can be executed within a

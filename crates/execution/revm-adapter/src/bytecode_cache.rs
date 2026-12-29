@@ -4,6 +4,7 @@
 
 use alloy_primitives::Bytes;
 use cfx_types::H256;
+use keccak_hash::KECCAK_EMPTY;
 use lru_cache::LruCache;
 use parking_lot::Mutex;
 use revm_bytecode::Bytecode;
@@ -32,9 +33,15 @@ impl BytecodeCache {
             return Arc::new(Bytecode::default());
         }
 
-        if self.capacity > 0 {
-            if let Some(hash) = code_hash {
-                if let Some(cached) = self.inner.lock().get_mut(&hash) {
+        let cache_key = if self.capacity > 0 {
+            code_hash.filter(|h| !h.is_zero() && *h != KECCAK_EMPTY)
+        } else {
+            None
+        };
+
+        if let Some(hash) = cache_key {
+            if let Some(cached) = self.inner.lock().get_mut(&hash) {
+                if cached.original_bytes().len() == code.len() {
                     return Arc::clone(cached);
                 }
             }
@@ -42,10 +49,8 @@ impl BytecodeCache {
 
         let analyzed = Arc::new(Bytecode::new_legacy(Bytes::copy_from_slice(code)));
 
-        if self.capacity > 0 {
-            if let Some(hash) = code_hash {
-                self.inner.lock().insert(hash, Arc::clone(&analyzed));
-            }
+        if let Some(hash) = cache_key {
+            self.inner.lock().insert(hash, Arc::clone(&analyzed));
         }
 
         analyzed
@@ -102,5 +107,19 @@ mod tests {
         delegation.extend_from_slice(&[0x11; 20]);
         let bc = raw_code_to_bytecode(&delegation);
         assert!(bc.is_eip7702());
+    }
+
+    #[test]
+    fn skips_cache_for_keccak_empty_and_zero_hash() {
+        let cache = BytecodeCache::new(8);
+        let short = [0x5fu8];
+        let long = [0x5fu8; 32];
+        for hash in [KECCAK_EMPTY, H256::zero()] {
+            let a = cache.get_or_analyze(Some(hash), &short);
+            let b = cache.get_or_analyze(Some(hash), &long);
+            assert_eq!(a.original_bytes().as_ref(), &short);
+            assert_eq!(b.original_bytes().as_ref(), &long);
+            assert!(!Arc::ptr_eq(&a, &b));
+        }
     }
 }

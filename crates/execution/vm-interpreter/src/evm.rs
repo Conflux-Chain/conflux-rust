@@ -20,60 +20,9 @@
 
 //! Evm interface.
 use cfx_types::{U128, U256, U512};
-use cfx_vm_types::{Context, Error, GasLeft, Result, ReturnData};
+use cfx_vm_types::{Error, Result};
+pub use cfx_vm_types::{FinalizationResult, Finalize};
 use std::{cmp, fmt, ops};
-
-/// Finalization result. Gas Left: either it is a known value, or it needs to
-/// be computed by processing a return instruction.
-#[derive(Debug)]
-pub struct FinalizationResult {
-    /// Final amount of gas left.
-    pub gas_left: U256,
-    /// Apply execution state changes or revert them.
-    pub apply_state: bool,
-    /// Return data buffer.
-    pub return_data: ReturnData,
-}
-
-/// Types that can be "finalized" using an EVM.
-///
-/// In practice, this is just used to define an inherent impl on
-/// `Reult<GasLeft<'a>>`.
-pub trait Finalize {
-    /// Consume the context, call return if necessary, and produce call
-    /// result.
-    fn finalize<C: Context>(self, context: C) -> Result<FinalizationResult>;
-}
-
-impl Finalize for Result<GasLeft> {
-    fn finalize<C: Context>(self, context: C) -> Result<FinalizationResult> {
-        match self {
-            Ok(GasLeft::Known(gas_left)) => Ok(FinalizationResult {
-                gas_left,
-                apply_state: true,
-                return_data: ReturnData::empty(),
-            }),
-            Ok(GasLeft::NeedsReturn {
-                gas_left,
-                data,
-                apply_state,
-            }) => context.ret(&gas_left, &data, apply_state).map(|gas_left| {
-                FinalizationResult {
-                    gas_left,
-                    apply_state,
-                    return_data: data,
-                }
-            }),
-            Err(err) => Err(err),
-        }
-    }
-}
-
-impl Finalize for Error {
-    fn finalize<C: Context>(self, _context: C) -> Result<FinalizationResult> {
-        Err(self)
-    }
-}
 
 /// Cost calculation type. For low-gas usage we calculate costs using usize
 /// instead of U256

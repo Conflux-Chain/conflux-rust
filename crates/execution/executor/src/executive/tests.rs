@@ -20,9 +20,9 @@ use cfx_types::{
     AddressSpaceUtil, BigEndianHash, CreateContractAddressType, Space, U256,
     U512,
 };
-use cfx_vm_interpreter::{FinalizationResult, GasPriceTier};
 use cfx_vm_types::{
     self as vm, ActionParams, ActionValue, CallType, CreateType, Env,
+    FinalizationResult, GasPriceTier,
 };
 use cfxkey::{Generator, Random};
 use primitives::{

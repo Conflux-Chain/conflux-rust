@@ -4,7 +4,7 @@
 
 use cfx_parameters::internal_contract_addresses::CONTEXT_CONTRACT_ADDRESS;
 use cfx_types::{Address, BigEndianHash, U256};
-use cfx_vm_interpreter::GasPriceTier;
+use cfx_vm_types::GasPriceTier;
 
 use crate::{internal_contract::epoch_hash_slot, return_if};
 

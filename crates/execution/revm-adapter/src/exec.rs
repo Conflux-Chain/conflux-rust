@@ -175,8 +175,14 @@ impl RevmExec {
 
         let action = if host.context.opcode_trace_enabled() {
             let mut scratch = TraceScratch::default();
+            let original_len = self.interpreter.bytecode.original_bytes().len();
             while self.interpreter.bytecode.is_not_end() {
-                let pc = self.interpreter.bytecode.pc() as u64;
+                let pc_usize = self.interpreter.bytecode.pc();
+                if pc_usize >= original_len {
+                    self.interpreter.halt(InstructionResult::Stop);
+                    break;
+                }
+                let pc = pc_usize as u64;
                 let opcode = self.interpreter.bytecode.opcode();
                 self.interpreter.extend.last_opcode = Some(opcode);
 
@@ -263,12 +269,27 @@ impl vm::Exec for RevmExec {
                                 apply_state: false,
                             }))
                         }
-                        other => TrapResult::Return(Err(
-                            map_instruction_result(
+                        other => {
+                            let last_opcode =
+                                self.interpreter.extend.last_opcode.or_else(
+                                    || {
+                                        self.interpreter
+                                            .bytecode
+                                            .original_bytes()
+                                            .get(
+                                                self.interpreter
+                                                    .bytecode
+                                                    .pc()
+                                                    .saturating_sub(1),
+                                            )
+                                            .copied()
+                                    },
+                                );
+                            TrapResult::Return(Err(map_instruction_result(
                                 other,
-                                self.interpreter.extend.last_opcode,
-                            ),
-                        )),
+                                last_opcode,
+                            )))
+                        }
                     };
                 }
 
@@ -522,6 +543,9 @@ mod tests {
         last_call_gas: Option<U256>,
         create_count: usize,
         last_create_gas: Option<U256>,
+        trace_enabled: bool,
+        traced_steps: Vec<(u64, u8)>,
+        traced_step_ends: Vec<(u64, u8)>,
     }
 
     impl TestContext {
@@ -556,6 +580,9 @@ mod tests {
                 last_call_gas: None,
                 create_count: 0,
                 last_create_gas: None,
+                trace_enabled: false,
+                traced_steps: Vec::new(),
+                traced_step_ends: Vec::new(),
             }
         }
     }
@@ -695,6 +722,22 @@ mod tests {
 
         fn blockhash_source(&self) -> vm::BlockHashSource {
             vm::BlockHashSource::Env
+        }
+
+        fn opcode_trace_enabled(&self) -> bool { self.trace_enabled }
+
+        fn trace_step(&mut self, interpreter: &dyn vm::InterpreterInfo) {
+            self.traced_steps.push((
+                interpreter.program_counter(),
+                interpreter.current_opcode(),
+            ));
+        }
+
+        fn trace_step_end(&mut self, interpreter: &dyn vm::InterpreterInfo) {
+            self.traced_step_ends.push((
+                interpreter.program_counter(),
+                interpreter.current_opcode(),
+            ));
         }
     }
 
@@ -1199,5 +1242,51 @@ mod tests {
         let _ = run_code(&mut ctx2, call_huge.clone(), 100_000).unwrap();
         let _ = run_code(&mut ctx1, call_huge, 100_000).unwrap();
         assert!(ctx2.last_call_gas.unwrap() < ctx1.last_call_gas.unwrap());
+    }
+
+    #[test]
+    fn bad_instruction_reports_exact_opcode_without_tracing() {
+        let mut ctx = TestContext::new(Space::Ethereum);
+        assert_eq!(
+            run_code(&mut ctx, vec![0x0c], 10_000).unwrap_err(),
+            vm::Error::BadInstruction { instruction: 0x0c }
+        );
+    }
+
+    #[test]
+    fn tracing_skips_synthetic_trailing_stop_for_empty_and_fallthrough_code() {
+        let factory = RevmFactory::new(64);
+
+        let mut empty_ctx = TestContext::new(Space::Ethereum);
+        empty_ctx.trace_enabled = true;
+        let exec = factory.create(
+            make_params(vec![], 10_000, Space::Ethereum),
+            &empty_ctx.spec,
+            0,
+        );
+        match exec.exec(&mut empty_ctx) {
+            TrapResult::Return(Ok(GasLeft::Known(gas_left))) => {
+                assert_eq!(gas_left, U256::from(10_000u64));
+            }
+            _ => panic!("expected clean Known return for empty code"),
+        }
+        assert!(empty_ctx.traced_steps.is_empty());
+        assert!(empty_ctx.traced_step_ends.is_empty());
+
+        let mut fallthrough_ctx = TestContext::new(Space::Ethereum);
+        fallthrough_ctx.trace_enabled = true;
+        let exec = factory.create(
+            make_params(vec![0x60, 0x01], 10_000, Space::Ethereum),
+            &fallthrough_ctx.spec,
+            0,
+        );
+        match exec.exec(&mut fallthrough_ctx) {
+            TrapResult::Return(Ok(GasLeft::Known(gas_left))) => {
+                assert_eq!(gas_left, U256::from(9_997u64));
+            }
+            _ => panic!("expected clean Known return for fallthrough code"),
+        }
+        assert_eq!(fallthrough_ctx.traced_steps, vec![(0, 0x60)]);
+        assert_eq!(fallthrough_ctx.traced_step_ends, vec![(0, 0x60)]);
     }
 }

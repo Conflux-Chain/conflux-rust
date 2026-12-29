@@ -10,8 +10,8 @@ use std::str::FromStr;
 /// Selects which EVM execution engine runs bytecode frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VmEngine {
-    #[default]
     Legacy,
+    #[default]
     Revm,
     DualDiff,
 }
@@ -59,7 +59,7 @@ impl VmFactory {
     }
 
     pub fn new(cache_size: usize) -> Self {
-        Self::new_with_engine(cache_size, VmEngine::Legacy)
+        Self::new_with_engine(cache_size, VmEngine::Revm)
     }
 
     pub fn new_with_engine(cache_size: usize, engine: VmEngine) -> Self {
@@ -85,5 +85,28 @@ impl From<EvmFactory> for VmFactory {
             revm_factory: RevmFactory::default(),
             engine: VmEngine::Legacy,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_engine_is_revm_and_from_str_parses_all_variants() {
+        assert_eq!(VmEngine::default(), VmEngine::Revm);
+        assert_eq!(VmFactory::new(0).engine(), VmEngine::Revm);
+        assert_eq!(VmFactory::default().engine(), VmEngine::Revm);
+        assert_eq!(VmEngine::from_str("legacy").unwrap(), VmEngine::Legacy);
+        assert_eq!(VmEngine::from_str("revm").unwrap(), VmEngine::Revm);
+        assert_eq!(
+            VmEngine::from_str("dual-diff").unwrap(),
+            VmEngine::DualDiff
+        );
+        assert_eq!(
+            VmEngine::from_str("dual_diff").unwrap(),
+            VmEngine::DualDiff
+        );
+        assert!(VmEngine::from_str("unknown").is_err());
     }
 }

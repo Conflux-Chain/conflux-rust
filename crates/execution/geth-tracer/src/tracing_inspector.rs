@@ -428,8 +428,9 @@ impl TracingInspector {
                 step.op.get(),
                 spec.cancun_opcodes,
                 spec.cip645.opcode_update,
+                spec.cip166,
             );
-            let start = interp.stack().len() - num_pushed;
+            let start = interp.stack().len().saturating_sub(num_pushed);
             let push_stack = interp.stack()[start..].to_vec();
             step.push_stack = Some(
                 push_stack.into_iter().map(|v| to_alloy_u256(v)).collect(),
