@@ -3,13 +3,14 @@
 // See http://www.gnu.org/licenses/
 
 use crate::{
-    convert::{addr_from_revm, revm_u256_to_h256_be, u256_from_revm},
+    convert::{addr_from_revm, revm_u256_to_h256_be, u256_from_revm, u256_to_revm},
     host::CfxHostExt,
 };
 use cfx_types::Space;
 use revm_interpreter::{
     instructions::utility::IntoAddress,
-    interpreter_types::{InterpreterTypes, RuntimeFlag, StackTr},
+    interpreter::resize_memory,
+    interpreter_types::{InterpreterTypes, MemoryTr, RuntimeFlag, StackTr},
     Host, InstructionContext, InstructionResult,
 };
 
@@ -201,4 +202,234 @@ pub fn cfx_selfdestruct<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
     }
 
     context.interpreter.halt(InstructionResult::SelfDestruct);
+}
+
+/// Conflux `SLOAD` override.
+///
+/// Handles pre-CIP-645 flat `cold_sload_gas` (200 pre-Cancun, 800 Cancun) and
+/// post-CIP-645 EIP-2929 warm/cold pricing.
+pub fn cfx_sload<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
+    context: InstructionContext<'_, H, WIRE>,
+) {
+    let Some(top) = context.interpreter.stack.top() else {
+        context.interpreter.halt_underflow();
+        return;
+    };
+
+    let key = revm_u256_to_h256_be(*top);
+    let (eip_cw, warm_gas, cold_gas) = {
+        let spec = context.host.cfx_spec();
+        (
+            spec.cip645.eip_cold_warm_access,
+            spec.warm_access_gas,
+            spec.cold_sload_gas,
+        )
+    };
+    let gas = if eip_cw {
+        let is_warm = match context.host.cfx_is_warm_storage_entry(&key) {
+            Ok(v) => v,
+            Err(_) => return context.interpreter.halt_fatal(),
+        };
+        if is_warm { warm_gas } else { cold_gas }
+    } else {
+        cold_gas
+    } as u64;
+
+    if !context.interpreter.gas.record_cost(gas) {
+        context.interpreter.halt_oog();
+        return;
+    }
+
+    let val = match context.host.cfx_storage_at(&key) {
+        Ok(v) => v,
+        Err(_) => return context.interpreter.halt_fatal(),
+    };
+    *top = u256_to_revm(val);
+}
+
+/// Conflux `BALANCE` override.
+pub fn cfx_balance<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
+    context: InstructionContext<'_, H, WIRE>,
+) {
+    let Some(top) = context.interpreter.stack.top() else {
+        context.interpreter.halt_underflow();
+        return;
+    };
+
+    let addr = addr_from_revm(top.into_address());
+    let spec = context.host.cfx_spec();
+    let gas = if spec.cip645.eip_cold_warm_access {
+        if context.host.cfx_is_warm_account(&addr) {
+            spec.warm_access_gas
+        } else {
+            spec.cold_account_access_cost
+        }
+    } else {
+        spec.balance_gas
+    } as u64;
+
+    if !context.interpreter.gas.record_cost(gas) {
+        context.interpreter.halt_oog();
+        return;
+    }
+
+    let bal = match context.host.cfx_balance(&addr) {
+        Ok(v) => v,
+        Err(_) => return context.interpreter.halt_fatal(),
+    };
+    *top = u256_to_revm(bal);
+}
+
+/// Conflux `EXTCODESIZE` override.
+pub fn cfx_extcodesize<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
+    context: InstructionContext<'_, H, WIRE>,
+) {
+    let Some(top) = context.interpreter.stack.top() else {
+        context.interpreter.halt_underflow();
+        return;
+    };
+
+    let addr = addr_from_revm(top.into_address());
+    let spec = context.host.cfx_spec();
+    let gas = if spec.cip645.eip_cold_warm_access {
+        if context.host.cfx_is_warm_account(&addr) {
+            spec.warm_access_gas
+        } else {
+            spec.cold_account_access_cost
+        }
+    } else {
+        spec.extcodesize_gas
+    } as u64;
+
+    if !context.interpreter.gas.record_cost(gas) {
+        context.interpreter.halt_oog();
+        return;
+    }
+
+    let size = match context.host.cfx_extcodesize(&addr) {
+        Ok(v) => v,
+        Err(_) => return context.interpreter.halt_fatal(),
+    };
+    *top = alloy_primitives::U256::from(size);
+}
+
+/// Conflux `EXTCODEHASH` override.
+///
+/// Delegates empty-account handling directly to `vm::Context::extcodehash` so
+/// pre- and post-`cip645.fix_extcodehash` semantics match legacy exactly.
+pub fn cfx_extcodehash<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
+    context: InstructionContext<'_, H, WIRE>,
+) {
+    let Some(top) = context.interpreter.stack.top() else {
+        context.interpreter.halt_underflow();
+        return;
+    };
+
+    let addr = addr_from_revm(top.into_address());
+    let spec = context.host.cfx_spec();
+    let gas = if spec.cip645.eip_cold_warm_access {
+        if context.host.cfx_is_warm_account(&addr) {
+            spec.warm_access_gas
+        } else {
+            spec.cold_account_access_cost
+        }
+    } else {
+        spec.extcodehash_gas
+    } as u64;
+
+    if !context.interpreter.gas.record_cost(gas) {
+        context.interpreter.halt_oog();
+        return;
+    }
+
+    let hash = match context.host.cfx_extcodehash(&addr) {
+        Ok(v) => v,
+        Err(_) => return context.interpreter.halt_fatal(),
+    };
+    *top = alloy_primitives::U256::from_be_bytes(hash.0);
+}
+
+/// Conflux `EXTCODECOPY` override.
+///
+/// Always queries `cfx_extcode(&addr)` (even when `len == 0`) so account
+/// warming matches legacy execution.
+pub fn cfx_extcodecopy<WIRE: InterpreterTypes, H: CfxHostExt + Host + ?Sized>(
+    context: InstructionContext<'_, H, WIRE>,
+) {
+    let Some([addr_u256, mem_off_u256, code_off_u256, len_u256]) =
+        context.interpreter.stack.popn::<4>()
+    else {
+        context.interpreter.halt_underflow();
+        return;
+    };
+
+    let addr = addr_from_revm(addr_u256.into_address());
+    let spec = context.host.cfx_spec();
+    let base_gas = if spec.cip645.eip_cold_warm_access {
+        if context.host.cfx_is_warm_account(&addr) {
+            spec.warm_access_gas
+        } else {
+            spec.cold_account_access_cost
+        }
+    } else {
+        spec.extcodecopy_base_gas
+    } as u64;
+
+    let Ok(len) = usize::try_from(len_u256) else {
+        context.interpreter.halt_oog();
+        return;
+    };
+
+    let Some(total_gas) = (len as u64)
+        .checked_add(31)
+        .map(|v| v >> 5)
+        .and_then(|w| w.checked_mul(spec.copy_gas as u64))
+        .and_then(|g| g.checked_add(base_gas))
+    else {
+        context.interpreter.halt_oog();
+        return;
+    };
+
+    if !context.interpreter.gas.record_cost(total_gas) {
+        context.interpreter.halt_oog();
+        return;
+    }
+
+    let mem_off = if len != 0 {
+        let Ok(off) = usize::try_from(mem_off_u256) else {
+            context.interpreter.halt_memory_oog();
+            return;
+        };
+        if off.checked_add(len).is_none() {
+            context.interpreter.halt_memory_oog();
+            return;
+        }
+        if !resize_memory(
+            &mut context.interpreter.gas,
+            &mut context.interpreter.memory,
+            off,
+            len,
+        ) {
+            context.interpreter.halt_memory_oog();
+            return;
+        }
+        off
+    } else {
+        0
+    };
+
+    let code = match context.host.cfx_extcode(&addr) {
+        Ok(c) => c,
+        Err(_) => return context.interpreter.halt_fatal(),
+    };
+
+    if len != 0 {
+        let slice = code.as_deref().map_or(&[][..], |b| b.as_slice());
+        let code_off = usize::try_from(code_off_u256).unwrap_or(slice.len());
+        let code_off = std::cmp::min(code_off, slice.len());
+        context
+            .interpreter
+            .memory
+            .set_data(mem_off, code_off, len, slice);
+    }
 }

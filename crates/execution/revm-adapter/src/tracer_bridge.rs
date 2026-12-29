@@ -25,6 +25,10 @@ impl TraceScratch {
         self.stack.extend(
             interpreter.stack.data().iter().copied().map(u256_from_revm),
         );
+
+        self.return_stack.clear();
+        self.return_stack
+            .extend_from_slice(&interpreter.extend.return_stack);
     }
 }
 

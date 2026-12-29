@@ -274,11 +274,30 @@ impl<'a, O: ExecutiveObserver> PreCheckedExecutive<'a, O> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn exec_vm<'a>(
     context: &mut ExecutiveContext<'a>, params: ActionParams,
     tracer: &mut dyn TracerTrait,
 ) -> DbResult<FrameResult> {
     exec_vm_with_engine(context, params, tracer, None)
+}
+
+fn is_vm_exceptional_halt(err: &vm::Error) -> bool {
+    matches!(
+        err,
+        vm::Error::OutOfGas
+            | vm::Error::BadJumpDestination { .. }
+            | vm::Error::BadInstruction { .. }
+            | vm::Error::StackUnderflow { .. }
+            | vm::Error::OutOfStack { .. }
+            | vm::Error::SubStackUnderflow { .. }
+            | vm::Error::OutOfSubStack { .. }
+            | vm::Error::InvalidSubEntry
+            | vm::Error::MutableCallInStaticContext
+            | vm::Error::CreateInitCodeSizeLimit
+            | vm::Error::OutOfBounds
+            | vm::Error::CreateContractStartingWithEF
+    )
 }
 
 pub(super) fn exec_vm_with_engine<'a>(
@@ -365,16 +384,22 @@ pub(crate) fn compare_frame_results(
         }
         (Err(le), Err(re)) => {
             if std::mem::discriminant(le) != std::mem::discriminant(re) {
-                error!(
-                    "DualDiff error variant mismatch for space={:?} sender={:?} addr={:?}: legacy={:?}, revm={:?}",
-                    params.space, params.sender, params.address, le, re
-                );
-                panic!(
-                    "DualDiff error variant mismatch: legacy={:?}, revm={:?}",
-                    le, re
-                );
-            }
-            if le != re {
+                if is_vm_exceptional_halt(le) && is_vm_exceptional_halt(re) {
+                    debug!(
+                        "DualDiff exceptional halt precedence diff for space={:?} sender={:?} addr={:?}: legacy={:?}, revm={:?}",
+                        params.space, params.sender, params.address, le, re
+                    );
+                } else {
+                    error!(
+                        "DualDiff error variant mismatch for space={:?} sender={:?} addr={:?}: legacy={:?}, revm={:?}",
+                        params.space, params.sender, params.address, le, re
+                    );
+                    panic!(
+                        "DualDiff error variant mismatch: legacy={:?}, revm={:?}",
+                        le, re
+                    );
+                }
+            } else if le != re {
                 debug!(
                     "DualDiff error payload detail diff (same variant): legacy={:?}, revm={:?}",
                     le, re

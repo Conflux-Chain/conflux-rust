@@ -37,7 +37,8 @@ pub fn map_instruction_result(
                 instruction: last_opcode.unwrap_or(0xfe),
             }
         }
-        InstructionResult::StateChangeDuringStaticCall => {
+        InstructionResult::StateChangeDuringStaticCall
+        | InstructionResult::CallNotAllowedInsideStatic => {
             vm::Error::MutableCallInStaticContext
         }
         InstructionResult::OutOfOffset => vm::Error::OutOfBounds,
@@ -78,6 +79,13 @@ mod tests {
         assert_eq!(
             map_instruction_result(
                 InstructionResult::StateChangeDuringStaticCall,
+                None
+            ),
+            vm::Error::MutableCallInStaticContext
+        );
+        assert_eq!(
+            map_instruction_result(
+                InstructionResult::CallNotAllowedInsideStatic,
                 None
             ),
             vm::Error::MutableCallInStaticContext

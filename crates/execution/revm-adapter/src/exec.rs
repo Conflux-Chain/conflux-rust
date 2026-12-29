@@ -26,12 +26,16 @@ use revm_interpreter::{
     CallInput, CallScheme, CreateScheme, FrameInput, InstructionResult,
     Interpreter, InterpreterAction,
 };
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 /// Extended per-frame state attached to REVM's interpreter.
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug)]
 pub struct CfxInterpreterExt {
     pub last_opcode: Option<u8>,
+    pub return_stack: Vec<usize>,
+    pub sub_entrypoints:
+        Option<Arc<crate::instructions::subroutine::SubJumpTable>>,
+    pub custom_error: Option<vm::Error>,
 }
 
 /// Wire type pairing REVM's standard Ethereum interpreter components with
@@ -224,6 +228,11 @@ impl vm::Exec for RevmExec {
 
             match action {
                 InterpreterAction::Return(res) => {
+                    if let Some(err) =
+                        self.interpreter.extend.custom_error.take()
+                    {
+                        return TrapResult::Return(Err(err));
+                    }
                     if res.result == InstructionResult::FatalExternalError {
                         let err = pending_err.unwrap_or(vm::Error::OutOfGas);
                         return TrapResult::Return(Err(err));
@@ -321,7 +330,7 @@ impl vm::Exec for RevmExec {
 
                     let has_balance = match value_opt {
                         Some(v) if !v.is_zero() => {
-                            match context.origin_balance() {
+                            match context.balance(&self.params.address) {
                                 Ok(bal) => bal >= v,
                                 Err(e) => return TrapResult::Return(Err(e)),
                             }
@@ -393,7 +402,7 @@ impl vm::Exec for RevmExec {
                     let has_balance = if value_u256.is_zero() {
                         true
                     } else {
-                        match context.origin_balance() {
+                        match context.balance(&self.params.address) {
                             Ok(bal) => bal >= value_u256,
                             Err(e) => return TrapResult::Return(Err(e)),
                         }
@@ -501,6 +510,7 @@ mod tests {
         env: Env,
         store: HashMap<Vec<u8>, U256>,
         origin_store: HashMap<Vec<u8>, U256>,
+        transient_store: HashMap<Vec<u8>, U256>,
         warm_slots: std::collections::HashSet<H256>,
         balances: HashMap<Address, U256>,
         refunds: i128,
@@ -510,6 +520,8 @@ mod tests {
         warm_delegation_calls: Vec<Address>,
         call_count: usize,
         last_call_gas: Option<U256>,
+        create_count: usize,
+        last_create_gas: Option<U256>,
     }
 
     impl TestContext {
@@ -532,6 +544,7 @@ mod tests {
                 env,
                 store: HashMap::new(),
                 origin_store: HashMap::new(),
+                transient_store: HashMap::new(),
                 warm_slots: std::collections::HashSet::new(),
                 balances: HashMap::new(),
                 refunds: 0,
@@ -541,6 +554,8 @@ mod tests {
                 warm_delegation_calls: Vec::new(),
                 call_count: 0,
                 last_call_gas: None,
+                create_count: 0,
+                last_create_gas: None,
             }
         }
     }
@@ -563,13 +578,17 @@ mod tests {
             Ok(())
         }
 
-        fn transient_storage_at(&self, _key: &[u8]) -> vm::Result<U256> {
-            Ok(U256::zero())
+        fn transient_storage_at(&self, key: &[u8]) -> vm::Result<U256> {
+            Ok(self.transient_store.get(key).copied().unwrap_or_default())
         }
 
         fn transient_set_storage(
-            &mut self, _key: Vec<u8>, _value: U256,
+            &mut self, key: Vec<u8>, value: U256,
         ) -> vm::Result<()> {
+            if self.is_static {
+                return Err(vm::Error::MutableCallInStaticContext);
+            }
+            self.transient_store.insert(key, value);
             Ok(())
         }
 
@@ -598,10 +617,12 @@ mod tests {
         }
 
         fn create(
-            &mut self, _gas: &U256, _value: &U256, _code: &[u8],
+            &mut self, gas: &U256, _value: &U256, _code: &[u8],
             _address: CreateContractAddressType,
         ) -> DbResult<std::result::Result<ContractCreateResult, TrapKind>>
         {
+            self.create_count += 1;
+            self.last_create_gas = Some(*gas);
             Ok(Ok(ContractCreateResult::Failed(vm::Error::OutOfGas)))
         }
 
@@ -833,10 +854,350 @@ mod tests {
                 assert!(apply_state);
                 assert_eq!(ctx.call_count, 0);
                 assert_eq!(U256::from_big_endian(&data), U256::zero());
-                // Refunded call gas must leave far more than 200k - 50k.
-                assert!(gas_left > U256::from(150_000u64));
+                // eSpace `evm_gas_ratio = 2` charges 25000 * 2 = 50000 for new account,
+                // plus 9000 value transfer + 2600 cold account access (cip645);
+                // 50000 call gas + 2300 stipend are refunded on skip.
+                // Remaining: 200000 - (59300 + 36) = 140664.
+                assert_eq!(gas_left, U256::from(140_664u64));
             }
             _ => panic!("expected clean return with 0 flag"),
         }
+    }
+
+    fn pre_cancun_spec() -> Spec {
+        let mut spec = Spec::new_spec_for_test();
+        spec.cancun_opcodes = false;
+        spec.cip119 = false;
+        spec.cip154 = false;
+        spec.cip1559 = false;
+        spec.cip166 = false;
+        spec.cip645 = vm::CIP645Spec::new(false);
+        spec
+    }
+
+    fn run_code(ctx: &mut TestContext, code: Vec<u8>, gas: u64) -> vm::Result<GasLeft> {
+        let factory = RevmFactory::new(64);
+        let exec = factory.create(make_params(code, gas, ctx.space), &ctx.spec, 0);
+        match exec.exec(ctx) {
+            TrapResult::Return(r) => r,
+            TrapResult::SubCallCreate(_) => panic!("unexpected trap"),
+        }
+    }
+
+    #[test]
+    fn eip2315_subroutines_match_legacy() {
+        use crate::instructions::subroutine::MAX_SUB_STACK_SIZE;
+
+        // 1. Simple
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        let res = run_code(&mut ctx, vec![0x60, 0x04, 0x5e, 0x00, 0x5c, 0x5d], 18).unwrap();
+        assert!(matches!(res, GasLeft::Known(g) if g == U256::zero()));
+
+        // 2. Two levels
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        let code = vec![
+            0x68, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x5e,
+            0x00, 0x5c, 0x60, 0x11, 0x5e, 0x5d, 0x5c, 0x5d,
+        ];
+        let res = run_code(&mut ctx, code, 36).unwrap();
+        assert!(matches!(res, GasLeft::Known(g) if g == U256::zero()));
+
+        // 3. Invalid jump destination
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        let code = vec![
+            0x68, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x5e,
+            0x00, 0x5c, 0x60, 0x11, 0x5e, 0x5d, 0x5c, 0x5d,
+        ];
+        assert_eq!(
+            run_code(&mut ctx, code, 24).unwrap_err(),
+            vm::Error::BadJumpDestination { destination: 0x0c }
+        );
+
+        // 4. Shallow return stack
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        assert_eq!(
+            run_code(&mut ctx, vec![0x5d, 0x58, 0x58], 24).unwrap_err(),
+            vm::Error::SubStackUnderflow {
+                wanted: 1,
+                on_stack: 0,
+            }
+        );
+
+        // 5. Substack limit exact gas
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        let mut code = vec![
+            0x61, 0x04, 0x00, 0x60, 0x07, 0x56, 0x5c, 0x5b, 0x80, 0x60, 0x0d,
+            0x57, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x60, 0x06, 0x5e,
+        ];
+        code[1..3].copy_from_slice(&(MAX_SUB_STACK_SIZE as u16).to_be_bytes());
+        let res = run_code(&mut ctx, code, 1_000_000).unwrap();
+        assert!(matches!(res, GasLeft::Known(g) if g == U256::from(959_049u64)));
+
+        // 6. Substack overflow
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        let mut code = vec![
+            0x61, 0x04, 0x00, 0x60, 0x07, 0x56, 0x5c, 0x5b, 0x80, 0x60, 0x0d,
+            0x57, 0x00, 0x5b, 0x60, 0x01, 0x90, 0x03, 0x60, 0x06, 0x5e,
+        ];
+        code[1..3]
+            .copy_from_slice(&((MAX_SUB_STACK_SIZE + 1) as u16).to_be_bytes());
+        assert_eq!(
+            run_code(&mut ctx, code, 1_000_000).unwrap_err(),
+            vm::Error::OutOfSubStack {
+                wanted: 1,
+                limit: MAX_SUB_STACK_SIZE,
+            }
+        );
+
+        // 7. Sub at end
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        let res = run_code(
+            &mut ctx,
+            vec![0x60, 0x05, 0x56, 0x5c, 0x5d, 0x5b, 0x60, 0x03, 0x5e],
+            30,
+        )
+        .unwrap();
+        assert!(matches!(res, GasLeft::Known(g) if g == U256::zero()));
+
+        // 8. Walk into subroutine
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        assert_eq!(
+            run_code(&mut ctx, vec![0x5c, 0x5d, 0x00], 100).unwrap_err(),
+            vm::Error::InvalidSubEntry
+        );
+    }
+
+    #[test]
+    fn tload_respects_cip154_flag() {
+        // PUSH1 0, TLOAD, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+        let code = vec![
+            0x60, 0x00, 0x5c, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let key = vec![0u8; 32];
+
+        let mut ctx = TestContext::new(Space::Ethereum);
+        ctx.spec.cancun_opcodes = true;
+        ctx.spec.cip154 = false;
+        ctx.store.insert(key.clone(), U256::from(0x11u64));
+        ctx.transient_store.insert(key.clone(), U256::from(0x22u64));
+        match run_code(&mut ctx, code.clone(), 100_000).unwrap() {
+            GasLeft::NeedsReturn { data, .. } => {
+                assert_eq!(U256::from_big_endian(&data), U256::from(0x11u64));
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+
+        ctx.spec.cip154 = true;
+        match run_code(&mut ctx, code, 100_000).unwrap() {
+            GasLeft::NeedsReturn { data, .. } => {
+                assert_eq!(U256::from_big_endian(&data), U256::from(0x22u64));
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+    }
+
+    #[test]
+    fn mcopy_and_basefee_respect_cip645() {
+        // MCOPY(dst=0, src=64, len=32) when mem size is 0:
+        // Pre-CIP-645: base gas 0, copy gas 3, expands only dst (32 bytes = 3 gas) => 15 total (3*3 PUSH + 3 + 3)
+        // Post-CIP-645: base gas 3, copy gas 3, expands max(dst, src) = 96 bytes (9 gas) => 24 total
+        let mcopy_code = vec![
+            0x60, 0x20, 0x60, 0x40, 0x60, 0x00, 0x5e, 0x00,
+        ];
+        let mut ctx = TestContext::new(Space::Ethereum);
+        ctx.spec.cancun_opcodes = true;
+        ctx.spec.cip645 = vm::CIP645Spec::new(false);
+        ctx.spec.overwrite_gas_plan_by_cip();
+        let GasLeft::Known(pre_left) =
+            run_code(&mut ctx, mcopy_code.clone(), 1000).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(pre_left, U256::from(1000 - 15));
+
+        ctx.spec.cip645 = vm::CIP645Spec::new(true);
+        ctx.spec.overwrite_gas_plan_by_cip();
+        let GasLeft::Known(post_left) =
+            run_code(&mut ctx, mcopy_code, 1000).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(post_left, U256::from(1000 - 24));
+
+        // BASEFEE: rejected pre-CIP-1559, 3 gas pre-CIP-645, 2 gas post-CIP-645
+        let basefee_code = vec![0x48, 0x00];
+        ctx.spec.cip1559 = false;
+        assert_eq!(
+            run_code(&mut ctx, basefee_code.clone(), 1000).unwrap_err(),
+            vm::Error::BadInstruction { instruction: 0x48 }
+        );
+        ctx.spec.cip1559 = true;
+        ctx.spec.cip645.opcode_update = false;
+        let GasLeft::Known(g_pre) =
+            run_code(&mut ctx, basefee_code.clone(), 100).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(g_pre, U256::from(97));
+        ctx.spec.cip645.opcode_update = true;
+        let GasLeft::Known(g_post) =
+            run_code(&mut ctx, basefee_code, 100).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(g_post, U256::from(98));
+    }
+
+    #[test]
+    fn gated_opcodes_push0_clz_blob() {
+        let mut ctx = TestContext::new(Space::Ethereum);
+        ctx.spec = pre_cancun_spec();
+
+        assert_eq!(
+            run_code(&mut ctx, vec![0x5f, 0x00], 100).unwrap_err(),
+            vm::Error::BadInstruction { instruction: 0x5f }
+        );
+        ctx.spec.cip119 = true;
+        let GasLeft::Known(g) =
+            run_code(&mut ctx, vec![0x5f, 0x00], 100).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(g, U256::from(98));
+
+        assert_eq!(
+            run_code(&mut ctx, vec![0x60, 0x01, 0x1e, 0x00], 100).unwrap_err(),
+            vm::Error::BadInstruction { instruction: 0x1e }
+        );
+        ctx.spec.cip166 = true;
+        let code = vec![
+            0x60, 0x01, 0x1e, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        match run_code(&mut ctx, code, 1000).unwrap() {
+            GasLeft::NeedsReturn { data, .. } => {
+                assert_eq!(U256::from_big_endian(&data), U256::from(255u64));
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+
+        assert_eq!(
+            run_code(&mut ctx, vec![0x60, 0x00, 0x49, 0x00], 100).unwrap_err(),
+            vm::Error::BadInstruction { instruction: 0x49 }
+        );
+        assert_eq!(
+            run_code(&mut ctx, vec![0x4a, 0x00], 100).unwrap_err(),
+            vm::Error::BadInstruction { instruction: 0x4a }
+        );
+    }
+
+    #[test]
+    fn number_and_create_gas_and_static_call_value() {
+        // NUMBER returns env.number in Core, env.epoch_height in eSpace.
+        let num_code = vec![0x43, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        let mut core_ctx = TestContext::new(Space::Native);
+        core_ctx.env.number = 42;
+        core_ctx.env.epoch_height = 77;
+        match run_code(&mut core_ctx, num_code.clone(), 1000).unwrap() {
+            GasLeft::NeedsReturn { data, .. } => {
+                assert_eq!(U256::from_big_endian(&data), U256::from(42u64));
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+        let mut eth_ctx = TestContext::new(Space::Ethereum);
+        eth_ctx.env.number = 42;
+        eth_ctx.env.epoch_height = 77;
+        match run_code(&mut eth_ctx, num_code, 1000).unwrap() {
+            GasLeft::NeedsReturn { data, .. } => {
+                assert_eq!(U256::from_big_endian(&data), U256::from(77u64));
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+
+        // Core CREATE charges sha3_word_gas (6 gas for 1 word) while eSpace charges 0.
+        let create_code = vec![0x60, 0x01, 0x60, 0x00, 0x60, 0x00, 0xf0, 0x00];
+        let mut c_ctx = TestContext::new(Space::Native);
+        c_ctx.spec = pre_cancun_spec();
+        let _ = run_code(&mut c_ctx, create_code.clone(), 100_000).unwrap();
+        let mut e_ctx = TestContext::new(Space::Ethereum);
+        e_ctx.spec = pre_cancun_spec();
+        let _ = run_code(&mut e_ctx, create_code, 100_000).unwrap();
+        // Difference in remaining gas before 63/64 is 6, so after 63/64:
+        assert!(c_ctx.last_create_gas.unwrap() < e_ctx.last_create_gas.unwrap());
+
+        // Static CALL with value -> MutableCallInStaticContext
+        let call_val_code = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x61,
+            0x30, 0x00, 0x61, 0x50, 0x00, 0xf1, 0x00,
+        ];
+        let mut s_ctx = TestContext::new(Space::Ethereum);
+        s_ctx.is_static = true;
+        assert_eq!(
+            run_code(&mut s_ctx, call_val_code, 100_000).unwrap_err(),
+            vm::Error::MutableCallInStaticContext
+        );
+    }
+
+    #[test]
+    fn sload_and_call_new_account_respect_spec() {
+        // SLOAD flat gas: 200 pre-Cancun, 800 Cancun pre-CIP-645
+        let sload_code = vec![0x60, 0x00, 0x54, 0x00];
+        let mut ctx = TestContext::new(Space::Native);
+        ctx.spec = pre_cancun_spec();
+        ctx.spec.overwrite_gas_plan_by_cip();
+        let GasLeft::Known(g1) =
+            run_code(&mut ctx, sload_code.clone(), 2000).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(g1, U256::from(2000 - 3 - 200));
+
+        ctx.spec.cancun_opcodes = true;
+        ctx.spec.overwrite_gas_plan_by_cip();
+        let GasLeft::Known(g2) =
+            run_code(&mut ctx, sload_code, 2000).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(g2, U256::from(2000 - 3 - 800));
+
+        // CALL new account in eSpace charges call_new_account_gas * evm_gas_ratio
+        let call_code = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x61,
+            0x99, 0x99, 0x62, 0x01, 0x00, 0x00, 0xf1, 0x00,
+        ];
+        let mut ctx2 = TestContext::new(Space::Ethereum);
+        ctx2.spec.align_evm = false;
+        ctx2.spec.overwrite_gas_plan_by_cip();
+        assert_eq!(ctx2.spec.evm_gas_ratio, 2);
+        ctx2.balances.insert(ctx2.origin_address, U256::from(1000u64));
+        let _ = run_code(&mut ctx2, call_code.clone(), 200_000).unwrap();
+        let g_ratio2 = ctx2.last_call_gas.unwrap();
+
+        let mut ctx1 = TestContext::new(Space::Ethereum);
+        ctx1.spec.align_evm = true;
+        ctx1.spec.overwrite_gas_plan_by_cip();
+        assert_eq!(ctx1.spec.evm_gas_ratio, 1);
+        ctx1.balances.insert(ctx1.origin_address, U256::from(1000u64));
+        let _ = run_code(&mut ctx1, call_code, 200_000).unwrap();
+        let g_ratio1 = ctx1.last_call_gas.unwrap();
+        // Both requested 65536 gas which is well below remaining even after 50000 vs 25000.
+        assert_eq!(g_ratio2, g_ratio1);
+
+        // Request huge gas so 63/64 cap exposes exact 25000 difference!
+        let call_huge = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x61,
+            0x99, 0x99, 0x62, 0x0f, 0xff, 0xff, 0xf1, 0x00,
+        ];
+        let _ = run_code(&mut ctx2, call_huge.clone(), 100_000).unwrap();
+        let _ = run_code(&mut ctx1, call_huge, 100_000).unwrap();
+        assert!(ctx2.last_call_gas.unwrap() < ctx1.last_call_gas.unwrap());
     }
 }

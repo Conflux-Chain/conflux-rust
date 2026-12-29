@@ -7,8 +7,9 @@ use revm_primitives::hardfork::SpecId;
 
 /// Maps a Conflux [`Spec`] to the closest REVM [`SpecId`].
 ///
-/// Phase 1 targets `align_evm` and post-Berlin hardforks (Berlin through Osaka).
-/// Fine-grained pre-Berlin / Conflux CIP opcode gating is refined in Phase 2.
+/// Phase 2 handles all Conflux CIP gating and gas schedules directly in
+/// `cfx_instruction_table`, while `spec_to_revm_spec_id` provides
+/// `SpecId >= ISTANBUL` for the remaining standard opcodes.
 pub fn spec_to_revm_spec_id(spec: &Spec) -> SpecId {
     if spec.cip166 {
         SpecId::OSAKA

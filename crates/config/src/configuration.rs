@@ -11,7 +11,10 @@ use parking_lot::RwLock;
 use rand::Rng;
 
 use cfx_addr::{cfx_addr_decode, Network};
-use cfx_executor::{machine::Machine, spec::CommonParams};
+use cfx_executor::{
+    machine::{Machine, VmEngine},
+    spec::CommonParams,
+};
 use cfx_internal_common::{
     ChainIdParams, ChainIdParamsInner, ChainIdParamsOneChainInner,
 };
@@ -468,6 +471,7 @@ build_config! {
             ProvideExtraSnapshotSyncConfig::parse_config_list)
         (node_type, (Option<NodeType>), None, NodeType::from_str)
         (public_rpc_apis, (ApiSet), ApiSet::Safe, ApiSet::from_str)
+        (vm_engine, (VmEngine), VmEngine::Legacy, VmEngine::from_str)
         (public_evm_rpc_apis, (RpcModuleSelection), RpcModuleSelection::Evm, RpcModuleSelection::from_str)
         (single_mpt_space, (Option<Space>), None, Space::from_str)
     }

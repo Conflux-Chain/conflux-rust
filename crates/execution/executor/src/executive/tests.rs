@@ -2482,6 +2482,7 @@ mod revm_dual_diff_tests {
         spec.cip645.eip3860 = true;
         spec.cip645.fix_eip5656 = true;
         spec.cip645.blockhash_gas = true;
+        spec.cip645.opcode_update = true;
         spec.cip119 = true;
         spec.cip1559 = true;
         spec.cancun_opcodes = true;
@@ -2725,5 +2726,277 @@ mod revm_dual_diff_tests {
             })
         };
         compare_frame_results(&mk(4800), &mk(9600), &params);
+    }
+
+    #[test]
+    fn compare_frame_results_allows_exceptional_halt_precedence_diff() {
+        let params = call_params(
+            Address::from_low_u64_be(1),
+            Address::from_low_u64_be(2),
+            Vec::new(),
+        );
+        let legacy: FrameResult = Err(vm::Error::StackUnderflow {
+            instruction: "ADD",
+            wanted: 2,
+            on_stack: 0,
+        });
+        let revm: FrameResult = Err(vm::Error::OutOfGas);
+        compare_frame_results(&legacy, &revm, &params);
+    }
+
+    #[test]
+    #[should_panic(expected = "DualDiff error variant mismatch")]
+    fn compare_frame_results_panics_on_non_halt_error_mismatch() {
+        let params = call_params(
+            Address::from_low_u64_be(1),
+            Address::from_low_u64_be(2),
+            Vec::new(),
+        );
+        let legacy: FrameResult =
+            Err(vm::Error::NonceOverflow(Address::from_low_u64_be(1)));
+        let revm: FrameResult = Err(vm::Error::OutOfGas);
+        compare_frame_results(&legacy, &revm, &params);
+    }
+
+    fn space_call_params(
+        space: Space, sender: Address, target: Address, code: Vec<u8>,
+    ) -> ActionParams {
+        let mut p = call_params(sender, target, code);
+        p.space = space;
+        p
+    }
+
+    fn setup_space_contract(
+        state: &mut State, space: Space, addr: Address, code: Vec<u8>,
+    ) {
+        let ws = addr.with_space(space);
+        state.new_contract_with_code(&ws, U256::zero()).unwrap();
+        state
+            .init_code(&ws, code, Address::zero(), MOCK_TX_HASH)
+            .unwrap();
+    }
+
+    #[test]
+    fn dual_diff_historical_cips_and_dual_space() {
+        let sender = Address::from_low_u64_be(0x1010);
+        let mut env = make_env();
+        env.number = 123;
+        env.epoch_height = 456;
+
+        let mut state = get_state_for_genesis_write();
+        state
+            .add_balance(&sender.with_native_space(), &U256::from(10_000_000u64))
+            .unwrap();
+        state
+            .add_balance(&sender.with_evm_space(), &U256::from(10_000_000u64))
+            .unwrap();
+
+        // 1. Genesis Core Space: EIP-2315 + pre-CIP-645 SLOAD/BALANCE/NUMBER/CREATE
+        let mut genesis_spec = Spec::genesis_spec();
+        genesis_spec.overwrite_gas_plan_by_cip();
+        let sub_addr = Address::from_low_u64_be(0x4001);
+        let sub_code = vec![0x60, 0x04, 0x5e, 0x00, 0x5c, 0x5d];
+        setup_space_contract(&mut state, Space::Native, sub_addr, sub_code.clone());
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &genesis_spec,
+            space_call_params(Space::Native, sender, sub_addr, sub_code),
+        );
+        assert!(l.is_ok());
+
+        let core_ops_addr = Address::from_low_u64_be(0x4002);
+        // NUMBER, BALANCE(self), SLOAD(0), CREATE(0,0,1), MSTORE, RETURN
+        let core_ops_code = vec![
+            0x43, 0x30, 0x31, 0x01, 0x60, 0x00, 0x54, 0x01, 0x60, 0x01, 0x60,
+            0x00, 0x60, 0x00, 0xf0, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60,
+            0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            core_ops_addr,
+            core_ops_code.clone(),
+        );
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &genesis_spec,
+            space_call_params(
+                Space::Native,
+                sender,
+                core_ops_addr,
+                core_ops_code,
+            ),
+        );
+        assert!(l.is_ok());
+
+        // 2. CIP-119 (PUSH0 enabled vs disabled)
+        let push0_addr = Address::from_low_u64_be(0x4003);
+        let push0_code = vec![0x5f, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            push0_addr,
+            push0_code.clone(),
+        );
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &genesis_spec,
+            space_call_params(Space::Native, sender, push0_addr, push0_code.clone()),
+        );
+        assert!(l.is_err());
+        let mut cip119_spec = genesis_spec.clone();
+        cip119_spec.cip119 = true;
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &cip119_spec,
+            space_call_params(Space::Native, sender, push0_addr, push0_code),
+        );
+        assert!(l.is_ok());
+
+        // 3. Cancun pre-CIP-154/pre-CIP-645 vs post-CIP-154/pre-CIP-645
+        let mut cancun_pre = Spec::genesis_spec();
+        cancun_pre.cip119 = true;
+        cancun_pre.cip1559 = true;
+        cancun_pre.cancun_opcodes = true;
+        cancun_pre.cip154 = false;
+        cancun_pre.overwrite_gas_plan_by_cip();
+
+        let tload_addr = Address::from_low_u64_be(0x4004);
+        // SSTORE(0, 9), TSTORE(0, 42), TLOAD(0), MCOPY(0, 64, 32), BASEFEE, RETURN
+        let tload_code = vec![
+            0x60, 0x09, 0x60, 0x00, 0x55, 0x60, 0x2a, 0x60, 0x00, 0x5d, 0x60,
+            0x00, 0x5c, 0x60, 0x20, 0x60, 0x40, 0x60, 0x00, 0x5e, 0x48, 0x01,
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            tload_addr,
+            tload_code.clone(),
+        );
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &cancun_pre,
+            space_call_params(Space::Ethereum, sender, tload_addr, tload_code.clone()),
+        );
+        assert!(l.is_ok());
+        let mut cancun_post154 = cancun_pre.clone();
+        cancun_post154.cip154 = true;
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &cancun_post154,
+            space_call_params(Space::Ethereum, sender, tload_addr, tload_code),
+        );
+        assert!(l.is_ok());
+
+        // 4. Post-CIP-645 with align_evm = false (evm_gas_ratio = 2) on both spaces
+        let mut cip645_spec = make_espace_cancun_spec();
+        cip645_spec.align_evm = false;
+        cip645_spec.evm_gas_ratio = 2;
+        cip645_spec.overwrite_gas_plan_by_cip();
+        let es_addr = Address::from_low_u64_be(0x4005);
+        // NUMBER, SSTORE(0, 5), SLOAD(0), EXTCODESIZE(self), EXTCODEHASH(0x9999), RETURN
+        let es_code = vec![
+            0x43, 0x60, 0x05, 0x60, 0x00, 0x55, 0x60, 0x00, 0x54, 0x01, 0x30,
+            0x3b, 0x01, 0x61, 0x99, 0x99, 0x3f, 0x01, 0x60, 0x00, 0x52, 0x60,
+            0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(&mut state, Space::Native, es_addr, es_code.clone());
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            es_addr,
+            es_code.clone(),
+        );
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &cip645_spec,
+            space_call_params(Space::Native, sender, es_addr, es_code.clone()),
+        );
+        assert!(l.is_ok());
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &cip645_spec,
+            space_call_params(Space::Ethereum, sender, es_addr, es_code),
+        );
+        assert!(l.is_ok());
+
+        // 5. CIP-7702 skipped call delegation warming (false and true)
+        let delegator = Address::from_low_u64_be(0x4010);
+        let delegate_target = Address::from_low_u64_be(0x4011);
+        let mut del_code = vec![0xef, 0x01, 0x00];
+        del_code.extend_from_slice(&delegate_target.0);
+        setup_space_contract(&mut state, Space::Ethereum, delegator, del_code);
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            delegate_target,
+            vec![0x00],
+        );
+        let skip_caller = Address::from_low_u64_be(0x4012);
+        // First CALL to delegator with value > balance (skipped!), then BALANCE(delegate_target)
+        let skip_code = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x61,
+            0x40, 0x10, 0x61, 0x50, 0x00, 0xf1, 0x50, 0x61, 0x40, 0x11, 0x31,
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            skip_caller,
+            skip_code.clone(),
+        );
+        let mut spec_7702 = make_espace_cancun_spec();
+        spec_7702.cip7702 = true;
+        spec_7702.warm_skipped_call_delegation = false;
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &spec_7702,
+            space_call_params(
+                Space::Ethereum,
+                sender,
+                skip_caller,
+                skip_code.clone(),
+            ),
+        );
+        assert!(l.is_ok());
+        spec_7702.warm_skipped_call_delegation = true;
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &spec_7702,
+            space_call_params(Space::Ethereum, sender, skip_caller, skip_code),
+        );
+        assert!(l.is_ok());
+
+        // 6. CIP-166 (CLZ)
+        let mut osaka_spec = spec_7702;
+        osaka_spec.cip166 = true;
+        let clz_addr = Address::from_low_u64_be(0x4020);
+        let clz_code = vec![
+            0x60, 0x08, 0x1e, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            clz_addr,
+            clz_code.clone(),
+        );
+        let (l, _) = run_dual_diff(
+            &mut state,
+            &env,
+            &osaka_spec,
+            space_call_params(Space::Ethereum, sender, clz_addr, clz_code),
+        );
+        assert_eq!(U256::from_big_endian(&l.unwrap().return_data), U256::from(252u64));
     }
 }

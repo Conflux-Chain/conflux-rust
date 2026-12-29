@@ -13,8 +13,10 @@ use alloy_primitives::{
     Address as RevmAddress, Log, B256, U256 as RevmU256,
 };
 use revm_primitives::{StorageKey, StorageValue};
+use cfx_bytes::Bytes as CfxBytes;
 use cfx_types::{Address, Space, H256, U256};
 use cfx_vm_types::{self as vm, ActionParams};
+use std::sync::Arc;
 use revm_context_interface::{
     context::{SStoreResult, SelfDestructResult, StateLoad},
     host::LoadError,
@@ -23,17 +25,31 @@ use revm_context_interface::{
 };
 
 /// Conflux-specific host extension used by custom instruction overrides
-/// (`SSTORE`, `SELFDESTRUCT`, `BLOCKHASH`).
+/// (`SSTORE`, `SLOAD`, `BALANCE`, `EXTCODE*`, `SELFDESTRUCT`, `BLOCKHASH`,
+/// `CALL*`, `CREATE*`, `BEGINSUB`/`TLOAD`, `RETURNSUB`/`TSTORE`,
+/// `JUMPSUB`/`MCOPY`, and CIP-gated opcodes).
 pub trait CfxHostExt {
     fn cfx_spec(&self) -> &vm::Spec;
     fn cfx_space(&self) -> Space;
     fn cfx_env(&self) -> &vm::Env;
     fn cfx_is_static_or_reentrancy(&self) -> bool;
+    fn cfx_balance(&mut self, addr: &Address) -> Result<U256, LoadError>;
+    fn cfx_extcode(
+        &mut self, addr: &Address,
+    ) -> Result<Option<Arc<CfxBytes>>, LoadError>;
+    fn cfx_extcodesize(&mut self, addr: &Address) -> Result<usize, LoadError>;
+    fn cfx_extcodehash(&mut self, addr: &Address) -> Result<H256, LoadError>;
     fn cfx_storage_at(&mut self, key: &H256) -> Result<U256, LoadError>;
     fn cfx_origin_storage_at(
         &mut self, key: &H256,
     ) -> Result<Option<U256>, LoadError>;
     fn cfx_set_storage(
+        &mut self, key: H256, value: U256,
+    ) -> Result<(), LoadError>;
+    fn cfx_transient_storage_at(
+        &mut self, key: &H256,
+    ) -> Result<U256, LoadError>;
+    fn cfx_transient_set_storage(
         &mut self, key: H256, value: U256,
     ) -> Result<(), LoadError>;
     fn cfx_is_warm_storage_entry(
@@ -91,6 +107,28 @@ impl<'a> CfxHostExt for RevmHost<'a> {
         self.context.is_static_or_reentrancy()
     }
 
+    fn cfx_balance(&mut self, addr: &Address) -> Result<U256, LoadError> {
+        self.context.balance(addr).map_err(|e| self.record_err(e))
+    }
+
+    fn cfx_extcode(
+        &mut self, addr: &Address,
+    ) -> Result<Option<Arc<CfxBytes>>, LoadError> {
+        self.context.extcode(addr).map_err(|e| self.record_err(e))
+    }
+
+    fn cfx_extcodesize(&mut self, addr: &Address) -> Result<usize, LoadError> {
+        self.context
+            .extcodesize(addr)
+            .map_err(|e| self.record_err(e))
+    }
+
+    fn cfx_extcodehash(&mut self, addr: &Address) -> Result<H256, LoadError> {
+        self.context
+            .extcodehash(addr)
+            .map_err(|e| self.record_err(e))
+    }
+
     fn cfx_storage_at(&mut self, key: &H256) -> Result<U256, LoadError> {
         self.context
             .storage_at(&key[..])
@@ -110,6 +148,22 @@ impl<'a> CfxHostExt for RevmHost<'a> {
     ) -> Result<(), LoadError> {
         self.context
             .set_storage(key.0.to_vec(), value)
+            .map_err(|e| self.record_err(e))
+    }
+
+    fn cfx_transient_storage_at(
+        &mut self, key: &H256,
+    ) -> Result<U256, LoadError> {
+        self.context
+            .transient_storage_at(&key[..])
+            .map_err(|e| self.record_err(e))
+    }
+
+    fn cfx_transient_set_storage(
+        &mut self, key: H256, value: U256,
+    ) -> Result<(), LoadError> {
+        self.context
+            .transient_set_storage(key.0.to_vec(), value)
             .map_err(|e| self.record_err(e))
     }
 
@@ -188,7 +242,11 @@ impl<'a> Host for RevmHost<'a> {
     }
 
     fn block_number(&self) -> RevmU256 {
-        RevmU256::from(self.context.env().number)
+        let num = match self.context.space() {
+            Space::Native => self.context.env().number,
+            Space::Ethereum => self.context.env().epoch_height,
+        };
+        RevmU256::from(num)
     }
 
     fn timestamp(&self) -> RevmU256 {

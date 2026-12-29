@@ -317,7 +317,7 @@ pub fn initialize_common_modules(
     };
 
     let consensus_conf = conf.consensus_config();
-    let vm = VmFactory::new(1024 * 32);
+    let vm = VmFactory::new_with_engine(1024 * 32, conf.raw_conf.vm_engine);
     let machine = Arc::new(Machine::new_with_builtin(conf.common_params(), vm));
 
     let genesis_block = genesis_block(

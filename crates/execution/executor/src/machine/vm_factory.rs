@@ -5,6 +5,7 @@
 use cfx_revm_adapter::RevmFactory;
 use cfx_vm_interpreter::{Factory as EvmFactory, VMType};
 use cfx_vm_types::{ActionParams, Exec, Spec};
+use std::str::FromStr;
 
 /// Selects which EVM execution engine runs bytecode frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,6 +14,22 @@ pub enum VmEngine {
     Legacy,
     Revm,
     DualDiff,
+}
+
+impl FromStr for VmEngine {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "legacy" => Ok(VmEngine::Legacy),
+            "revm" => Ok(VmEngine::Revm),
+            "dual-diff" | "dual_diff" => Ok(VmEngine::DualDiff),
+            other => Err(format!(
+                "Invalid vm_engine '{}': expected legacy, revm, or dual-diff",
+                other
+            )),
+        }
+    }
 }
 
 /// Virtual machine factory
