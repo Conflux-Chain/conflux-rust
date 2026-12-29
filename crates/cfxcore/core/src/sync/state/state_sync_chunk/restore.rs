@@ -165,6 +165,12 @@ impl Restorer {
 
         if let Some(v2_restorer) = self.v2_restorer.take() {
             v2_restorer.finalize()?;
+            // Reclaim the redundant v1 SQLite snapshot once v2 RocksDB holds
+            // the verified state.
+            let _ = storage_manager
+                .get_snapshot_manager()
+                .get_snapshot_db_manager()
+                .destroy_snapshot(&self.snapshot_epoch_id);
         }
 
         debug!("Completed snapshot restoration.");

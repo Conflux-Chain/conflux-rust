@@ -792,3 +792,105 @@ fn test_v2_streaming_snapshot_restore_matches_merkle_root() {
     bad_restorer.append_chunk(&keys1, &vals1).unwrap();
     assert!(bad_restorer.finalize().is_err());
 }
+
+#[test]
+fn test_v2_reverse_diff_pruned_and_no_snapshot_kv_duplication() {
+    use super::rocksdb_store::{CF_REVERSE_DIFF, CF_SNAPSHOT_KV};
+
+    let dir = TempDir::new();
+    let dir_str = dir.path().to_str().unwrap();
+    let snap = 5u32;
+
+    let last_sr;
+    let last_ep;
+    let addr = addr_bytes(7);
+    let key_a = StorageKey::AccountKey(&addr).with_native_space();
+    let key_raw = key_a.to_key_bytes();
+    let expected_val: Box<[u8]>;
+    {
+        let mut conf =
+            StorageConfiguration::new_default(dir_str, snap, snap as u64 * 10);
+        conf.storage_engine = StorageEngine::V2;
+        conf.v2_archive_history = true;
+        let m = Arc::new(StateManager::new(conf).unwrap());
+
+        let g = epoch_id_from_u64(1);
+        let mut st = m.get_state_for_genesis_write();
+        st.set(key_a, b"v1".to_vec().into_boxed_slice()).unwrap();
+        let mut sr = st.compute_state_root().unwrap();
+        st.commit(g).unwrap();
+
+        let mut parent = g;
+        let mut final_val = b"v1".to_vec().into_boxed_slice();
+        // Run 40 epochs (8 snapshot windows of size 5 -> 6+ transitions).
+        for h in 2..=40u64 {
+            let mut s = m
+                .get_state_for_next_epoch(
+                    StateIndex::new_for_next_epoch(&parent, &sr, h - 1, snap),
+                    false,
+                )
+                .unwrap()
+                .unwrap();
+            let v = format!("val-h{}", h).into_bytes().into_boxed_slice();
+            s.set(key_a, v.clone()).unwrap();
+            final_val = v;
+            sr = s.compute_state_root().unwrap();
+            let ep = epoch_id_from_u64(h);
+            s.commit(ep).unwrap();
+            parent = ep;
+        }
+        last_sr = sr;
+        last_ep = parent;
+        expected_val = final_val;
+
+        let v2 = m.get_v2_manager().unwrap();
+        // CF_SNAPSHOT_KV must stay completely empty (no 2x duplication).
+        let snap_kv_entries = v2.db.scan_prefix_cf(CF_SNAPSHOT_KV, &[]).unwrap();
+        assert!(
+            snap_kv_entries.is_empty(),
+            "CF_SNAPSHOT_KV must remain empty, got {} entries",
+            snap_kv_entries.len()
+        );
+
+        // CF_REVERSE_DIFF must be bounded to the last 2 snapshot windows.
+        let retained_eps = v2.reverse_diff_epochs.read().clone();
+        assert_eq!(retained_eps.len(), 2);
+        let rev_entries = v2.db.scan_prefix_cf(CF_REVERSE_DIFF, &[]).unwrap();
+        assert!(!rev_entries.is_empty());
+        for (rk, _) in &rev_entries {
+            let prefix = &rk[..32];
+            assert!(
+                retained_eps.iter().any(|ep| ep.as_bytes() == prefix),
+                "stale reverse_diff prefix found"
+            );
+        }
+    }
+
+    // Reopen and verify tip overlay, state reads, and archive history survive restart.
+    let mut conf =
+        StorageConfiguration::new_default(dir_str, snap, snap as u64 * 10);
+    conf.storage_engine = StorageEngine::V2;
+    conf.v2_archive_history = true;
+    let m2 = Arc::new(StateManager::new(conf).unwrap());
+    let ro = m2
+        .get_state_no_commit(
+            StateIndex::new_for_readonly(&last_ep, &last_sr),
+            false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ro.get(key_a).unwrap().as_deref(),
+        Some(expected_val.as_ref())
+    );
+    let v2 = m2.get_v2_manager().unwrap();
+    assert_eq!(
+        v2.archive_get_at_height(1, &key_raw).unwrap().as_deref(),
+        Some(b"v1".as_slice())
+    );
+    assert_eq!(
+        v2.archive_get_at_height(40, &key_raw).unwrap().as_deref(),
+        Some(expected_val.as_ref())
+    );
+}

@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     ops::Bound,
     path::Path,
@@ -56,6 +56,8 @@ const ALL_CFS: [&str; 8] = [
 pub const META_CURRENT_SNAPSHOT_EPOCH: &[u8] = b"current_snapshot_epoch";
 pub const META_CURRENT_SNAPSHOT_ROOT: &[u8] = b"current_snapshot_root";
 pub const META_FLAT_TIP_EPOCH: &[u8] = b"flat_tip_epoch";
+pub const META_FLAT_OVERLAY: &[u8] = b"flat_overlay";
+pub const META_REVERSE_DIFF_EPOCHS: &[u8] = b"reverse_diff_epochs";
 pub const META_SNAPSHOT_ROOT_PREFIX: &[u8] = b"snapshot_root_";
 pub const META_STAGE_PROGRESS: &[u8] = b"stage_progress";
 pub const META_WINDOW_CHECKPOINT: &[u8] = b"window_checkpoint";
@@ -244,14 +246,16 @@ impl V2RocksDb {
         self.get_cf(CF_FLAT_STATE, key)
     }
 
+    /// Canonical snapshot KV is served directly from `CF_FLAT_STATE` (which on
+    /// disk always equals `current_snapshot_epoch`), avoiding a 2x duplicate copy.
     pub fn get_snapshot_kv(&self, key: &[u8]) -> Result<Option<Box<[u8]>>> {
-        self.get_cf(CF_SNAPSHOT_KV, key)
+        self.get_cf(CF_FLAT_STATE, key)
     }
 
     pub fn scan_snapshot_kv_range(
         &self, lower_incl: &[u8], upper_excl: Option<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Box<[u8]>)>> {
-        self.scan_range_cf(CF_SNAPSHOT_KV, lower_incl, upper_excl)
+        self.scan_range_cf(CF_FLAT_STATE, lower_incl, upper_excl)
     }
 
     pub fn get_meta(&self, key: &[u8]) -> Result<Option<Box<[u8]>>> {
@@ -356,9 +360,14 @@ impl V2RocksDb {
         }
     }
 
-    /// Atomically commit a snapshot transition: in-place `snapshot_mpt` updates,
-    /// `snapshot_kv` updates, `reverse_diff` rollback log, flushed `flat_state`
-    /// dirty entries, and `meta` pointers.
+    /// Atomically commit a snapshot transition: in-place `CF_SNAPSHOT_MPT` updates,
+    /// canonical `CF_FLAT_STATE` snapshot updates (single copy; no `CF_SNAPSHOT_KV`
+    /// duplication), bounded `CF_REVERSE_DIFF` rollback log (pruning expired
+    /// snapshot prefixes), and `CF_META` pointers.
+    ///
+    /// Returns the previous snapshot values for every modified key so
+    /// `FlatStateManager::on_snapshot_advanced` can keep its in-memory tip overlay
+    /// consistent.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_snapshot_transition(
         &self,
@@ -368,18 +377,32 @@ impl V2RocksDb {
         mpt_reverse_diff: BTreeMap<Vec<u8>, Option<Box<[u8]>>>,
         kv_deletes: &[(Vec<u8>, ())],
         kv_sets: &[(Vec<u8>, Box<[u8]>)],
-        flat_dirty_ops: &[(Vec<u8>, Option<Box<[u8]>>)],
-        flat_tip_epoch: &EpochId,
-    ) -> Result<()> {
+        prune_reverse_diff_epochs: &[EpochId],
+        encoded_reverse_diff_epochs: &[u8],
+    ) -> Result<HashMap<Vec<u8>, Option<Box<[u8]>>>> {
         let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
-        let cf_kv = self.cf(CF_SNAPSHOT_KV);
-        let cf_rev = self.cf(CF_REVERSE_DIFF);
         let cf_flat = self.cf(CF_FLAT_STATE);
+        let cf_rev = self.cf(CF_REVERSE_DIFF);
         let cf_meta = self.cf(CF_META);
 
         let batch = WriteBatch::default();
 
-        // 1. Snapshot MPT node updates & reverse diff.
+        // 1. Prune expired reverse_diff prefixes in the same atomic batch.
+        for old_ep in prune_reverse_diff_epochs {
+            let prefix = old_ep.as_bytes();
+            let mut iter = self.inner.iter_cf_opt(cf_rev, default_read_opts());
+            iter.seek(SeekKey::Key(prefix)).map_err(map_rdb_err)?;
+            while iter.valid().map_err(map_rdb_err)? {
+                let k = iter.key();
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                batch.delete_cf(cf_rev, k).map_err(map_rdb_err)?;
+                iter.next().map_err(map_rdb_err)?;
+            }
+        }
+
+        // 2. Snapshot MPT node updates & reverse diff.
         for (k, v) in mpt_overlay {
             match v {
                 Some(bytes) => batch.put_cf(cf_mpt, &k, &bytes).map_err(map_rdb_err)?,
@@ -392,28 +415,24 @@ impl V2RocksDb {
             batch.put_cf(cf_rev, &rk, &rv).map_err(map_rdb_err)?;
         }
 
-        // 2. Snapshot KV updates & reverse diff.
+        // 3. Single canonical snapshot KV update directly in CF_FLAT_STATE.
+        let mut old_snapshot_vals =
+            HashMap::with_capacity(kv_deletes.len() + kv_sets.len());
         for (k, _) in kv_deletes {
-            let old_v = self.get_cf(CF_SNAPSHOT_KV, k)?;
+            let old_v = self.get_cf(CF_FLAT_STATE, k)?;
             let rk = Self::reverse_diff_key(new_snapshot_epoch, b'k', k);
             let rv = Self::encode_reverse_val(&old_v);
             batch.put_cf(cf_rev, &rk, &rv).map_err(map_rdb_err)?;
-            batch.delete_cf(cf_kv, k).map_err(map_rdb_err)?;
+            batch.delete_cf(cf_flat, k).map_err(map_rdb_err)?;
+            old_snapshot_vals.insert(k.clone(), old_v);
         }
         for (k, new_v) in kv_sets {
-            let old_v = self.get_cf(CF_SNAPSHOT_KV, k)?;
+            let old_v = self.get_cf(CF_FLAT_STATE, k)?;
             let rk = Self::reverse_diff_key(new_snapshot_epoch, b'k', k);
             let rv = Self::encode_reverse_val(&old_v);
             batch.put_cf(cf_rev, &rk, &rv).map_err(map_rdb_err)?;
-            batch.put_cf(cf_kv, k, new_v).map_err(map_rdb_err)?;
-        }
-
-        // 3. Flush dirty flat_state entries accumulated since last transition.
-        for (k, v) in flat_dirty_ops {
-            match v {
-                Some(bytes) => batch.put_cf(cf_flat, k, bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf_flat, k).map_err(map_rdb_err)?,
-            }
+            batch.put_cf(cf_flat, k, new_v).map_err(map_rdb_err)?;
+            old_snapshot_vals.insert(k.clone(), old_v);
         }
 
         // 4. Update metadata atomically.
@@ -424,7 +443,7 @@ impl V2RocksDb {
             .put_cf(cf_meta, META_CURRENT_SNAPSHOT_ROOT, new_snapshot_root.as_bytes())
             .map_err(map_rdb_err)?;
         batch
-            .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
+            .put_cf(cf_meta, META_REVERSE_DIFF_EPOCHS, encoded_reverse_diff_epochs)
             .map_err(map_rdb_err)?;
         batch
             .put_cf(
@@ -439,7 +458,9 @@ impl V2RocksDb {
 
         self.inner
             .write_opt(&batch, &default_write_opts())
-            .map_err(map_rdb_err)
+            .map_err(map_rdb_err)?;
+
+        Ok(old_snapshot_vals)
     }
 
     /// Roll back a previously committed snapshot transition using `CF_REVERSE_DIFF`.
@@ -452,7 +473,7 @@ impl V2RocksDb {
         }
 
         let cf_mpt = self.cf(CF_SNAPSHOT_MPT);
-        let cf_kv = self.cf(CF_SNAPSHOT_KV);
+        let cf_flat = self.cf(CF_FLAT_STATE);
         let cf_rev = self.cf(CF_REVERSE_DIFF);
         let batch = WriteBatch::default();
 
@@ -464,7 +485,7 @@ impl V2RocksDb {
             let orig_key = &full_key[33..];
             let target_cf = match kind {
                 b'm' => cf_mpt,
-                b'k' => cf_kv,
+                b'k' => cf_flat,
                 _ => continue,
             };
             match encoded_val[0] {
@@ -496,18 +517,16 @@ impl V2RocksDb {
         Ok(())
     }
 
-    pub fn flush_flat_state(
-        &self, ops: &[(Vec<u8>, Option<Box<[u8]>>)], flat_tip_epoch: &EpochId,
+    /// Persist the in-memory `flat_state` tip overlay and tip epoch in `CF_META`
+    /// without mutating the canonical snapshot stored in `CF_FLAT_STATE`.
+    pub fn save_flat_overlay(
+        &self, encoded_overlay: &[u8], flat_tip_epoch: &EpochId,
     ) -> Result<()> {
-        let cf_flat = self.cf(CF_FLAT_STATE);
         let cf_meta = self.cf(CF_META);
         let batch = WriteBatch::default();
-        for (k, v) in ops {
-            match v {
-                Some(bytes) => batch.put_cf(cf_flat, k, bytes).map_err(map_rdb_err)?,
-                None => batch.delete_cf(cf_flat, k).map_err(map_rdb_err)?,
-            }
-        }
+        batch
+            .put_cf(cf_meta, META_FLAT_OVERLAY, encoded_overlay)
+            .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_FLAT_TIP_EPOCH, flat_tip_epoch.as_bytes())
             .map_err(map_rdb_err)?;
@@ -607,8 +626,8 @@ impl V2RocksDb {
             .map_err(map_rdb_err)
     }
 
-    /// Write a verified snapshot sync chunk directly into both `CF_SNAPSHOT_KV`
-    /// and `CF_FLAT_STATE` in one atomic batch.
+    /// Write a verified snapshot sync chunk directly into the single canonical
+    /// `CF_FLAT_STATE` table in one atomic batch.
     pub fn write_snapshot_restore_chunk(
         &self, keys: &[Vec<u8>], values: &[Vec<u8>],
     ) -> Result<()> {
@@ -622,11 +641,9 @@ impl V2RocksDb {
         if keys.is_empty() {
             return Ok(());
         }
-        let cf_kv = self.cf(CF_SNAPSHOT_KV);
         let cf_flat = self.cf(CF_FLAT_STATE);
         let batch = WriteBatch::default();
         for (k, v) in keys.iter().zip(values.iter()) {
-            batch.put_cf(cf_kv, k, v).map_err(map_rdb_err)?;
             batch.put_cf(cf_flat, k, v).map_err(map_rdb_err)?;
         }
         self.inner
@@ -659,6 +676,9 @@ impl V2RocksDb {
             .map_err(map_rdb_err)?;
         batch
             .put_cf(cf_meta, META_FLAT_TIP_EPOCH, snapshot_epoch_id.as_bytes())
+            .map_err(map_rdb_err)?;
+        batch
+            .put_cf(cf_meta, META_FLAT_OVERLAY, &0u32.to_be_bytes())
             .map_err(map_rdb_err)?;
         batch
             .put_cf(

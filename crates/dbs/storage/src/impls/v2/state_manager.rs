@@ -3,8 +3,11 @@
 // See http://www.gnu.org/licenses/
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use fallible_iterator::FallibleIterator;
@@ -20,10 +23,10 @@ use super::{
     delta_mpt::{V2DeltaMpt, V2TrieNode},
     flat_state::FlatStateManager,
     rocksdb_store::{
-        RocksDbSnapshotMpt, V2RocksDb, CF_FLAT_STATE, CF_SNAPSHOT_KV,
-        CF_SNAPSHOT_MPT, META_CURRENT_SNAPSHOT_EPOCH,
-        META_CURRENT_SNAPSHOT_ROOT, META_FLAT_TIP_EPOCH,
-        META_SNAPSHOT_ROOT_PREFIX,
+        RocksDbSnapshotMpt, V2RocksDb, CF_FLAT_STATE, CF_REVERSE_DIFF,
+        CF_SNAPSHOT_KV, CF_SNAPSHOT_MPT, META_CURRENT_SNAPSHOT_EPOCH,
+        META_CURRENT_SNAPSHOT_ROOT, META_FLAT_OVERLAY, META_FLAT_TIP_EPOCH,
+        META_REVERSE_DIFF_EPOCHS, META_SNAPSHOT_ROOT_PREFIX,
     },
     state::V2State,
 };
@@ -85,6 +88,8 @@ pub struct V2StateManager {
     pub snapshot_roots_by_epoch: RwLock<HashMap<EpochId, MerkleHash>>,
     pub current_snapshot_epoch: RwLock<EpochId>,
     pub current_snapshot_root: RwLock<MerkleHash>,
+    pub reverse_diff_epochs: RwLock<VecDeque<EpochId>>,
+    reverse_diff_pruned_since_compact: AtomicUsize,
     snapshot_transition_lock: Mutex<()>,
 }
 
@@ -121,6 +126,15 @@ impl V2StateManager {
         snapshot_roots_by_epoch.insert(current_snapshot_epoch, current_snapshot_root);
 
         let epochs = Self::restore_window_epochs(&db)?;
+        let reverse_diff_epochs = db
+            .get_meta(META_REVERSE_DIFF_EPOCHS)?
+            .map(|b| decode_epoch_queue(&b))
+            .unwrap_or_default();
+        let mut flat_state = FlatStateManager::new(db.clone(), flat_tip_epoch);
+        if let Some(overlay_bytes) = db.get_meta(META_FLAT_OVERLAY)? {
+            let ops = decode_flat_overlay(&overlay_bytes)?;
+            flat_state.restore_tip_overlay(ops);
+        }
         let archive = if conf.v2_archive_history {
             Some(RwLock::new(V2ArchiveStore::open(db.clone())?))
         } else {
@@ -129,13 +143,15 @@ impl V2StateManager {
 
         Ok(Self {
             conf: conf.clone(),
-            db: db.clone(),
-            flat_state: RwLock::new(FlatStateManager::new(db, flat_tip_epoch)),
+            db,
+            flat_state: RwLock::new(flat_state),
             archive,
             epochs: RwLock::new(epochs),
             snapshot_roots_by_epoch: RwLock::new(snapshot_roots_by_epoch),
             current_snapshot_epoch: RwLock::new(current_snapshot_epoch),
             current_snapshot_root: RwLock::new(current_snapshot_root),
+            reverse_diff_epochs: RwLock::new(reverse_diff_epochs),
+            reverse_diff_pruned_since_compact: AtomicUsize::new(0),
             snapshot_transition_lock: Mutex::new(()),
         })
     }
@@ -427,21 +443,45 @@ impl V2StateManager {
             )?;
         let (mpt_overlay, mpt_reverse_diff) = mpt.into_changes();
 
-        let (flat_dirty_ops, flat_tip_epoch) = {
-            let mut flat = self.flat_state.write();
-            (flat.take_dirty_batch_for_flush(), flat.tip_epoch())
+        let max_reverse_diff_windows =
+            2 + self.conf.additional_maintained_snapshot_count as usize;
+        let (prune_reverse_diff_epochs, encoded_reverse_diff_epochs) = {
+            let mut q = self.reverse_diff_epochs.write();
+            q.push_back(*target_snapshot_epoch);
+            let mut pruned = Vec::new();
+            while q.len() > max_reverse_diff_windows {
+                if let Some(old_ep) = q.pop_front() {
+                    pruned.push(old_ep);
+                }
+            }
+            (pruned, encode_epoch_queue(&q))
         };
 
-        self.db.commit_snapshot_transition(
+        let old_snapshot_vals = self.db.commit_snapshot_transition(
             target_snapshot_epoch,
             &new_snapshot_root,
             mpt_overlay,
             mpt_reverse_diff,
             &delete_keys,
             &set_keys,
-            &flat_dirty_ops,
-            &flat_tip_epoch,
+            &prune_reverse_diff_epochs,
+            &encoded_reverse_diff_epochs,
         )?;
+        self.flat_state.write().on_snapshot_advanced(
+            &delete_keys,
+            &set_keys,
+            &old_snapshot_vals,
+        );
+        if !prune_reverse_diff_epochs.is_empty() {
+            let prev = self
+                .reverse_diff_pruned_since_compact
+                .fetch_add(prune_reverse_diff_epochs.len(), Ordering::Relaxed);
+            if prev + prune_reverse_diff_epochs.len() >= 4 {
+                self.reverse_diff_pruned_since_compact
+                    .store(0, Ordering::Relaxed);
+                let _ = self.db.compact_cf(CF_REVERSE_DIFF);
+            }
+        }
         if let Some(archive) = &self.archive {
             archive.write().flush()?;
         }
@@ -560,12 +600,13 @@ impl V2StateManager {
     }
 
     pub fn graceful_shutdown(&self) {
-        let (flat_ops, flat_tip) = {
-            let mut flat = self.flat_state.write();
-            (flat.take_dirty_batch_for_flush(), flat.tip_epoch())
+        let (flat_overlay, flat_tip) = {
+            let flat = self.flat_state.read();
+            (flat.export_tip_overlay(), flat.tip_epoch())
         };
-        if let Err(e) = self.db.flush_flat_state(&flat_ops, &flat_tip) {
-            error!("v2 failed to flush flat_state on shutdown: {:?}", e);
+        let encoded_overlay = encode_flat_overlay(&flat_overlay);
+        if let Err(e) = self.db.save_flat_overlay(&encoded_overlay, &flat_tip) {
+            error!("v2 failed to persist flat_state overlay on shutdown: {:?}", e);
         }
         if let Some(archive) = &self.archive {
             if let Err(e) = archive.write().flush() {
@@ -725,6 +766,93 @@ fn h256_from_bytes(bytes: &[u8]) -> MerkleHash {
     let mut h = MerkleHash::zero();
     h.as_bytes_mut().copy_from_slice(&bytes[..32]);
     h
+}
+
+fn encode_epoch_queue(q: &VecDeque<EpochId>) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(4 + q.len() * 32);
+    buf.extend_from_slice(&(q.len() as u32).to_be_bytes());
+    for ep in q {
+        buf.extend_from_slice(ep.as_bytes());
+    }
+    buf
+}
+
+fn decode_epoch_queue(buf: &[u8]) -> VecDeque<EpochId> {
+    if buf.len() < 4 {
+        return VecDeque::new();
+    }
+    let count = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let mut q = VecDeque::with_capacity(count);
+    let mut pos = 4;
+    for _ in 0..count {
+        if pos + 32 > buf.len() {
+            break;
+        }
+        q.push_back(h256_from_bytes(&buf[pos..pos + 32]));
+        pos += 32;
+    }
+    q
+}
+
+fn encode_flat_overlay(ops: &[(Vec<u8>, Option<Box<[u8]>>)]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(ops.len() as u32).to_be_bytes());
+    for (k, v) in ops {
+        buf.extend_from_slice(&(k.len() as u32).to_be_bytes());
+        buf.extend_from_slice(k);
+        match v {
+            None => buf.push(0),
+            Some(bytes) => {
+                buf.push(1);
+                buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                buf.extend_from_slice(bytes);
+            }
+        }
+    }
+    buf
+}
+
+fn decode_flat_overlay(buf: &[u8]) -> Result<Vec<(Vec<u8>, Option<Box<[u8]>>)>> {
+    if buf.len() < 4 {
+        return Ok(Vec::new());
+    }
+    let count = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let mut pos = 4;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos + 4 > buf.len() {
+            return Err(Error::Msg("truncated flat overlay key len".into()));
+        }
+        let klen = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + klen + 1 > buf.len() {
+            return Err(Error::Msg("truncated flat overlay key".into()));
+        }
+        let key = buf[pos..pos + klen].to_vec();
+        pos += klen;
+        let tag = buf[pos];
+        pos += 1;
+        let val = match tag {
+            0 => None,
+            1 => {
+                if pos + 4 > buf.len() {
+                    return Err(Error::Msg("truncated flat overlay val len".into()));
+                }
+                let vlen =
+                    u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + vlen > buf.len() {
+                    return Err(Error::Msg("truncated flat overlay val".into()));
+                }
+                let v = buf[pos..pos + vlen].to_vec().into_boxed_slice();
+                pos += vlen;
+                Some(v)
+            }
+            t => return Err(Error::Msg(format!("invalid flat overlay tag {}", t))),
+        };
+        out.push((key, val));
+    }
+    Ok(out)
 }
 
 fn encode_epoch_meta(buf: &mut Vec<u8>, meta: &V2EpochMeta, delta_row: u64) {

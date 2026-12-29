@@ -281,8 +281,60 @@ impl FlatStateManager {
         }))
     }
 
-    pub fn take_dirty_batch_for_flush(&mut self) -> Vec<(Vec<u8>, Option<Box<[u8]>>)> {
-        self.dirty_keys.drain().collect()
+    /// Adjust the in-memory tip overlay after `CF_FLAT_STATE` on disk advances
+    /// from the previous snapshot to a new snapshot so that
+    /// `CF_FLAT_STATE + dirty_keys` continues to represent the exact `tip_epoch`.
+    pub fn on_snapshot_advanced(
+        &mut self,
+        kv_deletes: &[(Vec<u8>, ())],
+        kv_sets: &[(Vec<u8>, Box<[u8]>)],
+        old_snapshot_vals: &HashMap<Vec<u8>, Option<Box<[u8]>>>,
+    ) {
+        for (k, new_val) in kv_sets {
+            self.hot_cache.remove(k);
+            match self.dirty_keys.get(k) {
+                Some(Some(tip_val)) if tip_val.as_ref() == new_val.as_ref() => {
+                    self.dirty_keys.remove(k);
+                }
+                Some(_) => {}
+                None => {
+                    let old_val =
+                        old_snapshot_vals.get(k).cloned().flatten();
+                    self.dirty_keys.insert(k.clone(), old_val);
+                }
+            }
+        }
+        for (k, ()) in kv_deletes {
+            self.hot_cache.remove(k);
+            match self.dirty_keys.get(k) {
+                Some(None) => {
+                    self.dirty_keys.remove(k);
+                }
+                Some(_) => {}
+                None => {
+                    if let Some(Some(old_val)) = old_snapshot_vals.get(k) {
+                        self.dirty_keys
+                            .insert(k.clone(), Some(old_val.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn export_tip_overlay(&self) -> Vec<(Vec<u8>, Option<Box<[u8]>>)> {
+        self.dirty_keys
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn restore_tip_overlay(&mut self, ops: Vec<(Vec<u8>, Option<Box<[u8]>>)>) {
+        self.dirty_keys.clear();
+        self.hot_cache.clear();
+        for (k, v) in ops {
+            self.dirty_keys.insert(k.clone(), v.clone());
+            self.hot_cache.insert(k, v);
+        }
     }
 
     pub fn prune_diffs_below_height(&mut self, min_height: u64) {
