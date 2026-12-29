@@ -318,7 +318,13 @@ impl ConsensusExecutor {
                     sender,
                 }))
                 .expect("Cannot fail");
-            receiver.recv().map_err(|e| e.to_string())?.ok_or(
+            let wait_res = {
+                let _profile = cfx_internal_common::sync_profiler::scope(
+                    cfx_internal_common::sync_profiler::Stage::ConsensusWaitResult,
+                );
+                receiver.recv()
+            };
+            wait_res.map_err(|e| e.to_string())?.ok_or(
                 "Waiting for an execution result that is not enqueued!"
                     .to_string(),
             )
@@ -1008,11 +1014,16 @@ impl ConsensusExecutionHandler {
         // note: we need to persist before execution because in some cases,
         // execution is skipped. when `compute_epoch` is called, it is
         // guaranteed that `epoch_hash` is on the current pivot chain.
-        for (index, hash) in epoch_block_hashes.iter().enumerate() {
-            let block_number =
-                compute_block_number(start_block_number, index as u64);
-            self.data_man
-                .insert_hash_by_block_number(block_number, hash);
+        {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecHashByBlockNumDb,
+            );
+            for (index, hash) in epoch_block_hashes.iter().enumerate() {
+                let block_number =
+                    compute_block_number(start_block_number, index as u64);
+                self.data_man
+                    .insert_hash_by_block_number(block_number, hash);
+            }
         }
         let end_block_number =
             start_block_number + epoch_block_hashes.len() as u64 - 1;
@@ -1047,13 +1058,17 @@ impl ConsensusExecutionHandler {
         }
 
         // Get blocks in this epoch after skip checking
-        let epoch_blocks = self
-            .data_man
-            .blocks_by_hash_list(
-                epoch_block_hashes,
-                true, /* update_cache */
-            )
-            .expect("blocks exist");
+        let epoch_blocks = {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecLoadBlocks,
+            );
+            self.data_man
+                .blocks_by_hash_list(
+                    epoch_block_hashes,
+                    true, /* update_cache */
+                )
+                .expect("blocks exist")
+        };
         let pivot_block = epoch_blocks.last().expect("Not empty");
 
         debug!(
@@ -1062,9 +1077,13 @@ impl ConsensusExecutionHandler {
             epoch_blocks.len(),
         );
 
-        let mut state = self
-            .new_state(pivot_block, recover_mpt_during_construct_pivot_state)
-            .expect("Cannot init state");
+        let mut state = {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecNewState,
+            );
+            self.new_state(pivot_block, recover_mpt_during_construct_pivot_state)
+                .expect("Cannot init state")
+        };
 
         let epoch_receipts = self
             .process_epoch_transactions(
@@ -1078,43 +1097,63 @@ impl ConsensusExecutionHandler {
             // program may restart by itself.
             .expect("Can not handle db error in consensus, crashing.");
 
-        if let Some(reward_execution_info) = reward_execution_info {
-            let spec = self
-                .machine
-                .spec(end_block_number, pivot_block.block_header.height());
-            // Calculate the block reward for blocks inside the epoch
-            // All transaction fees are shared among blocks inside one epoch
-            self.process_rewards_and_fees(
-                &mut state,
-                &reward_execution_info,
-                epoch_hash,
-                on_local_pivot,
-                debug_record.as_deref_mut(),
-                spec,
+        {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecRewardsAndPos,
             );
+            if let Some(reward_execution_info) = reward_execution_info {
+                let spec = self
+                    .machine
+                    .spec(end_block_number, pivot_block.block_header.height());
+                // Calculate the block reward for blocks inside the epoch
+                // All transaction fees are shared among blocks inside one epoch
+                self.process_rewards_and_fees(
+                    &mut state,
+                    &reward_execution_info,
+                    epoch_hash,
+                    on_local_pivot,
+                    debug_record.as_deref_mut(),
+                    spec,
+                );
+            }
+
+            self.process_pos_interest(
+                &mut state,
+                &pivot_block.block_header,
+                end_block_number,
+            )
+            .expect("db error");
         }
 
-        self.process_pos_interest(
-            &mut state,
-            &pivot_block.block_header,
-            end_block_number,
-        )
-        .expect("db error");
-
-        let commit_result = state
-            .commit(*epoch_hash, debug_record.as_deref_mut())
-            .expect(&concat!(file!(), ":", line!(), ":", column!()));
+        let commit_result = {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecStateCommitTotal,
+            );
+            state
+                .commit(*epoch_hash, debug_record.as_deref_mut())
+                .expect(&concat!(file!(), ":", line!(), ":", column!()))
+        };
 
         if on_local_pivot {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecNotifyTxpool,
+            );
             self.notify_txpool(&commit_result, epoch_hash);
         };
 
-        self.data_man.insert_epoch_execution_commitment(
-            pivot_block.hash(),
-            commit_result.state_root.clone(),
-            compute_receipts_root(&epoch_receipts),
-            BlockHeaderBuilder::compute_block_logs_bloom_hash(&epoch_receipts),
-        );
+        {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecCommitmentDb,
+            );
+            self.data_man.insert_epoch_execution_commitment(
+                pivot_block.hash(),
+                commit_result.state_root.clone(),
+                compute_receipts_root(&epoch_receipts),
+                BlockHeaderBuilder::compute_block_logs_bloom_hash(
+                    &epoch_receipts,
+                ),
+            );
+        }
 
         let epoch_execution_commitment = self
             .data_man
@@ -1128,6 +1167,40 @@ impl ConsensusExecutionHandler {
             .state_availability_boundary
             .write()
             .adjust_upper_bound(&pivot_block.block_header);
+
+        if cfx_internal_common::sync_profiler::is_enabled() {
+            static START: std::sync::OnceLock<std::time::Instant> =
+                std::sync::OnceLock::new();
+            static EPOCHS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            static BLOCKS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            static TXS: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+
+            let start = START.get_or_init(std::time::Instant::now);
+            let e = EPOCHS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let b = BLOCKS.fetch_add(
+                epoch_blocks.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            ) + epoch_blocks.len() as u64;
+            let tx_cnt: u64 =
+                epoch_blocks.iter().map(|blk| blk.transactions.len() as u64).sum();
+            let t = TXS.fetch_add(tx_cnt, std::sync::atomic::Ordering::Relaxed) + tx_cnt;
+            let height = pivot_block.block_header.height();
+            if height > 0 && height % 1000 == 0 {
+                info!(
+                    "sync_profile @ height {}:\n{}",
+                    height,
+                    cfx_internal_common::sync_profiler::format_report(
+                        start.elapsed().as_nanos() as u64,
+                        e,
+                        b,
+                        t,
+                    )
+                );
+            }
+        }
     }
 
     fn update_on_skipped_execution(

@@ -6,6 +6,7 @@ members = [
     "bins/cfx_store",
     "bins/cfx_key",
     "bins/conflux",
+    "bins/sync_bench",
     # libs
     "crates/cfx_bytes",
     "crates/cfx_types",

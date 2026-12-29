@@ -400,6 +400,9 @@ mod impls {
         fn apply_changes_to_storage(
             &mut self, mut debug_record: Option<&mut ComputeEpochDebugRecord>,
         ) -> Result<()> {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::StateApplyStorage,
+            );
             let mut storage_layouts_to_rewrite = Default::default();
             let accessed_entries = &*self.accessed_entries.get_mut();
             // First of all, apply all changes to the underlying storage.

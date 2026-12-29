@@ -1598,6 +1598,9 @@ impl SynchronizationGraph {
         &self, header: &mut BlockHeader, need_to_verify: bool,
         bench_mode: bool, insert_to_consensus: bool, persistent: bool,
     ) -> (BlockHeaderInsertionResult, Vec<H256>) {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::SyncInsertHeader,
+        );
         let _timer = MeterTimer::time_func(SYNC_INSERT_HEADER.as_ref());
         self.statistics.inc_sync_graph_inserted_header_count();
         let inner = &mut *self.inner.write();
@@ -1869,6 +1872,9 @@ impl SynchronizationGraph {
         &self, block: Block, need_to_verify: bool, persistent: bool,
         recover_from_db: bool,
     ) -> BlockInsertionResult {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::SyncInsertBlock,
+        );
         let _timer = MeterTimer::time_func(SYNC_INSERT_BLOCK.as_ref());
         let hash = block.hash();
 

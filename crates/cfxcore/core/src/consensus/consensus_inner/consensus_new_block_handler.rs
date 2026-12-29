@@ -1738,6 +1738,9 @@ impl ConsensusNewBlockHandler {
         &self, inner: &mut ConsensusGraphInner, meter: &ConfirmationMeter,
         hash: &H256,
     ) {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::ConsensusOnNewBlock,
+        );
         let block_header = self
             .data_man
             .block_header_by_hash(hash)

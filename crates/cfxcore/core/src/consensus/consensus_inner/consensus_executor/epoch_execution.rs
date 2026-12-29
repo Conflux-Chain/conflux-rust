@@ -184,6 +184,9 @@ impl ConsensusExecutionHandler {
     fn prefetch_storage_for_execution(
         &self, state: &mut State, epoch_blocks: &Vec<Arc<Block>>,
     ) {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::ExecPrefetch,
+        );
         // Prefetch accounts for transactions.
         // The return value _prefetch_join_handles is used to join all threads
         // before the exit of this function.
@@ -343,10 +346,15 @@ impl ConsensusExecutionHandler {
         };
 
         env.transaction_hash = transaction.hash();
-        let execution_outcome =
-            ExecutiveContext::new(state, env, machine, &spec)
+        let execution_outcome = {
+            let _profile = cfx_internal_common::sync_profiler::scope(
+                cfx_internal_common::sync_profiler::Stage::ExecTxRevm,
+            );
+            let outcome = ExecutiveContext::new(state, env, machine, &spec)
                 .transact(transaction, options)?;
-        state.update_state_post_tx_execution(!spec.cip645.fix_eip1153);
+            state.update_state_post_tx_execution(!spec.cip645.fix_eip1153);
+            outcome
+        };
         execution_outcome.log(transaction, &block_context.block.hash());
 
         if let Some(burnt_fee) = execution_outcome
@@ -377,6 +385,9 @@ impl ConsensusExecutionHandler {
             return Ok(());
         }
 
+        let _tx_idx_profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::ExecTxIndexDb,
+        );
         let hash = transaction.hash();
 
         self.data_man.insert_transaction_index(
@@ -703,6 +714,9 @@ impl BlockProcessRecorder {
             return;
         }
 
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::ExecBlockResultDb,
+        );
         if executive_trace {
             data_man.insert_block_traces(
                 block.hash(),

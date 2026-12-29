@@ -1100,34 +1100,50 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
                 )?
             };
 
-            snapshot_kv_db.dump_delta_mpt(&delta_mpt)?;
+            {
+                let _profile = cfx_internal_common::sync_profiler::scope(
+                    cfx_internal_common::sync_profiler::Stage::SnapshotDumpDelta,
+                );
+                snapshot_kv_db.dump_delta_mpt(&delta_mpt)?;
+            }
             let _open_lock = self.copying_mpt_snapshot.lock();
-            snapshot_kv_db.direct_merge(
-                None,
-                &mut snapshot_mpt_db,
-                recover_mpt_with_kv_snapshot_exist,
-                self.reconstruct_snapshot_id_for_reboot
-                    .write()
-                    .take()
-                    .is_some_and(|v| v == snapshot_epoch_id),
-            )?
+            {
+                let _profile = cfx_internal_common::sync_profiler::scope(
+                    cfx_internal_common::sync_profiler::Stage::SnapshotDirectMerge,
+                );
+                snapshot_kv_db.direct_merge(
+                    None,
+                    &mut snapshot_mpt_db,
+                    recover_mpt_with_kv_snapshot_exist,
+                    self.reconstruct_snapshot_id_for_reboot
+                        .write()
+                        .take()
+                        .is_some_and(|v| v == snapshot_epoch_id),
+                )?
+            }
         } else {
             let (db_path, copied) = if recover_mpt_with_kv_snapshot_exist {
                 (new_snapshot_db_path.clone(), false)
             } else {
-                let copied = if let Ok(copy_type) = Self::try_copy_snapshot(
-                    self.get_snapshot_db_path(old_snapshot_epoch_id).as_path(),
-                    temp_db_path.as_path(),
-                    self.force_cow,
-                ) {
-                    cow = match copy_type {
-                        CopyType::Cow => true,
-                        _ => false,
-                    };
-                    debug!("copy on write state: {}", cow);
-                    true
-                } else {
-                    false
+                let copied = {
+                    let _profile = cfx_internal_common::sync_profiler::scope(
+                        cfx_internal_common::sync_profiler::Stage::SnapshotCopy,
+                    );
+                    if let Ok(copy_type) = Self::try_copy_snapshot(
+                        self.get_snapshot_db_path(old_snapshot_epoch_id)
+                            .as_path(),
+                        temp_db_path.as_path(),
+                        self.force_cow,
+                    ) {
+                        cow = match copy_type {
+                            CopyType::Cow => true,
+                            _ => false,
+                        };
+                        debug!("copy on write state: {}", cow);
+                        true
+                    } else {
+                        false
+                    }
                 };
 
                 (temp_db_path.clone(), copied)
@@ -1147,7 +1163,12 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
                 snapshot_kv_db.drop_delta_mpt_dump()?;
 
                 // iterate and insert into temp table.
-                snapshot_kv_db.dump_delta_mpt(&delta_mpt)?;
+                {
+                    let _profile = cfx_internal_common::sync_profiler::scope(
+                        cfx_internal_common::sync_profiler::Stage::SnapshotDumpDelta,
+                    );
+                    snapshot_kv_db.dump_delta_mpt(&delta_mpt)?;
+                }
 
                 let old_snapshot;
                 let old_snapshot_db = if snapshot_kv_db
@@ -1174,15 +1195,20 @@ impl SnapshotDbManagerTrait for SnapshotDbManagerSqlite {
                 };
 
                 let _open_lock = self.copying_mpt_snapshot.lock();
-                snapshot_kv_db.direct_merge(
-                    old_snapshot_db,
-                    &mut snapshot_mpt_db,
-                    recover_mpt_with_kv_snapshot_exist,
-                    self.reconstruct_snapshot_id_for_reboot
-                        .write()
-                        .take()
-                        .is_some_and(|v| v == snapshot_epoch_id),
-                )?
+                {
+                    let _profile = cfx_internal_common::sync_profiler::scope(
+                        cfx_internal_common::sync_profiler::Stage::SnapshotDirectMerge,
+                    );
+                    snapshot_kv_db.direct_merge(
+                        old_snapshot_db,
+                        &mut snapshot_mpt_db,
+                        recover_mpt_with_kv_snapshot_exist,
+                        self.reconstruct_snapshot_id_for_reboot
+                            .write()
+                            .take()
+                            .is_some_and(|v| v == snapshot_epoch_id),
+                    )?
+                }
             } else {
                 (snapshot_kv_db, snapshot_mpt_db) = self.open_snapshot_write(
                     temp_db_path.clone(),

@@ -303,6 +303,9 @@ impl VerificationConfig {
     pub fn verify_pow(
         &self, pow: &PowComputer, header: &mut BlockHeader,
     ) -> Result<(), Error> {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::PowVerify,
+        );
         // Both checks precede the hash computation, which builds a cache
         // sized by the height. The difficulty check is an existing consensus
         // rule (see `min_difficulty`) applied early so that a cheap forgery

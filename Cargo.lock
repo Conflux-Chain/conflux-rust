@@ -8639,6 +8639,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "sync_bench"
+version = "3.0.0"
+dependencies = [
+ "cfx-executor",
+ "cfx-internal-common",
+ "cfx-parameters",
+ "cfx-storage",
+ "cfx-types",
+ "cfxcore",
+ "cfxkey",
+ "clap",
+ "db",
+ "diem-config",
+ "diem-crypto",
+ "diem-types",
+ "parking_lot 0.12.1",
+ "primitives",
+ "rand 0.8.6",
+ "rayon",
+ "threadpool",
+]
+
+[[package]]
 name = "sync_wrapper"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

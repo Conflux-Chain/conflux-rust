@@ -80,6 +80,9 @@ impl TransactionDataManager {
     /// trusting it would let a peer attribute a validly-signed transaction to
     /// an attacker-chosen sender. `block` is left unchanged on error.
     pub fn recover_block(&self, block: &mut Block) -> Result<(), DecoderError> {
+        let _profile = cfx_internal_common::sync_profiler::scope(
+            cfx_internal_common::sync_profiler::Stage::EcdsaRecover,
+        );
         let (uncached_trans, mut recovered_trans) = {
             let tx_time_window = self.tx_time_window.read();
             let mut uncached_trans = Vec::new();
