@@ -309,7 +309,7 @@ impl<'a, O: ExecutiveObserver> PreCheckedExecutive<'a, O> {
 
         let res = exec_vm(
             &mut self.context,
-            params.clone(),
+            params,
             &mut *self.observer.as_tracer(),
         )?;
         let mut res = self.settle_collateral(res, total_storage_limit)?;

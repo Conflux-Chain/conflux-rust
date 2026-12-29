@@ -1,9 +1,8 @@
 use super::Builtin;
 use cfx_bytes::BytesRef;
 use cfx_statedb::Result as DbResult;
-use cfx_vm_interpreter::Finalize;
 use cfx_vm_types::{
-    ActionParams, Context as ContextTrait, Error as VmError, GasLeft,
+    ActionParams, Context as ContextTrait, Error as VmError, Finalize, GasLeft,
     ReturnData,
 };
 

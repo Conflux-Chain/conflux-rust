@@ -1,14 +1,10 @@
 pub const G1_ADD_ADDRESS: u64 = 0x0b;
-pub const G1_ADD_BASE_GAS_FEE: u64 = 375;
-pub const G1_ADD_INPUT_LENGTH: usize = 256;
 pub const G1_MSM_ADDRESS: u64 = 0x0c;
 pub const G1_MSM_BASE_GAS_FEE: u64 = 12000;
 pub const G1_MSM_INPUT_LENGTH: usize = 160;
 pub const G1_OUTPUT_LENGTH: usize = 128;
 pub const G1_INPUT_ITEM_LENGTH: usize = 128;
 pub const G2_ADD_ADDRESS: u64 = 0x0d;
-pub const G2_ADD_BASE_GAS_FEE: u64 = 600;
-pub const G2_ADD_INPUT_LENGTH: usize = 512;
 pub const G2_MSM_ADDRESS: u64 = 0x0e;
 pub const G2_MSM_BASE_GAS_FEE: u64 = 22500;
 pub const G2_MSM_INPUT_LENGTH: usize = 288;
@@ -19,9 +15,7 @@ pub const PAIRING_PAIRING_MULTIPLIER_BASE: u64 = 32600;
 pub const PAIRING_PAIRING_OFFSET_BASE: u64 = 37700;
 pub const PAIRING_INPUT_LENGTH: usize = 384;
 pub const MAP_FP_TO_G1_ADDRESS: u64 = 0x10;
-pub const MAP_FP_TO_G1_BASE_GAS_FEE: u64 = 5500;
 pub const MAP_FP2_TO_G2_ADDRESS: u64 = 0x11;
-pub const MAP_FP2_TO_G2_BASE_GAS_FEE: u64 = 23800;
 pub const MSM_MULTIPLIER: u64 = 1000;
 /// Number of bits used in the BLS12-381 curve finite field elements.
 pub const NBITS: usize = 256;
@@ -29,8 +23,6 @@ pub const NBITS: usize = 256;
 pub const FP_LENGTH: usize = 48;
 /// Finite field element padded input length.
 pub const PADDED_FP_LENGTH: usize = 64;
-/// Quadratic extension of finite field element input length.
-pub const PADDED_FP2_LENGTH: usize = 128;
 /// Input elements padding length.
 pub const PADDING_LENGTH: usize = 16;
 /// Scalar length.

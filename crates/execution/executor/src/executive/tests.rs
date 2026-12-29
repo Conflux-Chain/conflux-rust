@@ -20,9 +20,9 @@ use cfx_types::{
     AddressSpaceUtil, BigEndianHash, CreateContractAddressType, Space, U256,
     U512,
 };
-use cfx_vm_interpreter::{FinalizationResult, GasPriceTier};
 use cfx_vm_types::{
     self as vm, ActionParams, ActionValue, CallType, CreateType, Env,
+    FinalizationResult, GasPriceTier,
 };
 use cfxkey::{Generator, Random};
 use primitives::{
@@ -2453,4 +2453,487 @@ fn test_tload() {
             .unwrap(),
         U256::from(0x1234)
     );
+}
+
+mod revm_execution_tests {
+    use super::{pre_checked_executive::exec_vm, *};
+    use crate::{stack::FrameResult, state::State};
+    use cfx_vm_types::Spec;
+    use keccak_hash::keccak;
+    use std::sync::Arc;
+
+    fn make_espace_cancun_spec() -> Spec {
+        let mut spec = Spec::new_spec_for_test();
+        spec.cip645.eip1108 = true;
+        spec.cip645.eip1884 = true;
+        spec.cip645.eip2028 = true;
+        spec.cip645.eip_sstore_and_refund_gas = true;
+        spec.cip645.eip2565 = true;
+        spec.cip645.eip_cold_warm_access = true;
+        spec.cip645.fix_eip684 = true;
+        spec.cip645.fix_extcodehash = true;
+        spec.cip645.eip3860 = true;
+        spec.cip645.fix_eip5656 = true;
+        spec.cip645.blockhash_gas = true;
+        spec.cip645.opcode_update = true;
+        spec.cip119 = true;
+        spec.cip1559 = true;
+        spec.cancun_opcodes = true;
+        spec.cip154 = true;
+        spec.cip150 = true;
+        spec.cip151 = true;
+        spec.cip_c2_fix = true;
+        spec.align_evm = true;
+        spec
+    }
+
+    fn make_env() -> Env {
+        let mut env = Env::default();
+        env.number = 10;
+        env.epoch_height = 10;
+        env.timestamp = 1_700_000_000;
+        env.difficulty = U256::from(0x1234u64);
+        env.gas_limit = U256::from(30_000_000u64);
+        env.transaction_hash = MOCK_TX_HASH;
+        env.chain_id.insert(Space::Native, 1029);
+        env.chain_id.insert(Space::Ethereum, 1030);
+        env
+    }
+
+    fn run_revm(
+        state: &mut State, env: &Env, spec: &Spec, params: ActionParams,
+    ) -> FrameResult {
+        let machine = make_byzantium_machine(1024);
+
+        state.checkpoint();
+        let revm_res = {
+            let mut ex = ExecutiveContext::new(state, env, &machine, spec);
+            let mut tracer = ();
+            exec_vm(&mut ex, params, &mut tracer).expect("no db error")
+        };
+        state.revert_to_checkpoint();
+        revm_res
+    }
+
+    fn setup_contract(state: &mut State, addr: Address, code: Vec<u8>) {
+        let ws = addr.with_evm_space();
+        state.new_contract_with_code(&ws, U256::zero()).unwrap();
+        state
+            .init_code(&ws, code, Address::zero(), MOCK_TX_HASH)
+            .unwrap();
+    }
+
+    fn call_params(
+        sender: Address, target: Address, code: Vec<u8>,
+    ) -> ActionParams {
+        ActionParams {
+            space: Space::Ethereum,
+            code_address: target,
+            code_hash: keccak(&code),
+            address: target,
+            sender,
+            original_sender: sender,
+            storage_owner: sender,
+            gas: U256::from(500_000u64),
+            gas_price: U256::from(1u64),
+            value: ActionValue::Transfer(U256::zero()),
+            code: Some(Arc::new(code)),
+            data: Some(Vec::new()),
+            call_type: CallType::Call,
+            create_type: CreateType::None,
+            params_type: vm::ParamsType::Separate,
+        }
+    }
+
+    #[test]
+    fn revm_arithmetic_sstore_revert_call_create() {
+        let sender = Address::from_low_u64_be(0x1001);
+        let contract = Address::from_low_u64_be(0x2001);
+        let callee = Address::from_low_u64_be(0x3001);
+        let spec = make_espace_cancun_spec();
+        let env = make_env();
+
+        let mut state = get_state_for_genesis_write();
+        state
+            .add_balance(&sender.with_evm_space(), &U256::from(1_000_000_000u64))
+            .unwrap();
+
+        // 1. Arithmetic + MSTORE + RETURN (2 + 3 = 5)
+        let arith_code = vec![
+            0x60, 0x02, 0x60, 0x03, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60,
+            0x00, 0xf3,
+        ];
+        setup_contract(&mut state, contract, arith_code.clone());
+        let r = run_revm(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, contract, arith_code),
+        );
+        assert_eq!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::from(5u64)
+        );
+
+        // 2. SSTORE write + clear refund check
+        let sstore_addr = Address::from_low_u64_be(0x2002);
+        let sstore_code = vec![
+            0x60, 0x07, 0x60, 0x00, 0x55, // SSTORE(0, 7)
+            0x60, 0x00, 0x60, 0x00, 0x55, // SSTORE(0, 0)
+            0x60, 0x00, 0x54, // SLOAD(0)
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_contract(&mut state, sstore_addr, sstore_code.clone());
+        let r = run_revm(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, sstore_addr, sstore_code),
+        );
+        assert!(r.unwrap().substate.unwrap().refund_gas > 0);
+
+        // 3. REVERT with payload
+        let revert_addr = Address::from_low_u64_be(0x2003);
+        let revert_code = vec![
+            0x60, 0xaa, 0x60, 0x00, 0x53, 0x60, 0x01, 0x60, 0x00, 0xfd,
+        ];
+        setup_contract(&mut state, revert_addr, revert_code.clone());
+        let r = run_revm(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, revert_addr, revert_code),
+        );
+        let r = r.unwrap();
+        assert!(!r.apply_state);
+        assert_eq!(&r.return_data[..], &[0xaa]);
+
+        // 4. Nested CALL returning 0x2a
+        let callee_code = vec![
+            0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_contract(&mut state, callee, callee_code);
+        let caller_addr = Address::from_low_u64_be(0x2004);
+        let caller_code = vec![
+            0x60, 0x20, // retSize
+            0x60, 0x00, // retOffset
+            0x60, 0x00, // argsSize
+            0x60, 0x00, // argsOffset
+            0x60, 0x00, // value
+            0x61, 0x30, 0x01, // callee = 0x3001
+            0x62, 0x01, 0x00, 0x00, // gas = 65536
+            0xf1, // CALL
+            0x50, // POP success flag
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN mem[0..32]
+        ];
+        setup_contract(&mut state, caller_addr, caller_code.clone());
+        let r = run_revm(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, caller_addr, caller_code),
+        );
+        assert_eq!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::from(0x2au64)
+        );
+
+        // 5. CREATE deploying 1-byte runtime code (0x00 = STOP)
+        let creator_addr = Address::from_low_u64_be(0x2005);
+        let creator_code = vec![
+            0x64, 0x60, 0x01, 0x60, 0x00, 0xf3, // PUSH5 initcode
+            0x60, 0x00, 0x52, // MSTORE at 0 (right-aligned at offset 27..32)
+            0x60, 0x05, // size = 5
+            0x60, 0x1b, // offset = 27
+            0x60, 0x00, // value = 0
+            0xf0, // CREATE
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_contract(&mut state, creator_addr, creator_code.clone());
+        let r = run_revm(
+            &mut state,
+            &env,
+            &spec,
+            call_params(sender, creator_addr, creator_code),
+        );
+        assert_ne!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::zero()
+        );
+    }
+
+    fn space_call_params(
+        space: Space, sender: Address, target: Address, code: Vec<u8>,
+    ) -> ActionParams {
+        let mut p = call_params(sender, target, code);
+        p.space = space;
+        p
+    }
+
+    fn setup_space_contract(
+        state: &mut State, space: Space, addr: Address, code: Vec<u8>,
+    ) {
+        let ws = addr.with_space(space);
+        state.new_contract_with_code(&ws, U256::zero()).unwrap();
+        state
+            .init_code(&ws, code, Address::zero(), MOCK_TX_HASH)
+            .unwrap();
+    }
+
+    #[test]
+    fn revm_historical_cips_and_dual_space() {
+        let sender = Address::from_low_u64_be(0x1010);
+        let mut env = make_env();
+        env.number = 123;
+        env.epoch_height = 456;
+
+        let mut state = get_state_for_genesis_write();
+        state
+            .add_balance(&sender.with_native_space(), &U256::from(10_000_000u64))
+            .unwrap();
+        state
+            .add_balance(&sender.with_evm_space(), &U256::from(10_000_000u64))
+            .unwrap();
+
+        // 1. Genesis Core Space: EIP-2315 + pre-CIP-645 SLOAD/BALANCE/NUMBER/CREATE
+        let mut genesis_spec = Spec::genesis_spec();
+        genesis_spec.overwrite_gas_plan_by_cip();
+        let sub_addr = Address::from_low_u64_be(0x4001);
+        let sub_code = vec![0x60, 0x04, 0x5e, 0x00, 0x5c, 0x5d];
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            sub_addr,
+            sub_code.clone(),
+        );
+        let r = run_revm(
+            &mut state,
+            &env,
+            &genesis_spec,
+            space_call_params(Space::Native, sender, sub_addr, sub_code),
+        );
+        assert!(r.is_ok());
+
+        let core_ops_addr = Address::from_low_u64_be(0x4002);
+        // NUMBER, BALANCE(self), SLOAD(0), CREATE(0,0,1), MSTORE, RETURN
+        let core_ops_code = vec![
+            0x43, 0x30, 0x31, 0x01, 0x60, 0x00, 0x54, 0x01, 0x60, 0x01, 0x60,
+            0x00, 0x60, 0x00, 0xf0, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60,
+            0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            core_ops_addr,
+            core_ops_code.clone(),
+        );
+        let r = run_revm(
+            &mut state,
+            &env,
+            &genesis_spec,
+            space_call_params(
+                Space::Native,
+                sender,
+                core_ops_addr,
+                core_ops_code,
+            ),
+        );
+        assert!(r.is_ok());
+
+        // 2. CIP-119 (PUSH0 enabled vs disabled)
+        let push0_addr = Address::from_low_u64_be(0x4003);
+        let push0_code = vec![0x5f, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            push0_addr,
+            push0_code.clone(),
+        );
+        let r = run_revm(
+            &mut state,
+            &env,
+            &genesis_spec,
+            space_call_params(
+                Space::Native,
+                sender,
+                push0_addr,
+                push0_code.clone(),
+            ),
+        );
+        assert!(r.is_err());
+        let mut cip119_spec = genesis_spec.clone();
+        cip119_spec.cip119 = true;
+        let r = run_revm(
+            &mut state,
+            &env,
+            &cip119_spec,
+            space_call_params(Space::Native, sender, push0_addr, push0_code),
+        );
+        assert!(r.is_ok());
+
+        // 3. Cancun pre-CIP-154/pre-CIP-645 vs post-CIP-154/pre-CIP-645
+        let mut cancun_pre = Spec::genesis_spec();
+        cancun_pre.cip119 = true;
+        cancun_pre.cip1559 = true;
+        cancun_pre.cancun_opcodes = true;
+        cancun_pre.cip154 = false;
+        cancun_pre.overwrite_gas_plan_by_cip();
+
+        let basefee = env.base_gas_price[Space::Ethereum];
+        let tload_addr = Address::from_low_u64_be(0x4004);
+        // SSTORE(0, 9), TSTORE(0, 42), TLOAD(0), MCOPY(0, 64, 32), BASEFEE, RETURN
+        let tload_code = vec![
+            0x60, 0x09, 0x60, 0x00, 0x55, 0x60, 0x2a, 0x60, 0x00, 0x5d, 0x60,
+            0x00, 0x5c, 0x60, 0x20, 0x60, 0x40, 0x60, 0x00, 0x5e, 0x48, 0x01,
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            tload_addr,
+            tload_code.clone(),
+        );
+        let r_pre = run_revm(
+            &mut state,
+            &env,
+            &cancun_pre,
+            space_call_params(
+                Space::Ethereum,
+                sender,
+                tload_addr,
+                tload_code.clone(),
+            ),
+        );
+        assert_eq!(
+            U256::from_big_endian(&r_pre.unwrap().return_data),
+            U256::from(9u64) + basefee
+        );
+        let mut cancun_post154 = cancun_pre.clone();
+        cancun_post154.cip154 = true;
+        let r_post = run_revm(
+            &mut state,
+            &env,
+            &cancun_post154,
+            space_call_params(Space::Ethereum, sender, tload_addr, tload_code),
+        );
+        assert_eq!(
+            U256::from_big_endian(&r_post.unwrap().return_data),
+            U256::from(42u64) + basefee
+        );
+
+        // 4. Post-CIP-645 with align_evm = false (evm_gas_ratio = 2) on both spaces
+        let mut cip645_spec = make_espace_cancun_spec();
+        cip645_spec.align_evm = false;
+        cip645_spec.evm_gas_ratio = 2;
+        cip645_spec.overwrite_gas_plan_by_cip();
+        let es_addr = Address::from_low_u64_be(0x4005);
+        // NUMBER, SSTORE(0, 5), SLOAD(0), EXTCODESIZE(self), EXTCODEHASH(0x9999), RETURN
+        let es_code = vec![
+            0x43, 0x60, 0x05, 0x60, 0x00, 0x55, 0x60, 0x00, 0x54, 0x01, 0x30,
+            0x3b, 0x01, 0x61, 0x99, 0x99, 0x3f, 0x01, 0x60, 0x00, 0x52, 0x60,
+            0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Native,
+            es_addr,
+            es_code.clone(),
+        );
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            es_addr,
+            es_code.clone(),
+        );
+        let r = run_revm(
+            &mut state,
+            &env,
+            &cip645_spec,
+            space_call_params(Space::Native, sender, es_addr, es_code.clone()),
+        );
+        assert!(r.is_ok());
+        let r = run_revm(
+            &mut state,
+            &env,
+            &cip645_spec,
+            space_call_params(Space::Ethereum, sender, es_addr, es_code),
+        );
+        assert!(r.is_ok());
+
+        // 5. CIP-7702 skipped call delegation warming (false and true)
+        let delegator = Address::from_low_u64_be(0x4010);
+        let delegate_target = Address::from_low_u64_be(0x4011);
+        let mut del_code = vec![0xef, 0x01, 0x00];
+        del_code.extend_from_slice(&delegate_target.0);
+        setup_space_contract(&mut state, Space::Ethereum, delegator, del_code);
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            delegate_target,
+            vec![0x00],
+        );
+        let skip_caller = Address::from_low_u64_be(0x4012);
+        // First CALL to delegator with value > balance (skipped!), then BALANCE(delegate_target)
+        let skip_code = vec![
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x01, 0x61,
+            0x40, 0x10, 0x61, 0x50, 0x00, 0xf1, 0x50, 0x61, 0x40, 0x11, 0x31,
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            skip_caller,
+            skip_code.clone(),
+        );
+        state.commit_cache(false);
+        let mut spec_7702 = make_espace_cancun_spec();
+        spec_7702.cip7702 = true;
+        spec_7702.warm_skipped_call_delegation = false;
+        let r_unwarmed = run_revm(
+            &mut state,
+            &env,
+            &spec_7702,
+            space_call_params(
+                Space::Ethereum,
+                sender,
+                skip_caller,
+                skip_code.clone(),
+            ),
+        )
+        .unwrap();
+        state.commit_cache(false);
+        spec_7702.warm_skipped_call_delegation = true;
+        let r_warmed = run_revm(
+            &mut state,
+            &env,
+            &spec_7702,
+            space_call_params(Space::Ethereum, sender, skip_caller, skip_code),
+        )
+        .unwrap();
+        assert_eq!(r_warmed.gas_left - r_unwarmed.gas_left, U256::from(2500u64));
+
+        // 6. CIP-166 (CLZ)
+        let mut osaka_spec = spec_7702;
+        osaka_spec.cip166 = true;
+        let clz_addr = Address::from_low_u64_be(0x4020);
+        let clz_code = vec![
+            0x60, 0x08, 0x1e, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        setup_space_contract(
+            &mut state,
+            Space::Ethereum,
+            clz_addr,
+            clz_code.clone(),
+        );
+        let r = run_revm(
+            &mut state,
+            &env,
+            &osaka_spec,
+            space_call_params(Space::Ethereum, sender, clz_addr, clz_code),
+        );
+        assert_eq!(
+            U256::from_big_endian(&r.unwrap().return_data),
+            U256::from(252u64)
+        );
+    }
 }

@@ -3,8 +3,8 @@ use cfx_executor::observer::{
     OpcodeTracer, SetAuthTracer, StorageTracer,
 };
 use cfx_types::{u256_to_address_be, u256_to_h256_be, Address, H256};
-use cfx_vm_interpreter::instructions::Instruction;
 use cfx_vm_types::InterpreterInfo;
+use revm_bytecode::opcode;
 use primitives::{AccessList, AccessListItem};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use typemap::ShareDebugMap;
@@ -118,53 +118,53 @@ impl OpcodeTracer for AccessListInspector {
     fn do_trace_opcode(&self, enabled: &mut bool) { *enabled |= true; }
 
     fn step(&mut self, interp: &dyn InterpreterInfo) {
-        let Some(ins) = Instruction::from_u8(interp.current_opcode()) else {
-            return;
-        };
-        match ins {
-            Instruction::SLOAD | Instruction::SSTORE => {
-                if let Some(slot) = interp.stack().last() {
+        let op = interp.current_opcode();
+        match op {
+            opcode::SLOAD | opcode::SSTORE => {
+                let stack_len = interp.stack_len();
+                if stack_len >= 1 {
+                    let slot = interp.stack_at(stack_len - 1);
                     let cur_contract = interp.contract_address();
                     self.touched_slots
                         .entry(cur_contract)
                         .or_default()
-                        .insert(u256_to_h256_be(*slot));
+                        .insert(u256_to_h256_be(slot));
                 }
             }
-            Instruction::EXTCODECOPY
-            | Instruction::EXTCODEHASH
-            | Instruction::EXTCODESIZE
-            | Instruction::BALANCE
-            | Instruction::SUICIDE => {
-                let operands = match ins {
-                    Instruction::EXTCODECOPY => 4,
+            opcode::EXTCODECOPY
+            | opcode::EXTCODEHASH
+            | opcode::EXTCODESIZE
+            | opcode::BALANCE
+            | opcode::SELFDESTRUCT => {
+                let operands = match op {
+                    opcode::EXTCODECOPY => 4,
                     _ => 1,
                 };
-                let stack = interp.stack();
-                if stack.len() >= operands {
+                let stack_len = interp.stack_len();
+                if stack_len >= operands {
                     // The address is these instructions' first operand, so it
                     // sits on top of the stack.
-                    let address = stack[stack.len() - 1];
+                    let address = interp.stack_at(stack_len - 1);
                     self.record_address(u256_to_address_be(address));
                 }
             }
-            Instruction::DELEGATECALL
-            | Instruction::CALL
-            | Instruction::STATICCALL
-            | Instruction::CALLCODE => {
+            opcode::DELEGATECALL
+            | opcode::CALL
+            | opcode::STATICCALL
+            | opcode::CALLCODE => {
                 // Every call instruction takes `gas` first and the callee
                 // second, so the address sits one below the top of the stack.
                 // Requiring the full operand count keeps us off a stack that
                 // the instruction itself is about to reject as underflowed.
-                let operands = match ins {
+                let operands = match op {
                     // gas, address, value, in_off, in_size, out_off, out_size
-                    Instruction::CALL | Instruction::CALLCODE => 7,
+                    opcode::CALL | opcode::CALLCODE => 7,
                     // the same, without `value`
                     _ => 6,
                 };
-                let stack = interp.stack();
-                if stack.len() >= operands {
-                    let address = stack[stack.len() - 2];
+                let stack_len = interp.stack_len();
+                if stack_len >= operands {
+                    let address = interp.stack_at(stack_len - 2);
                     self.record_address(u256_to_address_be(address));
                 }
             }

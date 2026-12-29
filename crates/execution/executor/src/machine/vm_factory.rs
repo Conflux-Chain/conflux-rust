@@ -2,29 +2,36 @@
 // Conflux is free software and distributed under GNU General Public License.
 // See http://www.gnu.org/licenses/
 
-use cfx_vm_interpreter::{Factory as EvmFactory, VMType};
+use cfx_revm_adapter::RevmFactory;
 use cfx_vm_types::{ActionParams, Exec, Spec};
 
-/// Virtual machine factory
+/// Virtual machine factory backed by REVM.
 #[derive(Default, Clone)]
 pub struct VmFactory {
-    evm_factory: EvmFactory,
+    revm_factory: RevmFactory,
 }
 
 impl VmFactory {
     pub fn create(
         &self, params: ActionParams, spec: &Spec, depth: usize,
     ) -> Box<dyn Exec> {
-        self.evm_factory.create(params, spec, depth)
+        self.revm_factory.create(params, spec, depth)
     }
 
     pub fn new(cache_size: usize) -> Self {
         VmFactory {
-            evm_factory: EvmFactory::new(VMType::Interpreter, cache_size),
+            revm_factory: RevmFactory::new(cache_size),
         }
     }
 }
 
-impl From<EvmFactory> for VmFactory {
-    fn from(evm_factory: EvmFactory) -> Self { VmFactory { evm_factory } }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vm_factory_constructs_cleanly() {
+        let _ = VmFactory::new(0);
+        let _ = VmFactory::default();
+    }
 }

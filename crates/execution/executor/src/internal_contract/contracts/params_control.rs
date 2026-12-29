@@ -6,7 +6,7 @@ use cfx_parameters::internal_contract_addresses::PARAMS_CONTROL_CONTRACT_ADDRESS
 use cfx_types::{Address, U256};
 use solidity_abi_derive::ABIVariable;
 
-use cfx_vm_interpreter::GasPriceTier;
+use cfx_vm_types::GasPriceTier;
 
 use super::{super::impls::params_control::*, preludes::*};
 

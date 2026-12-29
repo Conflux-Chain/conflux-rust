@@ -171,8 +171,7 @@ pub mod test_util {
         substate::Substate,
     };
     use cfx_statedb::Result as DbResult;
-    use cfx_vm_interpreter::FinalizationResult;
-    use cfx_vm_types::{self as vm, ActionParams};
+    use cfx_vm_types::{self as vm, ActionParams, FinalizationResult};
 
     use super::{pre_checked_executive::exec_vm, ExecutiveContext};
 

@@ -14,10 +14,9 @@ use cfx_types::{
     address_util::AddressUtil, cal_contract_address_with_space, Address,
     AddressSpaceUtil, CreateContractAddressType, Space, H256, U256,
 };
-use cfx_vm_interpreter::Finalize;
 use cfx_vm_types::{
     self as vm, ActionParams, ActionValue, CallType, Context as _, CreateType,
-    GasLeft, ParamsType, Spec,
+    Finalize, GasLeft, ParamsType, Spec,
 };
 use solidity_abi::ABIEncodable;
 use std::{marker::PhantomData, sync::Arc};

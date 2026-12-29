@@ -340,10 +340,8 @@ impl TracingInspector {
         let stack: Option<Vec<U256>> =
             if self.config.record_stack_snapshots.is_full() {
                 Some(
-                    interp
-                        .stack()
-                        .into_iter()
-                        .map(|v| to_alloy_u256(*v))
+                    (0..interp.stack_len())
+                        .map(|i| to_alloy_u256(interp.stack_at(i)))
                         .collect(),
                 )
             } else {
@@ -428,12 +426,14 @@ impl TracingInspector {
                 step.op.get(),
                 spec.cancun_opcodes,
                 spec.cip645.opcode_update,
+                spec.cip166,
             );
-            let start = interp.stack().len() - num_pushed;
-            let push_stack = interp.stack()[start..].to_vec();
-            step.push_stack = Some(
-                push_stack.into_iter().map(|v| to_alloy_u256(v)).collect(),
-            );
+            let stack_len = interp.stack_len();
+            let start = stack_len.saturating_sub(num_pushed);
+            let push_stack: Vec<U256> = (start..stack_len)
+                .map(|i| to_alloy_u256(interp.stack_at(i)))
+                .collect();
+            step.push_stack = Some(push_stack);
         }
 
         if self.config.record_memory_snapshots {

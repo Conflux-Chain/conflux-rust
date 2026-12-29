@@ -1,9 +1,7 @@
 use super::{Error, Precompile, PricePlan, Pricer};
-use byteorder::{BigEndian, ByteOrder};
 use cfx_bytes::BytesRef;
 use cfx_types::U256;
 use cfx_vm_types::Spec;
-use num::{BigUint, One, Zero};
 use std::{
     cmp::{max, min},
     io::{self, Read},
@@ -17,116 +15,42 @@ const EIP7823_INPUT_LEN_LIMIT: u64 = 1024;
 #[allow(dead_code)]
 pub struct ModexpImpl;
 
-// calculate modexp: left-to-right binary exponentiation to keep multiplicands
-// lower
-pub fn modexp(mut base: BigUint, exp: Vec<u8>, modulus: BigUint) -> BigUint {
-    const BITS_PER_DIGIT: usize = 8;
-
-    // n^m % 0 || n^m % 1
-    if modulus <= BigUint::one() {
-        return BigUint::zero();
-    }
-
-    // normalize exponent
-    let mut exp = exp.into_iter().skip_while(|d| *d == 0).peekable();
-
-    // n^0 % m
-    if let None = exp.peek() {
-        return BigUint::one();
-    }
-
-    // 0^n % m, n > 0
-    if base.is_zero() {
-        return BigUint::zero();
-    }
-
-    base = base % &modulus;
-
-    // Fast path for base divisible by modulus.
-    if base.is_zero() {
-        return BigUint::zero();
-    }
-
-    // Left-to-right binary exponentiation (Handbook of Applied Cryptography -
-    // Algorithm 14.79). http://www.cacr.math.uwaterloo.ca/hac/about/chap14.pdf
-    let mut result = BigUint::one();
-
-    for digit in exp {
-        let mut mask = 1 << (BITS_PER_DIGIT - 1);
-
-        for _ in 0..BITS_PER_DIGIT {
-            result = &result * &result % &modulus;
-
-            if digit & mask > 0 {
-                result = result * &base % &modulus;
-            }
-
-            mask >>= 1;
-        }
-    }
-
-    result
-}
-
 impl Precompile for ModexpImpl {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
         let mut reader = input.chain(io::repeat(0));
-        let mut buf = [0; 32];
-
-        // read lengths as usize.
-        // ignoring the first 24 bytes might technically lead us to fall out of
-        // consensus, but so would running out of addressable memory!
-        let mut read_len = |reader: &mut io::Chain<&[u8], io::Repeat>| {
+        let mut buf = [0u8; 32];
+        let mut read_len = || {
             reader
                 .read_exact(&mut buf[..])
                 .expect("reading from zero-extended memory cannot fail; qed");
-            BigEndian::read_u64(&buf[24..]) as usize
+            U256::from_big_endian(&buf[..])
         };
+        let base_len = read_len();
+        let exp_len = read_len();
+        let mod_len = read_len();
 
-        let base_len = read_len(&mut reader);
-        let exp_len = read_len(&mut reader);
-        let mod_len = read_len(&mut reader);
-
-        // Gas formula allows arbitrary large exp_len when base and modulus are
-        // empty, so we need to handle empty base first.
-        let r = if base_len == 0 && mod_len == 0 {
-            BigUint::zero()
-        } else {
-            // read the numbers themselves.
-            let mut buf = vec![0; max(mod_len, max(base_len, exp_len))];
-            let mut read_num = |reader: &mut io::Chain<&[u8], io::Repeat>,
-                                len: usize| {
-                reader.read_exact(&mut buf[..len]).expect(
-                    "reading from zero-extended memory cannot fail; qed",
-                );
-                BigUint::from_bytes_be(&buf[..len])
-            };
-
-            let base = read_num(&mut reader, base_len);
-
-            let mut exp_buf = vec![0; exp_len];
-            reader
-                .read_exact(&mut exp_buf[..exp_len])
-                .expect("reading from zero-extended memory cannot fail; qed");
-
-            let modulus = read_num(&mut reader, mod_len);
-
-            modexp(base, exp_buf, modulus)
-        };
-
-        // write output to given memory, left padded and same length as the
-        // modulus.
-        let bytes = r.to_bytes_be();
-
-        // always true except in the case of zero-length modulus, which leads to
-        // output of length and value 1.
-        if bytes.len() <= mod_len {
-            let res_start = mod_len - bytes.len();
-            output.write(res_start, &bytes);
+        // A zero-length modulus always produces an empty output. Returning
+        // early also avoids allocating huge buffers for malformed headers
+        // (e.g., direct unit-test calls bypassing `ModexpPricer::cost`).
+        if mod_len.is_zero() {
+            return Ok(());
         }
 
+        let max_len = U256::from(u32::MAX / 2);
+        if base_len > max_len || exp_len > max_len || mod_len > max_len {
+            return Err("Modexp input length exceeds limit".into());
+        }
+
+        let res = revm_precompile::modexp::run_inner::<_, false>(
+            input,
+            u64::MAX,
+            0,
+            |_, _, _, _| 0,
+        )
+        .map_err(|e| Error::from(e.to_string()))?;
+        output.write(0, &res.bytes);
         Ok(())
     }
 }

@@ -4,10 +4,8 @@ use alloy_primitives::{hex, Address as RAddress, B256, U256 as RU256};
 use alloy_primitives_wrapper::{WAddress, WB256, WU256};
 use alloy_sol_types::{ContractError, GenericRevertReason};
 use cfx_types::{Address, H160, H256, U256};
-use cfx_vm_interpreter::instructions::{
-    INSTRUCTIONS, INSTRUCTIONS_CANCUN, INSTRUCTIONS_CIP645,
-};
 use revm::interpreter::InstructionResult;
+use revm_bytecode::{opcode, OpCode};
 
 /// Converts a non successful [`InstructionResult`] to an error message.
 ///
@@ -143,18 +141,17 @@ pub(crate) fn maybe_revert_reason(output: &[u8]) -> Option<String> {
 /// and we handle those as they are handled in parity vmtraces.
 /// For reference: <https://github.com/ledgerwatch/erigon/blob/9b74cf0384385817459f88250d1d9c459a18eab1/turbo/jsonrpc/trace_adhoc.go#L451>
 pub(crate) fn stack_push_count(
-    step_op: u8, cancun_enabled: bool, cip645: bool,
+    step_op: u8, cancun_enabled: bool, cip645: bool, cip166: bool,
 ) -> usize {
-    let instuction_set = if !cancun_enabled {
-        &*INSTRUCTIONS
-    } else if cip645 {
-        &*INSTRUCTIONS_CANCUN
-    } else {
-        &*INSTRUCTIONS_CIP645
-    };
-    match instuction_set.get(step_op as usize) {
-        Some(Some(instruct)) => instruct.ret,
-        _ => 0,
+    match step_op {
+        opcode::TLOAD => usize::from(cancun_enabled),
+        opcode::BLOBHASH | opcode::BLOBBASEFEE => {
+            usize::from(cancun_enabled && cip645)
+        }
+        opcode::CLZ => usize::from(cancun_enabled && cip645 && cip166),
+        _ => OpCode::new(step_op)
+            .map(|op| op.outputs() as usize)
+            .unwrap_or(0),
     }
 }
 
@@ -191,5 +188,26 @@ mod tests {
         let err = hex!("08c379a000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000024556e697377617056323a20494e53554646494349454e545f494e5055545f414d4f554e5400000000000000000000000000000000000000000000000000000080");
         let reason = maybe_revert_reason(&err[..]).unwrap();
         assert_eq!(reason, "UniswapV2: INSUFFICIENT_INPUT_AMOUNT");
+    }
+
+    #[test]
+    fn stack_push_count_matches_cip_gates() {
+        assert_eq!(stack_push_count(opcode::DUP1, false, false, false), 2);
+        assert_eq!(stack_push_count(opcode::DUP16, false, false, false), 17);
+        assert_eq!(stack_push_count(opcode::SWAP1, false, false, false), 2);
+        assert_eq!(stack_push_count(opcode::SWAP16, false, false, false), 17);
+        assert_eq!(stack_push_count(0x5c, false, false, false), 0); // BEGINSUB
+        assert_eq!(stack_push_count(0x5c, true, false, false), 1); // TLOAD
+        assert_eq!(stack_push_count(0x5d, true, true, false), 0); // TSTORE
+        assert_eq!(stack_push_count(0x5e, true, true, false), 0); // MCOPY
+        assert_eq!(stack_push_count(0x49, true, false, false), 0); // BLOBHASH pre-645
+        assert_eq!(stack_push_count(0x49, true, true, false), 1); // BLOBHASH post-645
+        assert_eq!(stack_push_count(0x4a, true, false, false), 0); // BLOBBASEFEE pre-645
+        assert_eq!(stack_push_count(0x4a, true, true, false), 1); // BLOBBASEFEE post-645
+        assert_eq!(stack_push_count(0x1e, true, true, false), 0); // CLZ pre-166
+        assert_eq!(stack_push_count(0x1e, true, true, true), 1); // CLZ post-166
+        assert_eq!(stack_push_count(opcode::CALL, true, true, true), 1);
+        assert_eq!(stack_push_count(opcode::PUSH0, true, true, true), 1);
+        assert_eq!(stack_push_count(0x0c, true, true, true), 0); // unknown
     }
 }

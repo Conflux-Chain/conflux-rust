@@ -12,7 +12,7 @@ cfx-statedb = { workspace = true }
 cfx-vm-tracer-derive = { workspace = true }
 cfx-types = { workspace = true }
 cfx-vm-types = { workspace = true }
-cfx-vm-interpreter = { workspace = true }
+revm-bytecode = { workspace = true }
 cfx-executor = { workspace = true }
 log = { workspace = true }
 primitives = { workspace = true }
@@ -24,6 +24,7 @@ geth-tracer = { workspace = true }
 cfx-parity-trace-types = { workspace = true }
 
 [dev-dependencies]
+cfx-statedb = { workspace = true, features = ["testonly_code"] }
 cfx-vm-types = { workspace = true, features = ["testonly_code"] }
 
 [features]

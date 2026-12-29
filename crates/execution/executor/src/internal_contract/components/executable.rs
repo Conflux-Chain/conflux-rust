@@ -1,8 +1,7 @@
 use super::{InternalContractTrait, InternalTrapResult};
 use cfx_statedb::Result as DbResult;
-use cfx_vm_interpreter::Finalize;
 use cfx_vm_types::{
-    separate_out_db_error, ActionParams, CallType, Error as VmError,
+    separate_out_db_error, ActionParams, CallType, Error as VmError, Finalize,
 };
 use InternalTrapResult::*;
 

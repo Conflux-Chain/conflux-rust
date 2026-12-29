@@ -9,11 +9,11 @@ pub trait InterpreterInfo {
 
     fn opcode(&self, pc: u64) -> Option<u8>;
 
-    fn mem(&self) -> &Vec<u8>;
+    fn mem(&self) -> &[u8];
 
-    fn stack(&self) -> &Vec<U256>;
+    fn stack_len(&self) -> usize;
 
-    fn return_stack(&self) -> &Vec<usize>;
+    fn stack_at(&self, index: usize) -> U256;
 
     fn contract_address(&self) -> Address;
 }

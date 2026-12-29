@@ -5,10 +5,9 @@ use crate::{
 };
 use cfx_statedb::Result as DbResult;
 use cfx_types::{AddressSpaceUtil, U256};
-use cfx_vm_interpreter::{FinalizationResult, Finalize};
 use cfx_vm_types::{
-    self as vm, separate_out_db_error, ActionParams, Exec, GasLeft, ReturnData,
-    TrapError, TrapResult,
+    self as vm, separate_out_db_error, ActionParams, Exec, FinalizationResult,
+    Finalize, GasLeft, ReturnData, TrapError, TrapResult,
 };
 
 /// `Executable` is a trait representing an object that can be executed within a
@@ -79,8 +78,11 @@ pub fn make_executable<'a>(
         // call the initialize_interp hook to log gas_limit
         tracer.initialize_interp(params.gas.clone());
 
-        let factory = frame_local.machine.vm_factory_ref();
-        Box::new(factory.create(params, frame_local.spec, frame_local.depth))
+        Box::new(frame_local.machine.vm_factory_ref().create(
+            params,
+            frame_local.spec,
+            frame_local.depth,
+        ))
     } else {
         trace!("Transfer");
         Box::new(NoopExec { gas: params.gas })

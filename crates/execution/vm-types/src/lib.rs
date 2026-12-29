@@ -7,6 +7,8 @@ mod call_create_type;
 mod context;
 mod env;
 mod error;
+mod finalize;
+mod gas_price_tier;
 mod instruction_result;
 mod interpreter_info;
 mod return_data;
@@ -26,6 +28,8 @@ pub use self::{
         separate_out_db_error, Error, ExecTrapError, ExecTrapResult, Result,
         TrapError, TrapKind, TrapResult,
     },
+    finalize::{FinalizationResult, Finalize},
+    gas_price_tier::GasPriceTier,
     instruction_result::InstructionResult,
     interpreter_info::InterpreterInfo,
     return_data::{GasLeft, ReturnData},

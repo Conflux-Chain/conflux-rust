@@ -20,11 +20,9 @@
 
 //! Standard built-in contracts.
 
-mod blake2f;
 mod bls12_381;
 mod executable;
 mod interface;
-mod kzg_point_evaluations;
 mod modexp;
 mod price_plan;
 mod pricer;
@@ -35,21 +33,13 @@ pub use executable::BuiltinExec;
 pub use interface::*;
 pub use price_plan::{IfPricer, StaticPlan};
 
-use std::{
-    cmp::min,
-    io::{self, Cursor, Read},
-    mem::size_of,
-};
+use std::cmp::min;
 
-use byteorder::{BigEndian, LittleEndian, ReadBytesExt};
 use cfx_bytes::BytesRef;
 use cfx_types::{Address, Space, H256, U256};
 use cfx_vm_types::Spec;
-use cfxkey::{
-    crypto::digest, public_to_address, recover as ec_recover, Signature,
-};
-
-use blake2f::compress;
+use cfxkey::{public_to_address, recover as ec_recover, Signature};
+use revm_precompile::PrecompileHalt;
 
 use bls12_381::bls12_builtin_factory;
 use modexp::ModexpImpl;
@@ -258,8 +248,8 @@ impl Precompile for Sha256 {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
-        let d = digest::sha256(input);
-        output.write(0, &*d);
+        let d = revm_precompile::crypto().sha256(input);
+        output.write(0, &d);
         Ok(())
     }
 }
@@ -268,50 +258,10 @@ impl Precompile for Ripemd160 {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
-        let hash = digest::ripemd160(input);
-        output.write(0, &[0; 12][..]);
-        output.write(12, &hash);
+        let hash = revm_precompile::crypto().ripemd160(input);
+        output.write(0, &hash);
         Ok(())
     }
-}
-
-fn read_fr(
-    reader: &mut io::Chain<&[u8], io::Repeat>,
-) -> Result<crate::bn::Fr, Error> {
-    let mut buf = [0u8; 32];
-
-    reader
-        .read_exact(&mut buf[..])
-        .expect("reading from zero-extended memory cannot fail; qed");
-    crate::bn::Fr::from_slice(&buf[0..32])
-        .map_err(|_| Error::from("Invalid field element"))
-}
-
-fn read_point(
-    reader: &mut io::Chain<&[u8], io::Repeat>,
-) -> Result<crate::bn::G1, Error> {
-    use crate::bn::{AffineG1, Fq, Group, G1};
-
-    let mut buf = [0u8; 32];
-
-    reader
-        .read_exact(&mut buf[..])
-        .expect("reading from zero-extended memory cannot fail; qed");
-    let px = Fq::from_slice(&buf[0..32])
-        .map_err(|_| Error::from("Invalid point x coordinate"))?;
-
-    reader
-        .read_exact(&mut buf[..])
-        .expect("reading from zero-extended memory cannot fail; qed");
-    let py = Fq::from_slice(&buf[0..32])
-        .map_err(|_| Error::from("Invalid point y coordinate"))?;
-    Ok(if px == Fq::zero() && py == Fq::zero() {
-        G1::zero()
-    } else {
-        AffineG1::new(px, py)
-            .map_err(|_| Error::from("Invalid curve point"))?
-            .into()
-    })
 }
 
 impl Precompile for Bn128AddImpl {
@@ -319,24 +269,9 @@ impl Precompile for Bn128AddImpl {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
-        use crate::bn::AffineG1;
-
-        let mut padded_input = input.chain(io::repeat(0));
-        let p1 = read_point(&mut padded_input)?;
-        let p2 = read_point(&mut padded_input)?;
-
-        let mut write_buf = [0u8; 64];
-        if let Some(sum) = AffineG1::from_jacobian(p1 + p2) {
-            // point not at infinity
-            sum.x()
-                .to_big_endian(&mut write_buf[0..32])
-                .expect("Cannot fail since 0..32 is 32-byte length");
-            sum.y()
-                .to_big_endian(&mut write_buf[32..64])
-                .expect("Cannot fail since 32..64 is 32-byte length");
-        }
-        output.write(0, &write_buf);
-
+        let res = revm_precompile::bn254::run_add(input, 0, 0)
+            .map_err(|e| Error::from(e.to_string()))?;
+        output.write(0, &res.bytes);
         Ok(())
     }
 }
@@ -347,23 +282,9 @@ impl Precompile for Bn128MulImpl {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
-        use crate::bn::AffineG1;
-
-        let mut padded_input = input.chain(io::repeat(0));
-        let p = read_point(&mut padded_input)?;
-        let fr = read_fr(&mut padded_input)?;
-
-        let mut write_buf = [0u8; 64];
-        if let Some(sum) = AffineG1::from_jacobian(p * fr) {
-            // point not at infinity
-            sum.x()
-                .to_big_endian(&mut write_buf[0..32])
-                .expect("Cannot fail since 0..32 is 32-byte length");
-            sum.y()
-                .to_big_endian(&mut write_buf[32..64])
-                .expect("Cannot fail since 32..64 is 32-byte length");
-        }
-        output.write(0, &write_buf);
+        let res = revm_precompile::bn254::run_mul(input, 0, 0)
+            .map_err(|e| Error::from(e.to_string()))?;
+        output.write(0, &res.bytes);
         Ok(())
     }
 }
@@ -377,111 +298,20 @@ impl Precompile for Bn128PairingImpl {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
-        if input.len() % 192 != 0 {
-            return Err(
-                "Invalid input length, must be multiple of 192 (3 * (32*2))"
-                    .into(),
-            );
-        }
-
-        if let Err(err) = self.execute_with_error(input, output) {
-            trace!("Pairining error: {:?}", err);
-            return Err(err);
-        }
-        Ok(())
-    }
-}
-
-impl Bn128PairingImpl {
-    fn execute_with_error(
-        &self, input: &[u8], output: &mut BytesRef,
-    ) -> Result<(), Error> {
-        use crate::bn::{
-            pairing, AffineG1, AffineG2, Fq, Fq2, Group, Gt, G1, G2,
-        };
-
-        let elements = input.len() / 192; // (a, b_a, b_b - each 64-byte affine coordinates)
-        let ret_val = if input.len() == 0 {
-            U256::one()
-        } else {
-            let mut vals = Vec::new();
-            for idx in 0..elements {
-                let a_x = Fq::from_slice(&input[idx * 192..idx * 192 + 32])
-                    .map_err(|_| {
-                        Error::from("Invalid a argument x coordinate")
-                    })?;
-
-                let a_y =
-                    Fq::from_slice(&input[idx * 192 + 32..idx * 192 + 64])
-                        .map_err(|_| {
-                            Error::from("Invalid a argument y coordinate")
-                        })?;
-
-                let b_a_y =
-                    Fq::from_slice(&input[idx * 192 + 64..idx * 192 + 96])
-                        .map_err(|_| {
-                            Error::from(
-                        "Invalid b argument imaginary coeff x coordinate",
-                    )
-                        })?;
-
-                let b_a_x =
-                    Fq::from_slice(&input[idx * 192 + 96..idx * 192 + 128])
-                        .map_err(|_| {
-                            Error::from(
-                        "Invalid b argument imaginary coeff y coordinate",
-                    )
-                        })?;
-
-                let b_b_y =
-                    Fq::from_slice(&input[idx * 192 + 128..idx * 192 + 160])
-                        .map_err(|_| {
-                            Error::from(
-                                "Invalid b argument real coeff x coordinate",
-                            )
-                        })?;
-
-                let b_b_x =
-                    Fq::from_slice(&input[idx * 192 + 160..idx * 192 + 192])
-                        .map_err(|_| {
-                            Error::from(
-                                "Invalid b argument real coeff y coordinate",
-                            )
-                        })?;
-
-                let b_a = Fq2::new(b_a_x, b_a_y);
-                let b_b = Fq2::new(b_b_x, b_b_y);
-                let b = if b_a.is_zero() && b_b.is_zero() {
-                    G2::zero()
-                } else {
-                    G2::from(AffineG2::new(b_a, b_b).map_err(|_| {
-                        Error::from("Invalid b argument - not on curve")
-                    })?)
-                };
-                let a = if a_x.is_zero() && a_y.is_zero() {
-                    G1::zero()
-                } else {
-                    G1::from(AffineG1::new(a_x, a_y).map_err(|_| {
-                        Error::from("Invalid a argument - not on curve")
-                    })?)
-                };
-                vals.push((a, b));
-            }
-
-            let mul = vals
-                .into_iter()
-                .fold(Gt::one(), |s, (a, b)| s * pairing(a, b));
-
-            if mul == Gt::one() {
-                U256::one()
-            } else {
-                U256::zero()
-            }
-        };
-
-        let buf = ret_val.to_big_endian();
-        output.write(0, &buf);
-
+        let res =
+            revm_precompile::bn254::run_pair(input, 0, 0, 0).map_err(|e| {
+                trace!("Pairining error: {:?}", e);
+                match e {
+                    PrecompileHalt::Bn254PairLength => Error::from(
+                        "Invalid input length, must be multiple of 192 (3 * (32*2))",
+                    ),
+                    PrecompileHalt::Bn254AffineGFailedToCreate => {
+                        Error::from("Invalid pairing point - not on curve")
+                    }
+                    other => Error::from(other.to_string()),
+                }
+            })?;
+        output.write(0, &res.bytes);
         Ok(())
     }
 }
@@ -493,53 +323,20 @@ impl Precompile for Blake2FImpl {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
-        const BLAKE2_F_ARG_LEN: usize = 213;
-        const PROOF: &str = "Checked the length of the input above; qed";
-
-        if input.len() != BLAKE2_F_ARG_LEN {
-            trace!(target: "builtin", "input length for Blake2 F precompile should be exactly 213 bytes, was {}", input.len());
-            return Err("input length for Blake2 F precompile should be exactly 213 bytes".into());
-        }
-
-        let mut cursor = Cursor::new(input);
-        let rounds = cursor.read_u32::<BigEndian>().expect(PROOF);
-
-        // state vector, h
-        let mut h = [0u64; 8];
-        for state_word in &mut h {
-            *state_word = cursor.read_u64::<LittleEndian>().expect(PROOF);
-        }
-
-        // message block vector, m
-        let mut m = [0u64; 16];
-        for msg_word in &mut m {
-            *msg_word = cursor.read_u64::<LittleEndian>().expect(PROOF);
-        }
-
-        // 2w-bit offset counter, t
-        let t = [
-            cursor.read_u64::<LittleEndian>().expect(PROOF),
-            cursor.read_u64::<LittleEndian>().expect(PROOF),
-        ];
-
-        // final block indicator flag, "f"
-        let f = match input.last() {
-            Some(1) => true,
-            Some(0) => false,
-            _ => {
-                trace!(target: "builtin", "incorrect final block indicator flag, was: {:?}", input.last());
-                return Err("incorrect final block indicator flag".into());
-            }
-        };
-
-        compress(&mut h, m, t, f, rounds as usize);
-
-        let mut output_buf = [0u8; 8 * size_of::<u64>()];
-        for (i, state_word) in h.iter().enumerate() {
-            output_buf[i * 8..(i + 1) * 8]
-                .copy_from_slice(&state_word.to_le_bytes());
-        }
-        output.write(0, &output_buf[..]);
+        let res =
+            revm_precompile::blake2::run(input, u64::MAX).map_err(|e| {
+                trace!(target: "builtin", "Blake2 F error: {:?}", e);
+                match e {
+                    PrecompileHalt::Blake2WrongLength => Error::from(
+                        "input length for Blake2 F precompile should be exactly 213 bytes",
+                    ),
+                    PrecompileHalt::Blake2WrongFinalIndicatorFlag => {
+                        Error::from("incorrect final block indicator flag")
+                    }
+                    other => Error::from(other.to_string()),
+                }
+            })?;
+        output.write(0, &res.bytes);
         Ok(())
     }
 }
@@ -548,22 +345,24 @@ impl Precompile for KzgPointEval {
     fn execute(
         &self, input: &[u8], output: &mut BytesRef,
     ) -> Result<(), Error> {
-        kzg_point_evaluations::run(input)?;
-        output.write(0, &kzg_point_evaluations::RETURN_VALUE[..]);
+        let res = revm_precompile::kzg_point_evaluation::run(
+            input,
+            revm_precompile::kzg_point_evaluation::GAS_COST,
+        )
+        .map_err(|e| Error::from(e.to_string()))?;
+        output.write(0, &res.bytes);
         Ok(())
     }
 }
 #[cfg(test)]
 mod tests {
     use super::{
-        builtin_factory, modexp::modexp as me, price_plan::StaticPlan,
-        ActivateAt, Blake2FPricer, Builtin, Linear, ModexpPricePlan,
-        ModexpPricer,
+        builtin_factory, price_plan::StaticPlan, ActivateAt, Blake2FPricer,
+        Builtin, Linear, ModexpPricePlan, ModexpPricer,
     };
     use cfx_bytes::BytesRef;
     use cfx_types::U256;
     use cfx_vm_types::{CIP645Spec, Spec};
-    use num::{BigUint, One, Zero};
     use rustc_hex::FromHex;
 
     const ALWAYS: ActivateAt = ActivateAt::GENESIS;
@@ -597,37 +396,69 @@ mod tests {
 
     #[test]
     fn modexp_func() {
+        let f = builtin_factory("modexp");
+        let run = |base: &[u8], exp: &[u8], modulus: &[u8]| {
+            let input = modexp_input(base, exp, modulus);
+            let mut out = vec![0u8; modulus.len()];
+            f.execute(&input, &mut BytesRef::Fixed(&mut out))
+                .expect("modexp should succeed");
+            U256::from_big_endian(&out)
+        };
+
         // n^0 % m == 1
-        let mut base = BigUint::parse_bytes(b"12345", 10).unwrap();
-        let mut exp = BigUint::zero();
-        let mut modulus = BigUint::parse_bytes(b"789", 10).unwrap();
-        assert_eq!(me(base, exp.to_bytes_be(), modulus), BigUint::one());
-
-        // 0^n % m == 0
-        base = BigUint::zero();
-        exp = BigUint::parse_bytes(b"12345", 10).unwrap();
-        modulus = BigUint::parse_bytes(b"789", 10).unwrap();
-        assert_eq!(me(base, exp.to_bytes_be(), modulus), BigUint::zero());
-
-        // n^m % 1 == 0
-        base = BigUint::parse_bytes(b"12345", 10).unwrap();
-        exp = BigUint::parse_bytes(b"789", 10).unwrap();
-        modulus = BigUint::one();
-        assert_eq!(me(base, exp.to_bytes_be(), modulus), BigUint::zero());
-
-        // if n % d == 0, then n^m % d == 0
-        base = BigUint::parse_bytes(b"12345", 10).unwrap();
-        exp = BigUint::parse_bytes(b"789", 10).unwrap();
-        modulus = BigUint::parse_bytes(b"15", 10).unwrap();
-        assert_eq!(me(base, exp.to_bytes_be(), modulus), BigUint::zero());
-
-        // others
-        base = BigUint::parse_bytes(b"12345", 10).unwrap();
-        exp = BigUint::parse_bytes(b"789", 10).unwrap();
-        modulus = BigUint::parse_bytes(b"97", 10).unwrap();
         assert_eq!(
-            me(base, exp.to_bytes_be(), modulus),
-            BigUint::parse_bytes(b"55", 10).unwrap()
+            run(&12345u64.to_be_bytes(), &[], &789u64.to_be_bytes()),
+            U256::from(1)
+        );
+        // 0^n % m == 0
+        assert_eq!(
+            run(&[], &12345u64.to_be_bytes(), &789u64.to_be_bytes()),
+            U256::from(0)
+        );
+        // n^m % 1 == 0
+        assert_eq!(
+            run(&12345u64.to_be_bytes(), &789u64.to_be_bytes(), &[1]),
+            U256::from(0)
+        );
+        // if n % d == 0, then n^m % d == 0
+        assert_eq!(
+            run(&12345u64.to_be_bytes(), &789u64.to_be_bytes(), &[15]),
+            U256::from(0)
+        );
+        // 12345^789 % 97 == 55
+        assert_eq!(
+            run(&12345u64.to_be_bytes(), &789u64.to_be_bytes(), &[97]),
+            U256::from(55)
+        );
+    }
+
+    #[test]
+    fn kzg_point_eval_basic_test() {
+        // Test vector from https://github.com/ethereum/c-kzg-4844/blob/main/tests/verify_kzg_proof/kzg-mainnet/verify_kzg_proof_case_correct_proof_31ebd010e6098750/data.yaml
+        let commitment: Vec<u8> = FromHex::from_hex("8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7").unwrap();
+        let versioned_hash =
+            revm_precompile::kzg_point_evaluation::kzg_to_versioned_hash(
+                &commitment,
+            )
+            .to_vec();
+        let z: Vec<u8> = FromHex::from_hex(
+            "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000",
+        )
+        .unwrap();
+        let y: Vec<u8> = FromHex::from_hex(
+            "1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9",
+        )
+        .unwrap();
+        let proof: Vec<u8> = FromHex::from_hex("a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c").unwrap();
+
+        let input = [versioned_hash, z, y, commitment, proof].concat();
+        let f = builtin_factory("kzg_point_eval");
+        let mut out = Vec::new();
+        f.execute(&input, &mut BytesRef::Flexible(&mut out))
+            .expect("kzg point eval should succeed");
+        assert_eq!(
+            out.as_slice(),
+            revm_precompile::kzg_point_evaluation::RETURN_VALUE.as_slice()
         );
     }
 
