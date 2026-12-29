@@ -658,7 +658,7 @@ impl State {
                 let allocator =
                     self.delta_trie.get_node_memory_manager().get_allocator();
                 let arc_db = self.get_delta_db()?;
-                let merkle = if owned_node_set.dirty_len() >= 64 {
+                let merkle = if owned_node_set.dirty_len() >= 512 {
                     storage_thread_pool().install(|| {
                         cow_root.get_or_compute_merkle_parallel(
                             &self.delta_trie,

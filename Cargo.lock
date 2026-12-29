@@ -2099,6 +2099,7 @@ dependencies = [
  "rayon",
  "rlp 0.6.1",
  "rlp-derive",
+ "rocksdb",
  "rustc-hex",
  "serde",
  "sqlite",

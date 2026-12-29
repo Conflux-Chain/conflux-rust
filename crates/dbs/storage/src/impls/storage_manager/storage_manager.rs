@@ -858,6 +858,9 @@ impl StorageManager {
         era_epoch_count: u64, confirmed_height: u64,
         state_availability_boundary: &RwLock<StateAvailabilityBoundary>,
     ) -> Result<()> {
+        if self.storage_conf.storage_engine == crate::StorageEngine::V2 {
+            return Ok(());
+        }
         let additional_state_height_gap =
             (self.storage_conf.additional_maintained_snapshot_count
                 * self.get_snapshot_epoch_count()) as u64;

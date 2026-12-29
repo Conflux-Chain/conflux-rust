@@ -34,6 +34,7 @@ random-crash = { workspace = true }
 rayon = { workspace = true }
 rlp = { workspace = true }
 rlp_derive = { workspace = true }
+rocksdb = { workspace = true }
 rustc-hex = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 sqlite = { workspace = true }

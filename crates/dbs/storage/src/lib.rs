@@ -98,6 +98,28 @@ impl ProvideExtraSnapshotSyncConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StorageEngine {
+    #[default]
+    V1,
+    V2,
+}
+
+impl std::str::FromStr for StorageEngine {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "v1" | "V1" => Ok(StorageEngine::V1),
+            "v2" | "V2" => Ok(StorageEngine::V2),
+            other => Err(format!(
+                "invalid storage engine '{}', expected 'v1' or 'v2'",
+                other
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StorageConfiguration {
     pub additional_maintained_snapshot_count: u32,
@@ -126,6 +148,8 @@ pub struct StorageConfiguration {
     pub use_isolated_db_for_mpt_table_height: Option<u64>,
     pub keep_era_genesis_snapshot: bool,
     pub backup_mpt_snapshot: bool,
+    pub storage_engine: StorageEngine,
+    pub v2_staged_sync_window: bool,
 }
 
 impl StorageConfiguration {
@@ -175,6 +199,8 @@ impl StorageConfiguration {
             use_isolated_db_for_mpt_table_height: None,
             keep_era_genesis_snapshot: false,
             backup_mpt_snapshot: true,
+            storage_engine: StorageEngine::V1,
+            v2_staged_sync_window: false,
         }
     }
 
@@ -218,6 +244,7 @@ pub use self::{
             snapshot_db_manager_sqlite::SnapshotDbManagerSqlite,
             sqlite::SqliteConnection,
         },
+        v2::{V2State, V2StateManager},
     },
     replicated_state::ReplicatedState,
     state::{

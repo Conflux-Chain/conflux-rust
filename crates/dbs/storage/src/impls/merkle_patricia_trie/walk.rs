@@ -91,7 +91,7 @@ pub trait TrieNodeWalkTrait<'node>:
 /// The start of key is always aligned with compressed path of
 /// current node, e.g. if compressed path starts at the second-half, so
 /// should be key.
-pub(super) fn walk<
+pub(crate) fn walk<
     'key,
     'node,
     AM: access_mode::AccessMode,
