@@ -283,6 +283,9 @@ impl ConsensusNewBlockHandler {
         inner
             .anticone_cache
             .intersect_update(&new_era_genesis_subtree);
+        inner
+            .unepoched_era_blocks
+            .retain(|idx| new_era_genesis_subtree.contains(idx));
 
         // Clear best_terminals_lca_caches
         inner.best_terminals_lca_height_cache.clear();
@@ -371,17 +374,61 @@ impl ConsensusNewBlockHandler {
             }
         }
 
-        let mut anticone = BitSet::with_capacity(inner.arena.capacity() as u32);
-        for (i, node) in inner.arena.iter() {
-            if node.data.epoch_number > last_in_pivot
-                && !visited.contains(i as u32)
-                && (node.data.activated || node.data.inactive_dependency_cnt == NULL) /* We include only preactivated blocks */
-                && node.era_block != NULL
-            /* We exclude out-of-era blocks */
-            {
-                anticone.add(i as u32);
+        let mut anticone = BitSet::new();
+        if last_in_pivot != NULLU64 {
+            let mut try_add = |i: usize| {
+                let node = &inner.arena[i];
+                if node.data.epoch_number > last_in_pivot
+                    && !visited.contains(i as u32)
+                    && (node.data.activated
+                        || node.data.inactive_dependency_cnt == NULL)
+                    /* We include only preactivated blocks */
+                    && node.era_block != NULL
+                /* We exclude out-of-era blocks */
+                {
+                    anticone.add(i as u32);
+                }
+            };
+            let start_pivot_idx =
+                if last_in_pivot < inner.cur_era_genesis_height {
+                    0
+                } else {
+                    (last_in_pivot - inner.cur_era_genesis_height) as usize + 1
+                };
+            for pivot_idx in start_pivot_idx..inner.pivot_chain.len() {
+                let pivot = inner.pivot_chain[pivot_idx];
+                debug_assert!(!inner.arena[pivot].data.blockset_cleared);
+                try_add(pivot);
+                for &idx in &inner.arena[pivot].data.blockset_in_own_view_of_epoch
+                {
+                    try_add(idx);
+                }
+            }
+            for &idx in &inner.unepoched_era_blocks {
+                try_add(idx);
             }
         }
+
+        #[cfg(debug_assertions)]
+        {
+            let mut expected_anticone = BitSet::new();
+            for (i, node) in inner.arena.iter() {
+                if node.data.epoch_number > last_in_pivot
+                    && !visited.contains(i as u32)
+                    && (node.data.activated
+                        || node.data.inactive_dependency_cnt == NULL)
+                    && node.era_block != NULL
+                {
+                    expected_anticone.add(i as u32);
+                }
+            }
+            debug_assert_eq!(
+                anticone, expected_anticone,
+                "indexed anticone mismatch for block {}",
+                me
+            );
+        }
+
         anticone
     }
 
@@ -457,17 +504,19 @@ impl ConsensusNewBlockHandler {
             }
 
             // We only consider non-lagacy blocks when computing anticone.
-            for index in anticone.clone().iter() {
-                if inner.arena[index as usize].era_block == NULL {
-                    anticone.remove(index);
-                }
+            let legacy_blocks: Vec<u32> = (&anticone)
+                .iter()
+                .filter(|&index| inner.arena[index as usize].era_block == NULL)
+                .collect();
+            for index in legacy_blocks {
+                anticone.remove(index);
             }
         }
 
         inner.anticone_cache.update(me, &anticone);
 
         let mut anticone_barrier = BitSet::new();
-        for index in anticone.clone().iter() {
+        for index in (&anticone).iter() {
             let parent = inner.arena[index as usize].parent as u32;
             if !anticone.contains(parent) {
                 anticone_barrier.add(index);
@@ -581,16 +630,16 @@ impl ConsensusNewBlockHandler {
         let force_confirm = inner.arena[me].data.force_confirm;
         let force_confirm_height = inner.arena[force_confirm].height;
 
-        let mut weight_delta = HashMap::new();
+        let mut weight_delta = Vec::with_capacity(anticone_barrier.len());
 
         for index in anticone_barrier {
             let delta = inner.weight_tree.get(index as usize);
-            weight_delta.insert(index as usize, delta);
+            weight_delta.push((index as usize, delta));
         }
 
         // Remove weight contribution of anticone
-        for (index, delta) in &weight_delta {
-            inner.weight_tree.path_apply(*index, -delta);
+        for &(index, delta) in &weight_delta {
+            inner.weight_tree.path_apply(index, -delta);
         }
 
         // Check the pivot selection decision.
@@ -637,8 +686,8 @@ impl ConsensusNewBlockHandler {
             Some(blockset),
         );
 
-        for (index, delta) in &weight_delta {
-            inner.weight_tree.path_apply(*index, *delta);
+        for &(index, delta) in &weight_delta {
+            inner.weight_tree.path_apply(index, delta);
         }
 
         valid
@@ -2675,4 +2724,178 @@ fn out_of_era_child_waits_for_parent_activation() {
     let sibling = child.with_nonce(1.into()).build();
     let (_, second) = inner.insert_out_era_block(&sibling, false);
     assert_eq!(inner.arena[second].data.inactive_dependency_cnt, 0);
+}
+
+#[test]
+fn indexed_anticone_and_adaptive_weight_match_bruteforce_across_forks_and_checkpoint()
+{
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::initialize_synchronization_graph,
+    };
+    use primitives::BlockHeaderBuilder;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_sync, consensus, data_man, genesis) = initialize_synchronization_graph(
+        dir.path().to_str().unwrap(),
+        10,
+        1,
+        1,
+        10,
+        2,
+        DbType::Rocksdb,
+    );
+    let mut inner = consensus.inner.write();
+
+    let insert_and_activate =
+        |inner: &mut ConsensusGraphInner,
+         parent_hash: H256,
+         height: u64,
+         nonce: u64,
+         difficulty: u64,
+         referees: Vec<H256>|
+         -> (H256, usize) {
+            let header = BlockHeaderBuilder::new()
+                .with_parent_hash(parent_hash)
+                .with_height(height)
+                .with_nonce(nonce.into())
+                .with_difficulty(difficulty.into())
+                .with_referee_hashes(referees)
+                .build();
+            let hash = header.hash();
+            data_man.insert_block_header(hash, Arc::new(header.clone()), false);
+            let (idx, _) = inner.insert(&header);
+            consensus.new_block_handler.update_lcts_initial(inner, idx);
+            consensus.new_block_handler.preactivate_block(inner, idx);
+            let mut ready = VecDeque::new();
+            consensus.new_block_handler.activate_block(
+                inner,
+                idx,
+                &consensus.confirmation_meter,
+                &mut ready,
+            );
+            (hash, idx)
+        };
+
+    let assert_unepoched_invariant = |inner: &ConsensusGraphInner| {
+        let expected: HashSet<usize> = inner
+            .arena
+            .iter()
+            .filter_map(|(i, node)| {
+                if node.era_block != NULL && node.data.epoch_number == NULLU64 {
+                    Some(i)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(inner.unepoched_era_blocks, expected);
+    };
+
+    // 1. Build an initial main chain.
+    let (h1, idx1) =
+        insert_and_activate(&mut inner, genesis.hash(), 1, 0, 100, vec![]);
+    let (h2, _) = insert_and_activate(&mut inner, h1, 2, 0, 100, vec![]);
+    let (h3, _) = insert_and_activate(&mut inner, h2, 3, 0, 100, vec![]);
+    let (h4, _) = insert_and_activate(&mut inner, h3, 4, 0, 100, vec![]);
+    let (_h5, idx5) = insert_and_activate(&mut inner, h4, 5, 0, 100, vec![]);
+    assert_unepoched_invariant(&inner);
+
+    // 2. Insert a wide concurrent fork (360 siblings off h1), exercising both
+    //    > old MAX_ANTICONE_SIZE (300) and > old ANTICONE_BARRIER_CAP (100).
+    let mut fork_indices = Vec::with_capacity(360);
+    for nonce in 1u64..=360 {
+        let (_fh, fidx) =
+            insert_and_activate(&mut inner, h1, 2, nonce, 1, vec![]);
+        fork_indices.push(fidx);
+    }
+    assert_unepoched_invariant(&inner);
+
+    // Verify adaptive_weight_impl LCT path (None) matches DFS path (Some) on
+    // a block whose anticone barrier exceeds the legacy cap of 100.
+    let (anticone_idx5, barrier_idx5) =
+        ConsensusNewBlockHandler::compute_and_update_anticone(&mut inner, idx5);
+    assert!(
+        barrier_idx5.len() > 100,
+        "expected wide barrier > 100, got {}",
+        barrier_idx5.len()
+    );
+    let expected_idx5 =
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx5);
+    assert_eq!(anticone_idx5, expected_idx5);
+    let timer_tuple = ConsensusNewBlockHandler::compute_timer_chain_tuple(
+        &inner,
+        idx5,
+        &anticone_idx5,
+    );
+    let subtree_weights = inner.compute_subtree_weights(idx5, &barrier_idx5);
+    let parent_idx5 = inner.arena[idx5].parent;
+    let adaptive_lct = inner.adaptive_weight_impl(
+        parent_idx5,
+        &barrier_idx5,
+        None,
+        &timer_tuple,
+        100,
+        None,
+    );
+    let adaptive_dfs = inner.adaptive_weight_impl(
+        parent_idx5,
+        &barrier_idx5,
+        Some(&subtree_weights),
+        &timer_tuple,
+        100,
+        None,
+    );
+    assert_eq!(adaptive_lct, adaptive_dfs);
+
+    // 3. Build a heavier competing fork off h1 to force a pivot chain switch.
+    let (c2, idx_c2) =
+        insert_and_activate(&mut inner, h1, 2, 1000, 1000, vec![]);
+    let (c3, _) = insert_and_activate(&mut inner, c2, 3, 1000, 1000, vec![]);
+    let (c4, idx_c4) =
+        insert_and_activate(&mut inner, c3, 4, 1000, 1000, vec![]);
+    let (_c5, idx_c5) =
+        insert_and_activate(&mut inner, c4, 5, 1000, 1000, vec![]);
+    assert_eq!(inner.pivot_chain[2], idx_c2);
+    assert_eq!(inner.pivot_chain[4], idx_c4);
+    assert_unepoched_invariant(&inner);
+    let _ = ConsensusNewBlockHandler::compute_anticone_bruteforce(
+        &inner,
+        fork_indices[0],
+    );
+    let _ = ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx5);
+    let _ =
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx_c5);
+
+    // 4. Insert an out-of-era block (era_block == NULL).
+    let out_header = BlockHeaderBuilder::new()
+        .with_height(1)
+        .with_referee_hashes(vec![genesis.hash()])
+        .build();
+    let (_, out_idx) = inner.insert_out_era_block(&out_header, false);
+    assert_eq!(inner.arena[out_idx].era_block, NULL);
+    assert_unepoched_invariant(&inner);
+
+    // 5. Advance to a checkpoint at idx_c2 and confirm invariants stay intact.
+    //    `debug_assert_eq!` in `compute_anticone_bruteforce` cross-checks
+    //    every call against the full arena scan.
+    inner.cur_era_stable_height = inner.arena[idx_c4].height;
+    ConsensusNewBlockHandler::make_checkpoint_at(&mut inner, idx_c2);
+    assert_eq!(inner.cur_era_genesis_block_arena_index, idx_c2);
+    assert_unepoched_invariant(&inner);
+
+    // Legacy block `idx1` was pruned or detached; build new blocks after c5.
+    let _ = idx1;
+    let (c6, idx_c6) =
+        insert_and_activate(&mut inner, _c5, 6, 1000, 1000, vec![]);
+    let (_c6_side, idx_c6_side) =
+        insert_and_activate(&mut inner, c4, 5, 2000, 10, vec![]);
+    assert_unepoched_invariant(&inner);
+    let _ =
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx_c6);
+    let _ = ConsensusNewBlockHandler::compute_anticone_bruteforce(
+        &inner,
+        idx_c6_side,
+    );
+    let _ = c6;
 }

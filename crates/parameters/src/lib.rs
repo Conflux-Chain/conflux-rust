@@ -79,7 +79,7 @@ pub mod consensus_internal {
 
     /// This is the cap of the size of the anticone barrier. If we have more
     /// than this number we will use the brute_force O(n) algorithm instead.
-    pub const ANTICONE_BARRIER_CAP: usize = 100;
+    pub const ANTICONE_BARRIER_CAP: usize = 512;
     /// Here is the delay for us to recycle those orphaned blocks in the
     /// boundary of eras and large epochs.
     pub const RECYCLE_TRANSACTION_DELAY: u64 = 20;
