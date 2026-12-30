@@ -395,17 +395,27 @@ impl ConsensusNewBlockHandler {
                 } else {
                     (last_in_pivot - inner.cur_era_genesis_height) as usize + 1
                 };
+            let mut fallback_full_scan = false;
             for pivot_idx in start_pivot_idx..inner.pivot_chain.len() {
                 let pivot = inner.pivot_chain[pivot_idx];
-                debug_assert!(!inner.arena[pivot].data.blockset_cleared);
+                if inner.arena[pivot].data.blockset_cleared {
+                    fallback_full_scan = true;
+                    break;
+                }
                 try_add(pivot);
                 for &idx in &inner.arena[pivot].data.blockset_in_own_view_of_epoch
                 {
                     try_add(idx);
                 }
             }
-            for &idx in &inner.unepoched_era_blocks {
-                try_add(idx);
+            if fallback_full_scan {
+                for (i, _) in inner.arena.iter() {
+                    try_add(i);
+                }
+            } else {
+                for &idx in &inner.unepoched_era_blocks {
+                    try_add(idx);
+                }
             }
         }
 
@@ -2936,6 +2946,49 @@ fn indexed_anticone_and_adaptive_weight_match_bruteforce_across_forks_and_checkp
     let _ = ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx5);
     let _ =
         ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx_c5);
+
+    // Verify fallback full-arena scan when a pivot in start_pivot_idx.. has
+    // blockset_cleared == true (simulating try_clear_blockset_in_own_view_of_epoch).
+    let ref_fork_idx = fork_indices[0];
+    let ref_fork_hash = inner.arena[ref_fork_idx].hash;
+    let (_c_ref_h, idx_c_ref) = insert_and_activate(
+        &mut inner,
+        _c5,
+        6,
+        1001,
+        1000,
+        vec![ref_fork_hash],
+    );
+    assert_eq!(inner.pivot_chain[6], idx_c_ref);
+    let saved_blockset = std::mem::take(
+        &mut inner.arena[idx_c_ref]
+            .data
+            .blockset_in_own_view_of_epoch,
+    );
+    let saved_cleared = inner.arena[idx_c_ref].data.blockset_cleared;
+    assert!(
+        saved_blockset.contains(&ref_fork_idx),
+        "expected pivot blockset to contain referenced fork block"
+    );
+    inner.arena[idx_c_ref].data.blockset_cleared = true;
+    let cleared_anticone =
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(
+            &inner,
+            fork_indices[1],
+        );
+    assert!(
+        cleared_anticone.contains(ref_fork_idx as u32),
+        "expected fallback scan to include blocks from cleared pivot epoch"
+    );
+    inner.arena[idx_c_ref].data.blockset_in_own_view_of_epoch = saved_blockset;
+    inner.arena[idx_c_ref].data.blockset_cleared = saved_cleared;
+    assert_eq!(
+        cleared_anticone,
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(
+            &inner,
+            fork_indices[1],
+        )
+    );
 
     // 4. Insert an out-of-era block (era_block == NULL).
     let out_header = BlockHeaderBuilder::new()
