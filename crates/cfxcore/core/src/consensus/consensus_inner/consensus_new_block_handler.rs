@@ -2741,11 +2741,38 @@ fn indexed_anticone_and_adaptive_weight_match_bruteforce_across_forks_and_checkp
         10,
         1,
         1,
-        10,
+        3,
         2,
         DbType::Rocksdb,
     );
     let mut inner = consensus.inner.write();
+
+    let insert_and_preactivate =
+        |inner: &mut ConsensusGraphInner,
+         parent_hash: H256,
+         height: u64,
+         nonce: u64,
+         difficulty: u64,
+         referees: Vec<H256>|
+         -> (H256, usize) {
+            let mut header = BlockHeaderBuilder::new()
+                .with_parent_hash(parent_hash)
+                .with_height(height)
+                .with_nonce(nonce.into())
+                .with_difficulty(difficulty.into())
+                .with_referee_hashes(referees)
+                .build();
+            header.pow_hash = Some(crate::pow::pow_quality_to_hash(
+                &cfx_types::U256::from(difficulty),
+                &header.nonce(),
+            ));
+            let hash = header.hash();
+            data_man.insert_block_header(hash, Arc::new(header.clone()), false);
+            let (idx, _) = inner.insert(&header);
+            consensus.new_block_handler.update_lcts_initial(inner, idx);
+            consensus.new_block_handler.preactivate_block(inner, idx);
+            (hash, idx)
+        };
 
     let insert_and_activate =
         |inner: &mut ConsensusGraphInner,
@@ -2755,18 +2782,14 @@ fn indexed_anticone_and_adaptive_weight_match_bruteforce_across_forks_and_checkp
          difficulty: u64,
          referees: Vec<H256>|
          -> (H256, usize) {
-            let header = BlockHeaderBuilder::new()
-                .with_parent_hash(parent_hash)
-                .with_height(height)
-                .with_nonce(nonce.into())
-                .with_difficulty(difficulty.into())
-                .with_referee_hashes(referees)
-                .build();
-            let hash = header.hash();
-            data_man.insert_block_header(hash, Arc::new(header.clone()), false);
-            let (idx, _) = inner.insert(&header);
-            consensus.new_block_handler.update_lcts_initial(inner, idx);
-            consensus.new_block_handler.preactivate_block(inner, idx);
+            let (hash, idx) = insert_and_preactivate(
+                inner,
+                parent_hash,
+                height,
+                nonce,
+                difficulty,
+                referees,
+            );
             let mut ready = VecDeque::new();
             consensus.new_block_handler.activate_block(
                 inner,
@@ -2792,61 +2815,108 @@ fn indexed_anticone_and_adaptive_weight_match_bruteforce_across_forks_and_checkp
         assert_eq!(inner.unepoched_era_blocks, expected);
     };
 
-    // 1. Build an initial main chain.
+    // 1. Build an initial main chain of timer blocks (tcr = 1, tcb = 3).
     let (h1, idx1) =
         insert_and_activate(&mut inner, genesis.hash(), 1, 0, 100, vec![]);
-    let (h2, _) = insert_and_activate(&mut inner, h1, 2, 0, 100, vec![]);
-    let (h3, _) = insert_and_activate(&mut inner, h2, 3, 0, 100, vec![]);
-    let (h4, _) = insert_and_activate(&mut inner, h3, 4, 0, 100, vec![]);
-    let (_h5, idx5) = insert_and_activate(&mut inner, h4, 5, 0, 100, vec![]);
+    let (h2, idx2) = insert_and_activate(&mut inner, h1, 2, 0, 100, vec![]);
+    let (h3, idx3) = insert_and_activate(&mut inner, h2, 3, 0, 100, vec![]);
+    let (h4, idx4) = insert_and_activate(&mut inner, h3, 4, 0, 100, vec![]);
+    let (h5, idx5) = insert_and_activate(&mut inner, h4, 5, 0, 100, vec![]);
+    for idx in [idx1, idx2, idx3, idx4, idx5] {
+        assert!(inner.arena[idx].is_timer);
+    }
     assert_unepoched_invariant(&inner);
 
     // 2. Insert a wide concurrent fork (360 siblings off h1), exercising both
     //    > old MAX_ANTICONE_SIZE (300) and > old ANTICONE_BARRIER_CAP (100).
+    //    Each sibling has weight 10 (total 3,600), keeping h1..h5 as the pivot
+    //    while ensuring missing barrier subtraction would flip adaptive_weight
+    //    at difficulty 10.
     let mut fork_indices = Vec::with_capacity(360);
     for nonce in 1u64..=360 {
         let (_fh, fidx) =
-            insert_and_activate(&mut inner, h1, 2, nonce, 1, vec![]);
+            insert_and_activate(&mut inner, h1, 2, nonce, 10, vec![]);
         fork_indices.push(fidx);
     }
     assert_unepoched_invariant(&inner);
 
     // Verify adaptive_weight_impl LCT path (None) matches DFS path (Some) on
-    // a block whose anticone barrier exceeds the legacy cap of 100.
-    let (anticone_idx5, barrier_idx5) =
-        ConsensusNewBlockHandler::compute_and_update_anticone(&mut inner, idx5);
+    // an unactivated candidate block whose anticone barrier exceeds the legacy
+    // cap of 100 and whose timer chain reaches timer_chain_beta = 3.
+    let (_cand_h, cand_idx) =
+        insert_and_preactivate(&mut inner, h5, 6, 0, 100, vec![]);
+    assert!(!inner.arena[cand_idx].data.activated);
+    let (anticone_cand, barrier_cand) =
+        ConsensusNewBlockHandler::compute_and_update_anticone(
+            &mut inner, cand_idx,
+        );
     assert!(
-        barrier_idx5.len() > 100,
+        barrier_cand.len() > 100,
         "expected wide barrier > 100, got {}",
-        barrier_idx5.len()
+        barrier_cand.len()
     );
-    let expected_idx5 =
-        ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, idx5);
-    assert_eq!(anticone_idx5, expected_idx5);
+    let expected_cand =
+        ConsensusNewBlockHandler::compute_anticone_bruteforce(&inner, cand_idx);
+    assert_eq!(anticone_cand, expected_cand);
     let timer_tuple = ConsensusNewBlockHandler::compute_timer_chain_tuple(
         &inner,
-        idx5,
-        &anticone_idx5,
+        cand_idx,
+        &anticone_cand,
     );
-    let subtree_weights = inner.compute_subtree_weights(idx5, &barrier_idx5);
-    let parent_idx5 = inner.arena[idx5].parent;
-    let adaptive_lct = inner.adaptive_weight_impl(
-        parent_idx5,
-        &barrier_idx5,
+    let subtree_weights =
+        inner.compute_subtree_weights(cand_idx, &barrier_cand);
+    let parent_cand = inner.arena[cand_idx].parent;
+
+    // Low difficulty (adjusted_beta = 100 <= min_w = 300): must return false
+    // once the 3,600-weight anticone barrier is subtracted.
+    let adaptive_lct_false = inner.adaptive_weight_impl(
+        parent_cand,
+        &barrier_cand,
+        None,
+        &timer_tuple,
+        10,
+        None,
+    );
+    let adaptive_dfs_false = inner.adaptive_weight_impl(
+        parent_cand,
+        &barrier_cand,
+        Some(&subtree_weights),
+        &timer_tuple,
+        10,
+        None,
+    );
+    assert!(!adaptive_lct_false);
+    assert_eq!(adaptive_lct_false, adaptive_dfs_false);
+
+    // High difficulty (adjusted_beta = 1000 > min_w = 300): must return true,
+    // proving the timer gate was passed and the weight-dependent branch ran.
+    let adaptive_lct_true = inner.adaptive_weight_impl(
+        parent_cand,
+        &barrier_cand,
         None,
         &timer_tuple,
         100,
         None,
     );
-    let adaptive_dfs = inner.adaptive_weight_impl(
-        parent_idx5,
-        &barrier_idx5,
+    let adaptive_dfs_true = inner.adaptive_weight_impl(
+        parent_cand,
+        &barrier_cand,
         Some(&subtree_weights),
         &timer_tuple,
         100,
         None,
     );
-    assert_eq!(adaptive_lct, adaptive_dfs);
+    assert!(adaptive_lct_true);
+    assert_eq!(adaptive_lct_true, adaptive_dfs_true);
+
+    let mut ready = VecDeque::new();
+    consensus.new_block_handler.activate_block(
+        &mut inner,
+        cand_idx,
+        &consensus.confirmation_meter,
+        &mut ready,
+    );
+    assert_unepoched_invariant(&inner);
 
     // 3. Build a heavier competing fork off h1 to force a pivot chain switch.
     let (c2, idx_c2) =
