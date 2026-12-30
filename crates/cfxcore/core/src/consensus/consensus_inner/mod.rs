@@ -515,6 +515,10 @@ pub struct ConsensusGraphInner {
     /// The cache to store Anticone information of each node. This could be
     /// very large so we periodically remove old ones in the cache.
     anticone_cache: AnticoneCache,
+    /// Exact index of in-era blocks whose `epoch_number == NULLU64` (i.e. not
+    /// currently assigned to any pivot epoch). Avoids scanning the whole arena
+    /// in `compute_anticone_bruteforce`.
+    unepoched_era_blocks: HashSet<usize>,
     pastset_cache: PastSetCache,
     sequence_number_of_block_entrance: u64,
 
@@ -551,6 +555,7 @@ impl MallocSizeOf for ConsensusGraphInner {
             + self.pow_config.size_of(ops)
             + self.data_man.size_of(ops)
             + self.anticone_cache.size_of(ops)
+            + self.unepoched_era_blocks.size_of(ops)
             + self.pastset_cache.size_of(ops)
             + self.best_terminals_lca_height_cache.size_of(ops)
             + self.best_terminals_reorg_height.size_of(ops)
@@ -643,6 +648,7 @@ impl ConsensusGraphInner {
             pos_verifier,
             inner_conf,
             anticone_cache: AnticoneCache::new(),
+            unepoched_era_blocks: HashSet::new(),
             pastset_cache: Default::default(),
             sequence_number_of_block_entrance: 0,
             best_terminals_lca_height_cache: Default::default(),
@@ -688,6 +694,9 @@ impl ConsensusGraphInner {
         inner.arena[inner.cur_era_genesis_block_arena_index]
             .data
             .epoch_number = cur_era_genesis_height;
+        inner
+            .unepoched_era_blocks
+            .remove(&inner.cur_era_genesis_block_arena_index);
         let genesis_epoch_size = inner
             .data_man
             .executed_epoch_set_hashes_from_db(cur_era_genesis_height)
@@ -1328,10 +1337,9 @@ impl ConsensusGraphInner {
     fn compute_subtree_weights(
         &self, me: usize, anticone_barrier: &BitSet,
     ) -> Vec<i128> {
-        let mut subtree_weight = Vec::new();
         let n = self.arena.capacity();
-        subtree_weight.resize_with(n, Default::default);
-        let mut stack = Vec::new();
+        let mut subtree_weight = vec![0i128; n];
+        let mut stack = Vec::with_capacity(1024);
         stack.push((0, self.cur_era_genesis_block_arena_index));
         while let Some((stage, index)) = stack.pop() {
             if stage == 0 {
@@ -1438,20 +1446,20 @@ impl ConsensusGraphInner {
             );
         }
 
-        let mut weight_delta = HashMap::new();
+        let mut weight_delta = Vec::with_capacity(anticone_barrier.len());
 
         for index in anticone_barrier.iter() {
             assert!(!self.is_legacy_block(index as usize));
             weight_delta
-                .insert(index as usize, self.weight_tree.get(index as usize));
+                .push((index as usize, self.weight_tree.get(index as usize)));
         }
 
-        for (index, delta) in &weight_delta {
-            self.weight_tree.path_apply(*index, -*delta);
-            let parent = self.arena[*index].parent;
+        for &(index, delta) in &weight_delta {
+            self.weight_tree.path_apply(index, -delta);
+            let parent = self.arena[index].parent;
             assert!(parent != NULL);
-            self.adaptive_tree.caterpillar_apply(parent, *delta);
-            self.adaptive_tree.path_apply(*index, -*delta * 2);
+            self.adaptive_tree.caterpillar_apply(parent, delta);
+            self.adaptive_tree.path_apply(index, -delta * 2);
         }
 
         let timer_me = self.get_best_timer_tick(timer_chain_tuple);
@@ -1497,11 +1505,11 @@ impl ConsensusGraphInner {
             false
         };
 
-        for (index, delta) in &weight_delta {
-            self.weight_tree.path_apply(*index, *delta);
-            let parent = self.arena[*index].parent;
-            self.adaptive_tree.caterpillar_apply(parent, -*delta);
-            self.adaptive_tree.path_apply(*index, *delta * 2)
+        for &(index, delta) in &weight_delta {
+            self.weight_tree.path_apply(index, delta);
+            let parent = self.arena[index].parent;
+            self.adaptive_tree.caterpillar_apply(parent, -delta);
+            self.adaptive_tree.path_apply(index, delta * 2)
         }
 
         adaptive
@@ -1678,6 +1686,9 @@ impl ConsensusGraphInner {
         self.arena[index].data.activated = false;
         self.arena[index].data.partial_invalid = partial_invalid;
         self.hash_to_arena_indices.insert(hash, index);
+        if self.arena[index].era_block != NULL {
+            self.unepoched_era_blocks.insert(index);
+        }
 
         let referees = self.arena[index].referees.clone();
         for referee in referees {
@@ -1835,6 +1846,9 @@ impl ConsensusGraphInner {
             ),
         });
         self.hash_to_arena_indices.insert(hash, index);
+        if self.arena[index].era_block != NULL {
+            self.unepoched_era_blocks.insert(index);
+        }
 
         if parent != NULL {
             self.arena[parent].children.push(index);
@@ -3525,13 +3539,27 @@ impl ConsensusGraphInner {
             None,
         );
         for idx in &block_set {
-            self.arena[*idx].data.epoch_number = epoch_number
+            self.arena[*idx].data.epoch_number = epoch_number;
+            if epoch_number == NULLU64 {
+                if self.arena[*idx].era_block != NULL {
+                    self.unepoched_era_blocks.insert(*idx);
+                }
+            } else {
+                self.unepoched_era_blocks.remove(idx);
+            }
         }
         self.exchange_or_compute_blockset_in_own_view_of_epoch(
             pivot_arena_index,
             Some(block_set),
         );
         self.arena[pivot_arena_index].data.epoch_number = epoch_number;
+        if epoch_number == NULLU64 {
+            if self.arena[pivot_arena_index].era_block != NULL {
+                self.unepoched_era_blocks.insert(pivot_arena_index);
+            }
+        } else {
+            self.unepoched_era_blocks.remove(&pivot_arena_index);
+        }
     }
 
     fn get_deferred_state_arena_index(
