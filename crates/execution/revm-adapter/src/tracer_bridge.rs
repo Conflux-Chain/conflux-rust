@@ -16,6 +16,7 @@ pub struct RevmInterpreterInfo<'a> {
     contract_address: Address,
     pc: u64,
     opcode: u8,
+    gas_reservoir: U256,
 }
 
 impl<'a> RevmInterpreterInfo<'a> {
@@ -28,6 +29,7 @@ impl<'a> RevmInterpreterInfo<'a> {
             contract_address,
             pc: interpreter.bytecode.pc() as u64,
             opcode: interpreter.bytecode.opcode(),
+            gas_reservoir: U256::zero(),
         }
     }
 
@@ -41,13 +43,21 @@ impl<'a> RevmInterpreterInfo<'a> {
             contract_address,
             pc,
             opcode,
+            gas_reservoir: U256::zero(),
         }
+    }
+
+    /// Adds frame gas above `u64::MAX` (not metered by REVM) to the reported
+    /// remaining gas.
+    pub fn with_gas_reservoir(mut self, gas_reservoir: U256) -> Self {
+        self.gas_reservoir = gas_reservoir;
+        self
     }
 }
 
 impl<'a> InterpreterInfo for RevmInterpreterInfo<'a> {
     fn gas_remainning(&self) -> U256 {
-        U256::from(self.interpreter.gas.remaining())
+        U256::from(self.interpreter.gas.remaining()) + self.gas_reservoir
     }
 
     fn program_counter(&self) -> u64 { self.pc }

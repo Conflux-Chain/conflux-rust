@@ -6,13 +6,81 @@ use crate::{
     convert::{addr_from_revm, revm_u256_to_h256_be, u256_from_revm, u256_to_revm},
     host::CfxHostExt,
 };
-use cfx_types::Space;
+use cfx_types::{Space, H256};
 use revm_interpreter::{
     instructions::utility::IntoAddress,
     interpreter::resize_memory,
     interpreter_types::{InterpreterTypes, MemoryTr, RuntimeFlag, StackTr},
     Host, InstructionContext, InstructionExecResult, InstructionResult,
 };
+
+/// Conflux `LOG0`..`LOG4` override.
+///
+/// Same semantics and gas as REVM's `log::<N>`, but forwards the record
+/// through [`CfxHostExt::cfx_log`] so a `vm::Context::log` failure halts the
+/// interpreter immediately with `FatalExternalError` (REVM's `Host::log` has no
+/// way to report failure). The data is passed straight from memory without an
+/// intermediate copy.
+pub fn cfx_log<
+    const N: usize,
+    WIRE: InterpreterTypes,
+    H: CfxHostExt + Host + ?Sized,
+>(
+    context: InstructionContext<'_, H, WIRE>,
+) -> InstructionExecResult {
+    if context.interpreter.runtime_flag.is_static() {
+        return Err(InstructionResult::StateChangeDuringStaticCall);
+    }
+
+    // Check the full stack requirement up front (as the legacy interpreter
+    // did) so underflow diagnostics report the untouched stack depth.
+    if context.interpreter.stack.len() < N + 2 {
+        return Err(InstructionResult::StackUnderflow);
+    }
+    let Some([offset, len]) = context.interpreter.stack.popn::<2>() else {
+        return Err(InstructionResult::StackUnderflow);
+    };
+    let Ok(len) = usize::try_from(len) else {
+        return Err(InstructionResult::InvalidOperandOOG);
+    };
+    if !context
+        .interpreter
+        .gas
+        .record_regular_cost(context.host.gas_params().log_cost(N as u8, len as u64))
+    {
+        return Err(InstructionResult::OutOfGas);
+    }
+
+    let offset = if len == 0 {
+        0
+    } else {
+        let Ok(offset) = usize::try_from(offset) else {
+            return Err(InstructionResult::InvalidOperandOOG);
+        };
+        resize_memory(
+            &mut context.interpreter.gas,
+            &mut context.interpreter.memory,
+            context.host.gas_params(),
+            offset,
+            len,
+        )?;
+        offset
+    };
+
+    let Some(topics) = context.interpreter.stack.popn::<N>() else {
+        return Err(InstructionResult::StackUnderflow);
+    };
+    let topics: Vec<H256> =
+        topics.into_iter().map(revm_u256_to_h256_be).collect();
+
+    let res = if len == 0 {
+        context.host.cfx_log(topics, &[])
+    } else {
+        let data = context.interpreter.memory.slice_len(offset, len);
+        context.host.cfx_log(topics, &data)
+    };
+    res.map_err(|_| InstructionResult::FatalExternalError)
+}
 
 /// Conflux `SSTORE` override.
 ///

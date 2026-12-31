@@ -5,10 +5,10 @@
 use crate::{
     bytecode_cache::BytecodeCache,
     convert::{
-        addr_from_revm, addr_to_revm, revm_u256_to_h256_be, u256_from_revm,
-        u256_to_gas_u64, u256_to_revm,
+        addr_from_revm, addr_to_revm, revm_u256_to_h256_be, split_gas_limit,
+        u256_from_revm, u256_to_gas_u64, u256_to_revm,
     },
-    error::map_instruction_result,
+    error::{map_instruction_result, HaltContext},
     host::RevmHost,
     spec_map::spec_to_revm_spec_id,
     tracer_bridge::RevmInterpreterInfo,
@@ -47,6 +47,10 @@ pub struct RevmExec {
     interpreter: Interpreter<CfxWire>,
     params: ActionParams,
     depth: usize,
+    /// Frame gas above `u64::MAX`. REVM meters gas as `u64`, so the excess is
+    /// carried here and added back to every successful `gas_left` instead of
+    /// being discarded.
+    gas_reservoir: U256,
     pending_call_return_range: Option<Range<usize>>,
     pending_create_gas_limit: u64,
 }
@@ -64,7 +68,8 @@ unsafe impl Send for RevmExec {}
 
 impl RevmExec {
     pub fn new(
-        params: ActionParams, spec: &Spec, depth: usize, cache: &BytecodeCache,
+        mut params: ActionParams, spec: &Spec, depth: usize,
+        cache: &BytecodeCache,
     ) -> Self {
         let code_slice = params.code.as_deref().map_or(&[][..], |b| b);
         let code_hash = if code_slice.is_empty() {
@@ -72,22 +77,24 @@ impl RevmExec {
         } else {
             Some(params.code_hash)
         };
-        let bytecode = (*cache.get_or_analyze(code_hash, code_slice)).clone();
+        let bytecode = cache.get_or_analyze(code_hash, code_slice);
         let ext_bytecode = ExtBytecode::new(bytecode);
 
+        // Move the calldata buffer into REVM instead of copying it: nothing
+        // reads `params.data` after construction, so keeping both alive would
+        // retain two copies per (possibly suspended) frame.
+        let calldata = params.data.take().unwrap_or_default();
         let input = InputsImpl {
             target_address: addr_to_revm(params.address),
             caller_address: addr_to_revm(params.sender),
             bytecode_address: Some(addr_to_revm(params.code_address)),
-            input: CallInput::Bytes(Bytes::copy_from_slice(
-                params.data.as_deref().map_or(&[][..], |b| b),
-            )),
+            input: CallInput::Bytes(Bytes::from(calldata)),
             call_value: u256_to_revm(params.value.value()),
             depth,
         };
 
         let spec_id = spec_to_revm_spec_id(spec);
-        let gas_limit = u256_to_gas_u64(params.gas);
+        let (gas_limit, gas_reservoir) = split_gas_limit(params.gas);
 
         // `is_static` is refreshed from `context.is_static_or_reentrancy()` in
         // `exec()` because `VmFactory::create` does not receive it.
@@ -104,8 +111,32 @@ impl RevmExec {
             interpreter,
             params,
             depth,
+            gas_reservoir,
             pending_call_return_range: None,
             pending_create_gas_limit: 0,
+        }
+    }
+
+    /// Remaining gas of this frame, including the unmetered reservoir.
+    #[inline]
+    fn total_gas_left(&self, metered_remaining: u64) -> U256 {
+        U256::from(metered_remaining) + self.gas_reservoir
+    }
+
+    /// Interpreter state used to build detailed halt errors.
+    fn halt_context(&self, context: &dyn Context) -> HaltContext {
+        let opcode = self.interpreter.extend.last_opcode.or_else(|| {
+            self.interpreter
+                .bytecode
+                .original_bytes()
+                .get(self.interpreter.bytecode.pc().saturating_sub(1))
+                .copied()
+        });
+        HaltContext {
+            opcode,
+            stack_len: self.interpreter.stack.len(),
+            stack_limit: context.spec().stack_limit,
+            cancun_opcodes: context.spec().cancun_opcodes,
         }
     }
 
@@ -193,7 +224,8 @@ impl RevmExec {
                         self.params.address,
                         pc,
                         opcode,
-                    );
+                    )
+                    .with_gas_reservoir(self.gas_reservoir);
                     host.context.trace_step(&info);
                 }
 
@@ -211,7 +243,8 @@ impl RevmExec {
                         self.params.address,
                         pc,
                         opcode,
-                    );
+                    )
+                    .with_gas_reservoir(self.gas_reservoir);
                     host.context.trace_step_end(&info);
                 }
             }
@@ -235,30 +268,40 @@ impl vm::Exec for RevmExec {
         loop {
             let (action, pending_err) = self.run_interpreter_action(context);
 
+            // Instruction-level custom errors (EIP-2315, JUMP/JUMPI, ...)
+            // take precedence; they are only set right before halting.
+            if let InterpreterAction::Return(_) = &action {
+                if let Some(err) = self.interpreter.extend.custom_error.take() {
+                    return TrapResult::Return(Err(err));
+                }
+            }
+
+            // Any host/state error recorded while running aborts the frame,
+            // even if the instruction that hit it did not halt the interpreter
+            // (e.g. REVM `Host` callbacks without a `Result` return).
+            if let Some(err) = pending_err {
+                return TrapResult::Return(Err(err));
+            }
+
             match action {
                 InterpreterAction::Return(res) => {
-                    if let Some(err) =
-                        self.interpreter.extend.custom_error.take()
-                    {
-                        return TrapResult::Return(Err(err));
-                    }
                     if res.result == InstructionResult::FatalExternalError {
-                        let err = pending_err.unwrap_or(vm::Error::OutOfGas);
-                        return TrapResult::Return(Err(err));
+                        return TrapResult::Return(Err(vm::Error::OutOfGas));
                     }
 
                     return match res.result {
                         InstructionResult::Stop
                         | InstructionResult::SelfDestruct => {
-                            TrapResult::Return(Ok(GasLeft::Known(U256::from(
-                                res.gas.remaining(),
-                            ))))
+                            TrapResult::Return(Ok(GasLeft::Known(
+                                self.total_gas_left(res.gas.remaining()),
+                            )))
                         }
                         InstructionResult::Return => {
                             let data = res.output.to_vec();
                             let len = data.len();
                             TrapResult::Return(Ok(GasLeft::NeedsReturn {
-                                gas_left: U256::from(res.gas.remaining()),
+                                gas_left: self
+                                    .total_gas_left(res.gas.remaining()),
                                 data: ReturnData::new(data, 0, len),
                                 apply_state: true,
                             }))
@@ -267,30 +310,16 @@ impl vm::Exec for RevmExec {
                             let data = res.output.to_vec();
                             let len = data.len();
                             TrapResult::Return(Ok(GasLeft::NeedsReturn {
-                                gas_left: U256::from(res.gas.remaining()),
+                                gas_left: self
+                                    .total_gas_left(res.gas.remaining()),
                                 data: ReturnData::new(data, 0, len),
                                 apply_state: false,
                             }))
                         }
                         other => {
-                            let last_opcode =
-                                self.interpreter.extend.last_opcode.or_else(
-                                    || {
-                                        self.interpreter
-                                            .bytecode
-                                            .original_bytes()
-                                            .get(
-                                                self.interpreter
-                                                    .bytecode
-                                                    .pc()
-                                                    .saturating_sub(1),
-                                            )
-                                            .copied()
-                                    },
-                                );
+                            let halt = self.halt_context(context);
                             TrapResult::Return(Err(map_instruction_result(
-                                other,
-                                last_opcode,
+                                other, &halt,
                             )))
                         }
                     };
@@ -299,20 +328,6 @@ impl vm::Exec for RevmExec {
                 InterpreterAction::NewFrame(FrameInput::Call(call_inputs)) => {
                     // Clear return data buffer before starting/skipping call.
                     self.interpreter.return_data.0.clear();
-
-                    let input_bytes: Vec<u8> = match &call_inputs.input {
-                        CallInput::Bytes(b) => b.to_vec(),
-                        CallInput::SharedBuffer(range) => {
-                            if range.is_empty() {
-                                Vec::new()
-                            } else {
-                                self.interpreter
-                                    .memory
-                                    .global_slice(range.clone())
-                                    .to_vec()
-                            }
-                        }
-                    };
 
                     let code_address =
                         addr_from_revm(call_inputs.bytecode_address);
@@ -380,15 +395,35 @@ impl vm::Exec for RevmExec {
                         continue;
                     }
 
-                    let call_res = match context.call(
-                        &U256::from(call_inputs.gas_limit),
-                        &sender,
-                        &receiver,
-                        value_opt,
-                        &input_bytes,
-                        &code_address,
-                        call_type,
-                    ) {
+                    // Materialize the call input only after the skip checks,
+                    // and borrow it straight from memory: `Context::call`
+                    // copies it exactly once into `ActionParams.data`.
+                    let call_res = {
+                        let shared_input;
+                        let input: &[u8] = match &call_inputs.input {
+                            CallInput::Bytes(b) => b.as_ref(),
+                            CallInput::SharedBuffer(range) if range.is_empty() => {
+                                &[]
+                            }
+                            CallInput::SharedBuffer(range) => {
+                                shared_input = self
+                                    .interpreter
+                                    .memory
+                                    .global_slice(range.clone());
+                                &shared_input
+                            }
+                        };
+                        context.call(
+                            &U256::from(call_inputs.gas_limit),
+                            &sender,
+                            &receiver,
+                            value_opt,
+                            input,
+                            &code_address,
+                            call_type,
+                        )
+                    };
+                    let call_res = match call_res {
                         Ok(r) => r,
                         Err(db_err) => {
                             return TrapResult::Return(Err(db_err.into()));
@@ -549,6 +584,9 @@ mod tests {
         trace_enabled: bool,
         traced_steps: Vec<(u64, u8)>,
         traced_step_ends: Vec<(u64, u8)>,
+        last_call_data: Option<Vec<u8>>,
+        fail_log: bool,
+        log_count: usize,
     }
 
     impl TestContext {
@@ -586,6 +624,9 @@ mod tests {
                 trace_enabled: false,
                 traced_steps: Vec::new(),
                 traced_step_ends: Vec::new(),
+                last_call_data: None,
+                fail_log: false,
+                log_count: 0,
             }
         }
     }
@@ -658,12 +699,13 @@ mod tests {
 
         fn call(
             &mut self, gas: &U256, _sender: &Address, _receiver: &Address,
-            _value: Option<U256>, _data: &[u8], _code_address: &Address,
+            _value: Option<U256>, data: &[u8], _code_address: &Address,
             _call_type: CallType,
         ) -> DbResult<std::result::Result<MessageCallResult, TrapKind>>
         {
             self.call_count += 1;
             self.last_call_gas = Some(*gas);
+            self.last_call_data = Some(data.to_vec());
             Ok(Ok(MessageCallResult::Success(*gas, ReturnData::empty())))
         }
 
@@ -681,6 +723,10 @@ mod tests {
         fn log(&mut self, _topics: Vec<H256>, _data: &[u8]) -> vm::Result<()> {
             if self.is_static {
                 return Err(vm::Error::MutableCallInStaticContext);
+            }
+            self.log_count += 1;
+            if self.fail_log {
+                return Err(vm::Error::InternalContract("log failed".into()));
             }
             Ok(())
         }
@@ -1291,5 +1337,315 @@ mod tests {
         }
         assert_eq!(fallthrough_ctx.traced_steps, vec![(0, 0x60)]);
         assert_eq!(fallthrough_ctx.traced_step_ends, vec![(0, 0x60)]);
+    }
+
+    #[test]
+    fn log_failure_halts_frame_immediately() {
+        // PUSH1 0, PUSH1 0, LOG0, PUSH1 1, PUSH1 0, SSTORE, STOP
+        let code = vec![
+            0x60, 0x00, 0x60, 0x00, 0xa0, 0x60, 0x01, 0x60, 0x00, 0x55, 0x00,
+        ];
+        let mut ctx = TestContext::new(Space::Ethereum);
+        ctx.fail_log = true;
+        ctx.trace_enabled = false;
+        assert_eq!(
+            run_code(&mut ctx, code.clone(), 100_000).unwrap_err(),
+            vm::Error::InternalContract("log failed".into())
+        );
+        assert_eq!(ctx.log_count, 1);
+        // SSTORE after the failed LOG must not run.
+        assert!(ctx.store.is_empty());
+
+        // Same with opcode tracing enabled.
+        let mut ctx = TestContext::new(Space::Ethereum);
+        ctx.fail_log = true;
+        ctx.trace_enabled = true;
+        assert_eq!(
+            run_code(&mut ctx, code.clone(), 100_000).unwrap_err(),
+            vm::Error::InternalContract("log failed".into())
+        );
+        assert!(ctx.store.is_empty());
+        assert_eq!(ctx.traced_steps.last(), Some(&(4, 0xa0)));
+
+        // Successful LOG keeps executing.
+        let mut ctx = TestContext::new(Space::Ethereum);
+        assert!(run_code(&mut ctx, code, 100_000).is_ok());
+        assert_eq!(ctx.log_count, 1);
+        assert_eq!(ctx.store.get(&vec![0u8; 32]), Some(&U256::one()));
+    }
+
+    #[test]
+    fn log_gas_and_static_check_unchanged() {
+        // PUSH1 1 (topic), PUSH1 32 (len), PUSH1 0 (offset), LOG1, STOP
+        // 3 * 3 (PUSH) + 375 + 375 (topic) + 8 * 32 (data) + 3 (memory)
+        let code = vec![0x60, 0x01, 0x60, 0x20, 0x60, 0x00, 0xa1, 0x00];
+        let mut ctx = TestContext::new(Space::Ethereum);
+        let GasLeft::Known(left) =
+            run_code(&mut ctx, code.clone(), 10_000).unwrap()
+        else {
+            panic!("expected Known");
+        };
+        assert_eq!(left, U256::from(10_000 - (9 + 375 + 375 + 256 + 3)));
+
+        let mut ctx = TestContext::new(Space::Ethereum);
+        ctx.is_static = true;
+        assert_eq!(
+            run_code(&mut ctx, code, 10_000).unwrap_err(),
+            vm::Error::MutableCallInStaticContext
+        );
+        assert_eq!(ctx.log_count, 0);
+    }
+
+    #[test]
+    fn gas_limit_above_u64_max_is_not_discarded() {
+        // PUSH1 1, STOP
+        let mut ctx = TestContext::new(Space::Ethereum);
+        let mut params = make_params(vec![0x60, 0x01, 0x00], 0, Space::Ethereum);
+        let gas = U256::from(u64::MAX) + U256::from(1_000u64);
+        params.gas = gas;
+        let exec = RevmFactory::new(64).create(params, &ctx.spec, 0);
+        match exec.exec(&mut ctx) {
+            TrapResult::Return(Ok(GasLeft::Known(left))) => {
+                assert_eq!(left, gas - U256::from(3u64));
+            }
+            _ => panic!("expected clean Known return"),
+        }
+
+        // RETURN path.
+        let mut params = make_params(
+            vec![0x60, 0x00, 0x60, 0x00, 0xf3],
+            0,
+            Space::Ethereum,
+        );
+        params.gas = U256::MAX;
+        let exec = RevmFactory::new(64).create(params, &ctx.spec, 0);
+        match exec.exec(&mut ctx) {
+            TrapResult::Return(Ok(GasLeft::NeedsReturn { gas_left, .. })) => {
+                assert_eq!(gas_left, U256::MAX - U256::from(6u64));
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+    }
+
+    #[test]
+    fn invalid_jump_reports_destination() {
+        let mut ctx = TestContext::new(Space::Ethereum);
+        // PUSH1 5, JUMP
+        assert_eq!(
+            run_code(&mut ctx, vec![0x60, 0x05, 0x56, 0x00, 0x00, 0x00], 1000)
+                .unwrap_err(),
+            vm::Error::BadJumpDestination { destination: 5 }
+        );
+        // PUSH1 1, PUSH1 6, JUMPI
+        assert_eq!(
+            run_code(
+                &mut ctx,
+                vec![0x60, 0x01, 0x60, 0x06, 0x57, 0x00, 0x00],
+                1000
+            )
+            .unwrap_err(),
+            vm::Error::BadJumpDestination { destination: 6 }
+        );
+        // JUMPI with zero condition falls through.
+        assert!(run_code(
+            &mut ctx,
+            vec![0x60, 0x00, 0x60, 0x06, 0x57, 0x00, 0x00],
+            1000
+        )
+        .is_ok());
+        // Destination above usize: legacy reports `low_u64() as usize`.
+        // PUSH9 0x01_0000000000000005, JUMP
+        assert_eq!(
+            run_code(
+                &mut ctx,
+                vec![0x68, 0x01, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x56],
+                1000
+            )
+            .unwrap_err(),
+            vm::Error::BadJumpDestination { destination: 5 }
+        );
+        // Valid jump still works: PUSH1 4, JUMP, INVALID, JUMPDEST, STOP
+        assert!(run_code(
+            &mut ctx,
+            vec![0x60, 0x04, 0x56, 0xfe, 0x5b, 0x00],
+            1000
+        )
+        .is_ok());
+        // Same with tracing.
+        ctx.trace_enabled = true;
+        assert_eq!(
+            run_code(&mut ctx, vec![0x60, 0x05, 0x56, 0x00, 0x00, 0x00], 1000)
+                .unwrap_err(),
+            vm::Error::BadJumpDestination { destination: 5 }
+        );
+    }
+
+    #[test]
+    fn stack_errors_report_instruction_details() {
+        for trace in [false, true] {
+            let mut ctx = TestContext::new(Space::Ethereum);
+            ctx.trace_enabled = trace;
+            // PUSH1 1, ADD
+            assert_eq!(
+                run_code(&mut ctx, vec![0x60, 0x01, 0x01], 1000).unwrap_err(),
+                vm::Error::StackUnderflow {
+                    instruction: "ADD",
+                    wanted: 2,
+                    on_stack: 1,
+                }
+            );
+            // PUSH1 1, PUSH1 1, DUP3
+            assert_eq!(
+                run_code(&mut ctx, vec![0x60, 0x01, 0x60, 0x01, 0x82], 1000)
+                    .unwrap_err(),
+                vm::Error::StackUnderflow {
+                    instruction: "DUP3",
+                    wanted: 3,
+                    on_stack: 2,
+                }
+            );
+            // PUSH1 0, PUSH1 0, LOG1
+            assert_eq!(
+                run_code(&mut ctx, vec![0x60, 0x00, 0x60, 0x00, 0xa1], 1000)
+                    .unwrap_err(),
+                vm::Error::StackUnderflow {
+                    instruction: "LOG1",
+                    wanted: 3,
+                    on_stack: 2,
+                }
+            );
+            // 1025 x PUSH1 0
+            let code = [0x60u8, 0x00].repeat(1025);
+            assert_eq!(
+                run_code(&mut ctx, code, 100_000).unwrap_err(),
+                vm::Error::OutOfStack {
+                    instruction: "PUSH1",
+                    wanted: 1,
+                    limit: 1024,
+                }
+            );
+        }
+    }
+
+    fn pre_cip645_cancun(ctx: &mut TestContext) {
+        ctx.spec.cancun_opcodes = true;
+        ctx.spec.cip645 = vm::CIP645Spec::new(false);
+        ctx.spec.overwrite_gas_plan_by_cip();
+    }
+
+    #[test]
+    fn pre_cip645_mcopy_zero_fills_out_of_bounds_tail_in_place() {
+        // MSTORE(0, 0xff..ff); MCOPY(dst=0, src=16, len=32); RETURN(0, 32)
+        // Memory is only expanded for dst + len (32 bytes), so the source
+        // range [16, 48) is half out of bounds: 16 bytes of 0xff are copied
+        // and the remaining 16 bytes are zero-filled.
+        let mut code = vec![0x7f];
+        code.extend_from_slice(&[0xff; 32]);
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x10, 0x60, 0x00, 0x5e, 0x60,
+            0x20, 0x60, 0x00, 0xf3,
+        ]);
+        let mut ctx = TestContext::new(Space::Ethereum);
+        pre_cip645_cancun(&mut ctx);
+        match run_code(&mut ctx, code, 10_000).unwrap() {
+            GasLeft::NeedsReturn { data, .. } => {
+                let mut expected = vec![0xffu8; 16];
+                expected.extend_from_slice(&[0u8; 16]);
+                assert_eq!(&data[..], &expected[..]);
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+
+        // Overlapping in-bounds copy behaves like memmove.
+        // MSTORE(0, 0x0001..1f); MCOPY(dst=1, src=0, len=31); RETURN(0, 32)
+        let pattern: Vec<u8> = (0u8..32).collect();
+        let mut code = vec![0x7f];
+        code.extend_from_slice(&pattern);
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x52, 0x60, 0x1f, 0x60, 0x00, 0x60, 0x01, 0x5e, 0x60,
+            0x20, 0x60, 0x00, 0xf3,
+        ]);
+        match run_code(&mut ctx, code, 10_000).unwrap() {
+            GasLeft::NeedsReturn { data, .. } => {
+                let mut expected = vec![0u8];
+                expected.extend_from_slice(&pattern[..31]);
+                assert_eq!(&data[..], &expected[..]);
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
+    }
+
+    #[test]
+    fn pre_cip645_mcopy_source_beyond_usize_matches_legacy() {
+        // The legacy gasometer evaluated `mem_needed(src, len)?` for every
+        // Cancun MCOPY (even before `fix_eip5656`), which fails with
+        // OutOfGas when `src + len` does not fit the (usize) gas type.
+        // PUSH1 1 (len), PUSH9 2^64 (src), PUSH1 0 (dst), MCOPY, STOP
+        let code = vec![
+            0x60, 0x01, 0x68, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x60, 0x00, 0x5e,
+            0x00,
+        ];
+        let mut ctx = TestContext::new(Space::Ethereum);
+        pre_cip645_cancun(&mut ctx);
+        assert_eq!(
+            run_code(&mut ctx, code, 10_000).unwrap_err(),
+            vm::Error::OutOfGas
+        );
+
+        // A zero-length copy never evaluates the source range.
+        let code = vec![
+            0x60, 0x00, 0x68, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x60, 0x00, 0x5e,
+            0x00,
+        ];
+        assert!(run_code(&mut ctx, code, 10_000).is_ok());
+
+        // An in-usize but out-of-memory source is a no-op.
+        // PUSH1 1 (len), PUSH2 0x1000 (src), PUSH1 0 (dst), MCOPY, STOP
+        let code = vec![
+            0x60, 0x01, 0x61, 0x10, 0x00, 0x60, 0x00, 0x5e, 0x00,
+        ];
+        assert!(run_code(&mut ctx, code, 10_000).is_ok());
+    }
+
+    #[test]
+    fn call_input_is_forwarded_from_memory() {
+        // MSTORE(0, 0x0001..1f);
+        // CALL(gas=0xffff, addr=0x9999, value=0, in=0..4, out=0..0); STOP
+        let pattern: Vec<u8> = (0u8..32).collect();
+        let mut code = vec![0x7f];
+        code.extend_from_slice(&pattern);
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x52, // MSTORE
+            0x60, 0x00, // retLen
+            0x60, 0x00, // retOffset
+            0x60, 0x04, // argsLen
+            0x60, 0x02, // argsOffset
+            0x60, 0x00, // value
+            0x61, 0x99, 0x99, // addr
+            0x61, 0xff, 0xff, // gas
+            0xf1, 0x00,
+        ]);
+        let mut ctx = TestContext::new(Space::Ethereum);
+        assert!(run_code(&mut ctx, code, 1_000_000).is_ok());
+        assert_eq!(ctx.call_count, 1);
+        assert_eq!(ctx.last_call_data.as_deref(), Some(&pattern[2..6]));
+    }
+
+    #[test]
+    fn calldata_is_available_to_the_frame() {
+        // PUSH1 0, CALLDATALOAD, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+        let code = vec![
+            0x60, 0x00, 0x35, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let mut ctx = TestContext::new(Space::Ethereum);
+        let mut params = make_params(code, 10_000, Space::Ethereum);
+        params.data = Some(vec![0x11; 32]);
+        let exec = RevmFactory::new(64).create(params, &ctx.spec, 0);
+        match exec.exec(&mut ctx) {
+            TrapResult::Return(Ok(GasLeft::NeedsReturn { data, .. })) => {
+                assert_eq!(&data[..], &[0x11u8; 32][..]);
+            }
+            _ => panic!("expected NeedsReturn"),
+        }
     }
 }

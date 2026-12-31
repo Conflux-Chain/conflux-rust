@@ -5,7 +5,11 @@
 use cfx_revm_adapter::RevmFactory;
 use cfx_vm_types::{ActionParams, Exec, Spec};
 
+pub use cfx_revm_adapter::DEFAULT_BYTECODE_CACHE_BYTES;
+
 /// Virtual machine factory backed by REVM.
+///
+/// `Default` uses a [`DEFAULT_BYTECODE_CACHE_BYTES`] analyzed-bytecode cache.
 #[derive(Default, Clone)]
 pub struct VmFactory {
     revm_factory: RevmFactory,
@@ -18,9 +22,12 @@ impl VmFactory {
         self.revm_factory.create(params, spec, depth)
     }
 
-    pub fn new(cache_size: usize) -> Self {
+    /// Creates a factory whose shared analyzed-bytecode cache retains at most
+    /// `cache_bytes` bytes (padded code + jump tables + per-entry overhead).
+    /// `0` disables the cache.
+    pub fn new(cache_bytes: usize) -> Self {
         VmFactory {
-            revm_factory: RevmFactory::new(cache_size),
+            revm_factory: RevmFactory::new(cache_bytes),
         }
     }
 }

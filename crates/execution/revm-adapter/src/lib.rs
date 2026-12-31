@@ -13,4 +13,4 @@ pub mod spec_map;
 pub mod tracer_bridge;
 
 pub use exec::{CfxInterpreterExt, CfxWire, RevmExec};
-pub use factory::RevmFactory;
+pub use factory::{RevmFactory, DEFAULT_BYTECODE_CACHE_BYTES};

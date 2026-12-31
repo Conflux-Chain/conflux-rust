@@ -19,7 +19,7 @@ use cfx_vm_types::Spec;
 use primitives::{block::BlockHeight, BlockNumber};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub use vm_factory::VmFactory;
+pub use vm_factory::{VmFactory, DEFAULT_BYTECODE_CACHE_BYTES};
 pub type SpecCreationRules = dyn Fn(&mut Spec, BlockNumber) + Sync + Send;
 
 /// Extension trait for `TransitionsBlockNumber`: produces

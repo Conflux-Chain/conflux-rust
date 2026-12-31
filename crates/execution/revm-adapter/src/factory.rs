@@ -6,7 +6,9 @@ use crate::{bytecode_cache::BytecodeCache, exec::RevmExec};
 use cfx_vm_types::{ActionParams, Exec, Spec};
 use std::sync::Arc;
 
-const DEFAULT_CACHE_SIZE: usize = 1024 * 32;
+/// Default byte budget of the shared analyzed-bytecode cache (matches the
+/// legacy interpreter's `SharedCache` default of 4 MiB).
+pub const DEFAULT_BYTECODE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Factory producing [`RevmExec`] frames sharing an analyzed bytecode cache.
 #[derive(Clone)]
@@ -15,13 +17,15 @@ pub struct RevmFactory {
 }
 
 impl Default for RevmFactory {
-    fn default() -> Self { Self::new(DEFAULT_CACHE_SIZE) }
+    fn default() -> Self { Self::new(DEFAULT_BYTECODE_CACHE_BYTES) }
 }
 
 impl RevmFactory {
-    pub fn new(cache_size: usize) -> Self {
+    /// Creates a factory whose analyzed-bytecode cache retains at most
+    /// `cache_bytes` bytes (padded code + jump tables + per-entry overhead).
+    pub fn new(cache_bytes: usize) -> Self {
         Self {
-            cache: Arc::new(BytecodeCache::new(cache_size)),
+            cache: Arc::new(BytecodeCache::new(cache_bytes)),
         }
     }
 

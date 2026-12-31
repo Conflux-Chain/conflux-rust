@@ -19,7 +19,9 @@ use rand_08::{prelude::StdRng, rngs::OsRng, SeedableRng};
 use threadpool::ThreadPool;
 
 use blockgen::BlockGenerator;
-use cfx_executor::machine::{Machine, VmFactory};
+use cfx_executor::machine::{
+    Machine, VmFactory, DEFAULT_BYTECODE_CACHE_BYTES,
+};
 use cfx_parameters::genesis::{
     DEV_GENESIS_KEY_PAIR_2, GENESIS_ACCOUNT_ADDRESS,
 };
@@ -317,7 +319,7 @@ pub fn initialize_common_modules(
     };
 
     let consensus_conf = conf.consensus_config();
-    let vm = VmFactory::new(1024 * 32);
+    let vm = VmFactory::new(DEFAULT_BYTECODE_CACHE_BYTES);
     let machine = Arc::new(Machine::new_with_builtin(conf.common_params(), vm));
 
     let genesis_block = genesis_block(

@@ -65,6 +65,9 @@ pub trait CfxHostExt {
     fn cfx_suicide(&mut self, target: &Address) -> Result<(), LoadError>;
     fn cfx_blockhash(&mut self, number: U256) -> Result<H256, LoadError>;
     fn cfx_blockhash_source(&self) -> vm::BlockHashSource;
+    fn cfx_log(
+        &mut self, topics: Vec<H256>, data: &[u8],
+    ) -> Result<(), LoadError>;
 }
 
 /// Bridges REVM's [`Host`] trait onto Conflux's [`vm::Context`].
@@ -214,6 +217,12 @@ impl<'a> CfxHostExt for RevmHost<'a> {
     fn cfx_blockhash_source(&self) -> vm::BlockHashSource {
         self.context.blockhash_source()
     }
+
+    fn cfx_log(
+        &mut self, topics: Vec<H256>, data: &[u8],
+    ) -> Result<(), LoadError> {
+        self.context.log(topics, data).map_err(|e| self.record_err(e))
+    }
 }
 
 impl<'a> Host for RevmHost<'a> {
@@ -307,6 +316,10 @@ impl<'a> Host for RevmHost<'a> {
     }
 
     fn log(&mut self, log: Log) {
+        // LOG0..LOG4 are overridden in cfx_instruction_table (`cfx_log`) so
+        // that `Context::log` failures halt the interpreter. Should this ever
+        // be reached, the recorded error still aborts the frame in `exec()`.
+        log::error!("Unexpected call to RevmHost::log");
         let topics: Vec<H256> =
             log.data.topics().iter().map(|t| b256_to_h256(*t)).collect();
         if let Err(e) = self.context.log(topics, log.data.data.as_ref()) {

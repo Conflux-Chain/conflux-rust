@@ -146,7 +146,12 @@ pub fn cfx_returnsub_tstore<H: CfxHostExt + Host + ?Sized>(
 ///
 /// Preserves pre-CIP-645 `MCOPY` semantics (0 base gas, expands memory only for
 /// `dst + len`, zero-fills bytes read past current memory size) while still
-/// checking overflow on both `dst + len` and `src + len`.
+/// checking that both `dst + len` and `src + len` fit in `usize`.
+///
+/// The `src` range check also applies to the historical (pre-`fix_eip5656`)
+/// path: the legacy gasometer evaluated `mem_needed(src, len)` with `?` for
+/// every Cancun MCOPY (only the *expansion* used `dst` alone), so a source
+/// range that does not fit in `usize` already failed with `OutOfGas` there.
 pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
     context: InstructionContext<'_, H, CfxWire>,
 ) -> InstructionExecResult {
@@ -275,12 +280,18 @@ pub fn cfx_jumpsub_mcopy<H: CfxHostExt + Host + ?Sized>(
         if src >= mem_len {
             return Ok(());
         }
+        // Copy the in-bounds prefix in place (overlap-safe `copy_within`) and
+        // zero-fill the tail that reads past the current memory size, without
+        // temporary buffers.
         let copy_len = std::cmp::min(mem_len - src, len);
-        let tmp = context.interpreter.memory.slice_len(src, copy_len).to_vec();
-        context.interpreter.memory.set(dst, &tmp);
+        context.interpreter.memory.copy(dst, src, copy_len);
         if copy_len < len {
-            let zeros = vec![0u8; len - copy_len];
-            context.interpreter.memory.set(dst + copy_len, &zeros);
+            context.interpreter.memory.set_data(
+                dst + copy_len,
+                0,
+                len - copy_len,
+                &[],
+            );
         }
     }
     Ok(())

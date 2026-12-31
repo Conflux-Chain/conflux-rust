@@ -4,6 +4,7 @@
 
 pub mod block_info;
 pub mod contract;
+pub mod control;
 pub mod gated;
 pub mod host;
 pub mod subroutine;
@@ -18,9 +19,11 @@ use revm_interpreter::{
 /// Returns the instruction table for Conflux execution backed by REVM.
 ///
 /// Built via `const fn` so it carries the exact lifetime of `H` (`RevmHost<'a>`)
-/// with zero heap allocation and zero `unsafe`. Every Conflux override has its
-/// static gas zeroed in [`cfx_gas_table`] so activation checks, stack checks,
-/// and Spec-dependent gas schedules execute in the proper order.
+/// with zero heap allocation and zero `unsafe`. Conflux overrides with
+/// Spec-dependent gas have their static gas zeroed in [`cfx_gas_table`] so
+/// activation checks, stack checks, and gas schedules execute in the proper
+/// order; overrides that only change error reporting (`JUMP`, `JUMPI`,
+/// `LOG0`..`LOG4`) keep REVM's static gas.
 #[inline]
 pub const fn cfx_instruction_table<H: CfxHostExt + Host>(
 ) -> InstructionTable<CfxWire, H> {
@@ -71,6 +74,23 @@ const fn cfx_gas_table_impl() -> GasTable {
 const fn cfx_instruction_table_impl<H: CfxHostExt + Host>(
 ) -> InstructionTable<CfxWire, H> {
     let mut table = instruction_table::<CfxWire, H>();
+
+    // Control flow: precise `BadJumpDestination` diagnostics. REVM's static
+    // gas for JUMP/JUMPI is kept.
+    table[opcode::JUMP as usize] = Instruction::new(control::cfx_jump::<H>);
+    table[opcode::JUMPI as usize] = Instruction::new(control::cfx_jumpi::<H>);
+
+    // LOG0..LOG4: propagate `Context::log` failures. REVM's static gas is kept.
+    table[opcode::LOG0 as usize] =
+        Instruction::new(host::cfx_log::<0, CfxWire, H>);
+    table[opcode::LOG1 as usize] =
+        Instruction::new(host::cfx_log::<1, CfxWire, H>);
+    table[opcode::LOG2 as usize] =
+        Instruction::new(host::cfx_log::<2, CfxWire, H>);
+    table[opcode::LOG3 as usize] =
+        Instruction::new(host::cfx_log::<3, CfxWire, H>);
+    table[opcode::LOG4 as usize] =
+        Instruction::new(host::cfx_log::<4, CfxWire, H>);
 
     // CIP-gated opcodes
     table[opcode::CLZ as usize] = Instruction::new(gated::cfx_clz::<H>);
