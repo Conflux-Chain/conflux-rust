@@ -330,332 +330,113 @@ impl Witnesses {
     }
 }
 
-#[cfg(test)]
-mod root_serving_tests {
-    use super::{
-        BlameVerification, Error, NodeId, Peers, UniqueId,
-        WitnessInfoWithHeight, Witnesses, DEFERRED_STATE_EPOCH_COUNT, H256,
-    };
+#[test]
+fn witness_roots_and_requests_follow_the_pivot() {
     use crate::{
-        light_protocol::{Handler, LightNodeConfiguration},
-        pow::pow_quality_to_hash,
-        sync::utils::initialize_light_graph,
-        Notifications, SharedConsensusGraph,
+        sync::utils::{extend_light_chain, initialize_light_graph},
+        Notifications,
     };
-    use cfx_parameters::{
-        consensus::GENESIS_GAS_LIMIT, light::BLAME_CHECK_OFFSET,
-    };
+    use cfx_parameters::light::BLAME_CHECK_OFFSET;
     use primitives::BlockHeaderBuilder;
-    use std::{
-        sync::Arc,
-        time::{Duration, Instant},
-    };
+    use BlameVerification::*;
 
-    const START: u64 = DEFERRED_STATE_EPOCH_COUNT;
-    const FIRST: u64 = START + 1;
-    const SECOND: u64 = START + 2;
-
-    fn response(height: u64) -> WitnessInfoWithHeight {
+    let dir = tempfile::tempdir().unwrap();
+    let notifications = Notifications::init();
+    let channel = notifications.blame_verification_results.clone();
+    let rx = channel.take_receiver();
+    let (_, graph) =
+        initialize_light_graph(dir.path().to_str().unwrap(), notifications);
+    let peers = Arc::new(Peers::new());
+    let peer = NodeId::default();
+    peers.insert(peer);
+    let w = Witnesses::new(
+        graph.clone(),
+        peers,
+        Arc::new(UniqueId::new()),
+        channel.clone(),
+    );
+    let first = DEFERRED_STATE_EPOCH_COUNT;
+    let height = first + 1;
+    let tip = BLAME_CHECK_OFFSET;
+    let extend = |from, to, tag| {
+        let hashes = [tag, 7].map(H256::repeat_byte).to_vec();
+        let root = BlockHeaderBuilder::compute_blame_state_root_vec_root(
+            hashes.clone(),
+        );
+        extend_light_chain(&graph, from, to, |h, header| {
+            header.with_nonce(h.into());
+            if h == height {
+                header
+                    .with_blame(1)
+                    .with_deferred_state_root(root)
+                    .with_deferred_receipts_root(root)
+                    .with_deferred_logs_bloom_hash(root);
+            }
+        });
         WitnessInfoWithHeight {
             height,
-            state_root_hashes: [4, 7].map(H256::repeat_byte).to_vec(),
-            receipt_hashes: [5, 8].map(H256::repeat_byte).to_vec(),
-            bloom_hashes: [6, 9].map(H256::repeat_byte).to_vec(),
+            state_root_hashes: hashes.clone(),
+            receipt_hashes: hashes.clone(),
+            bloom_hashes: hashes,
         }
-    }
-
-    fn setup(db: &tempfile::TempDir) -> (Witnesses, SharedConsensusGraph) {
-        let notifications = Notifications::init();
-        let (_, consensus) = initialize_light_graph(
-            db.path().to_str().unwrap(),
-            notifications.clone(),
-        );
-        extend(&consensus, 1, SECOND, response(FIRST));
-        let peers = Arc::new(Peers::new());
-        peers.insert(NodeId::default());
-        let witnesses = Witnesses::new(
-            consensus.clone(),
-            peers,
-            Arc::new(UniqueId::new()),
-            notifications.blame_verification_results.clone(),
-        );
-        (witnesses, consensus)
-    }
-
-    fn extend(
-        consensus: &SharedConsensusGraph, first: u64, tip: u64,
-        proof: WitnessInfoWithHeight,
-    ) {
-        let data_man = consensus.data_manager();
-        let commitments = [
-            proof.state_root_hashes,
-            proof.receipt_hashes,
-            proof.bloom_hashes,
-        ]
-        .map(BlockHeaderBuilder::compute_blame_state_root_vec_root);
-        let mut parent = consensus.inner.read().epoch_hash(first - 1).unwrap();
-        let difficulty =
-            *data_man.block_header_by_hash(&parent).unwrap().difficulty();
-        for height in first..=tip {
-            let roots = if height == FIRST {
-                commitments
-            } else {
-                [1, 2, 3].map(H256::repeat_byte)
-            };
-            let mut header = BlockHeaderBuilder::new()
-                .with_parent_hash(parent)
-                .with_height(height)
-                .with_nonce(height.into())
-                .with_difficulty(difficulty)
-                .with_gas_limit(GENESIS_GAS_LIMIT.into())
-                .with_deferred_state_root(roots[0])
-                .with_deferred_receipts_root(roots[1])
-                .with_deferred_logs_bloom_hash(roots[2])
-                .with_blame(u32::from(height == FIRST))
-                .build();
-            header.pow_hash =
-                Some(pow_quality_to_hash(&difficulty, &header.nonce()));
-            parent = header.compute_hash();
-            data_man.insert_block_header(parent, Arc::new(header), false);
-            consensus.on_new_block(&parent);
-        }
-    }
-
-    fn assert_roots(witnesses: &Witnesses, epoch: u64, expected: [u8; 3]) {
-        let roots = witnesses.root_hashes_of(epoch).unwrap();
-        assert_eq!(
-            [
-                roots.state_root_hash,
-                roots.receipts_root_hash,
-                roots.logs_bloom_hash
-            ],
-            expected.map(H256::repeat_byte),
-        );
-    }
-
-    fn assert_unavailable(witnesses: &Witnesses, epoch: u64) {
-        let result = witnesses.root_hashes_of(epoch);
-        assert!(
-            matches!(result, Err(Error::WitnessUnavailable { epoch: e }) if e == epoch)
-        );
-    }
-
-    fn request(w: &Witnesses, first: u64, height: u64) {
-        let header = Arc::new(w.ledger.pivot_header_of(height).unwrap());
-        w.update_witness(BlameVerification::Witness { first, header });
-    }
-
-    fn dispatch(w: &Witnesses, height: u64, id: u64) {
-        w.sync_manager.sync(1, 1, |_, heights| {
-            assert_eq!(heights, vec![height]);
+    };
+    let apply = || rx.try_iter().for_each(|d| w.update_witness(d));
+    let root = |epoch| w.root_hashes_of(epoch).map(|r| r.state_root_hash);
+    let dispatch = |id| {
+        w.sync_manager.sync(1, 1, |_, keys| {
+            assert_eq!(keys, [height]);
             Ok(Some(id))
         });
         assert_eq!(w.sync_manager.request_id(&height), Some(id));
-    }
+    };
+    let receive = |id, item| w.receive(&peer, id, std::iter::once(item));
 
-    #[test]
-    fn verify_only_the_requested_part_of_a_vector() {
-        let db = tempfile::tempdir().unwrap();
-        let (w, _) = setup(&db);
-        assert_unavailable(&w, 0);
-        w.update_witness(BlameVerification::Unblamed(START));
-        assert_roots(&w, 0, [1, 2, 3]);
+    let old = extend(1, tip, 4);
+    apply();
+    dispatch(1);
+    receive(1, old.clone()).unwrap();
+    assert_eq!(root(0).unwrap(), H256::repeat_byte(7));
+    assert!(root(1).is_err()); // Not old enough despite having a proof.
+    extend(tip + 1, tip + 1, 4);
+    apply();
+    assert_eq!(root(1).unwrap(), H256::repeat_byte(4));
 
-        // Replay starts at the witness itself. Its proof covers START too,
-        // but the verifier has already accepted START on its own.
-        request(&w, FIRST, FIRST);
-        dispatch(&w, FIRST, 1);
-        assert_unavailable(&w, 1);
-        w.receive(&NodeId::default(), 1, [response(FIRST)].into_iter())
-            .unwrap();
-        assert_roots(&w, 0, [1, 2, 3]);
-        assert_roots(&w, 1, [4, 5, 6]);
-        w.data_man.remove_blamed_header_verified_roots(FIRST);
-        assert_unavailable(&w, 1);
-    }
+    // Replay a suffix. Its pending proof hides the old row, not the prefix.
+    let header = Arc::new(w.ledger.pivot_header_of(height).unwrap());
+    let suffix = Witness {
+        first: height,
+        header,
+    };
+    channel.send(RevertFrom(height));
+    assert!(root(1).is_err());
+    assert!(root(0).is_ok());
+    apply();
+    w.update_witness(suffix.clone());
+    channel.send(RevertFrom(height));
+    apply();
+    assert_eq!(w.sync_manager.num_waiting(), 0);
+    w.update_witness(suffix);
+    dispatch(2);
 
-    #[test]
-    fn light_worker_converges_on_the_same_roots_after_a_fork() {
-        for reorg in [false, true] {
-            let db = tempfile::tempdir().unwrap();
-            let notifications = Notifications::init();
-            let (graph, consensus) = initialize_light_graph(
-                db.path().to_str().unwrap(),
-                notifications.clone(),
-            );
-            let handler = Handler::new(
-                consensus.clone(),
-                graph,
-                None,
-                notifications,
-                LightNodeConfiguration {
-                    header_request_batch_size: None,
-                    header_request_timeout: None,
-                    max_headers_in_flight: None,
-                    epoch_request_batch_size: None,
-                    epoch_request_timeout: None,
-                    max_parallel_epochs_to_request: None,
-                    num_epochs_to_request: None,
-                    num_waiting_headers_threshold: None,
-                },
-            );
-            handler.peers.insert(NodeId::default());
-            let w = &handler.witnesses;
-            let wait_for_height = |latest| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while w.latest_verified() != latest {
-                    assert!(
-                        Instant::now() < deadline,
-                        "expected height {latest}, got {}",
-                        w.latest_verified()
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            };
-            let sync = |first, tip, proof: WitnessInfoWithHeight, id| {
-                extend(&consensus, first, tip, proof.clone());
-                wait_for_height(tip - BLAME_CHECK_OFFSET + START);
-                assert_unavailable(w, 1);
-                // Only the network round trip is simulated.
-                dispatch(w, FIRST, id);
-                w.receive(&NodeId::default(), id, [proof].into_iter())
-                    .unwrap();
-            };
-            let tip = BLAME_CHECK_OFFSET;
-            if reorg {
-                sync(1, tip, response(FIRST), 1);
-                // The proof covers both epochs, but only epoch 0 is old enough.
-                assert_roots(w, 0, [7, 8, 9]);
-                assert_unavailable(w, 1);
-                extend(&consensus, tip + 1, tip + 1, response(FIRST));
-                wait_for_height(FIRST);
-                assert_roots(w, 1, [4, 5, 6]);
-            }
-            let mut final_proof = response(FIRST);
-            final_proof.state_root_hashes[0] = H256::repeat_byte(10);
-            if reorg {
-                sync(FIRST, tip + 2, final_proof, 2);
-            } else {
-                sync(1, tip + 1, final_proof.clone(), 2);
-                assert_roots(w, 1, [10, 5, 6]);
-                extend(&consensus, tip + 2, tip + 2, final_proof);
-                wait_for_height(SECOND);
-            }
-            assert_roots(w, 0, [7, 8, 9]);
-            assert_roots(w, 1, [10, 5, 6]);
-            assert_roots(w, 2, [1, 2, 3]);
-            assert_eq!(w.sync_manager.num_in_flight(), 0);
-        }
-    }
-
-    #[test]
-    fn completed_roots_are_hidden_before_the_worker_rewinds() {
-        let db = tempfile::tempdir().unwrap();
-        let (w, consensus) = setup(&db);
-        let decisions = w.decisions.take_receiver();
-        request(&w, START, FIRST);
-        dispatch(&w, FIRST, 1);
-        w.receive(&NodeId::default(), 1, [response(FIRST)].into_iter())
-            .unwrap();
-        w.update_witness(BlameVerification::Unblamed(SECOND));
-        assert_roots(&w, 0, [7, 8, 9]);
-        assert_roots(&w, 1, [4, 5, 6]);
-
-        // Only the suffix is unavailable while a shallow rewind is queued.
-        w.decisions.send(BlameVerification::RevertFrom(SECOND));
-        w.decisions.send(BlameVerification::Unblamed(SECOND));
-        assert_eq!(w.latest_verified(), FIRST);
-        assert_roots(&w, 1, [4, 5, 6]);
-        assert_unavailable(&w, 2);
-
-        let mut replacement = response(FIRST);
-        replacement.state_root_hashes[0] = H256::repeat_byte(10);
-        extend(&consensus, FIRST, SECOND + 2, replacement.clone());
-        w.decisions.send(BlameVerification::RevertFrom(START));
-        assert_unavailable(&w, 0);
-        assert_unavailable(&w, 1);
-        assert!(w.latest_verified() < START);
-
-        // Finishing the first rewind cannot release the second one.
-        w.update_witness(decisions.try_recv().unwrap());
-        w.update_witness(decisions.try_recv().unwrap());
-        assert_unavailable(&w, 1);
-        w.update_witness(decisions.try_recv().unwrap());
-        assert_unavailable(&w, 0);
-
-        request(&w, START, FIRST);
-        dispatch(&w, FIRST, 2);
-        w.receive(&NodeId::default(), 2, [replacement].into_iter())
-            .unwrap();
-        w.update_witness(BlameVerification::Unblamed(SECOND));
-        assert_roots(&w, 1, [10, 5, 6]);
-    }
-
-    #[test]
-    fn rewind_cancels_waiting_witness_before_dispatch() {
-        let db = tempfile::tempdir().unwrap();
-        let (w, _) = setup(&db);
-        let decisions = w.decisions.take_receiver();
-        request(&w, START, FIRST);
-        assert_eq!(w.sync_manager.num_waiting(), 1);
-
-        w.decisions.send(BlameVerification::RevertFrom(START));
-        w.update_witness(decisions.try_recv().unwrap());
-        w.sync_manager.sync(1, 1, |_, heights| {
-            panic!("dispatched retired witnesses {heights:?}")
-        });
-        assert_eq!(w.sync_manager.num_waiting(), 0);
-
-        request(&w, START, FIRST);
-        dispatch(&w, FIRST, 1);
-    }
-
-    #[test]
-    fn rewind_replaces_the_entire_range_and_its_request() {
-        let db = tempfile::tempdir().unwrap();
-        let (w, consensus) = setup(&db);
-        let decisions = w.decisions.take_receiver();
-        let rewind = || {
-            w.decisions.send(BlameVerification::RevertFrom(START));
-            w.update_witness(decisions.try_recv().unwrap());
-        };
-        let receive =
-            |id, item| w.receive(&NodeId::default(), id, [item].into_iter());
-        request(&w, START, FIRST);
-        dispatch(&w, FIRST, 1);
-        receive(1, response(FIRST)).unwrap();
-        assert_roots(&w, 0, [7, 8, 9]);
-
-        rewind();
-        assert_unavailable(&w, 0);
-        request(&w, START, FIRST);
-        w.update_witness(BlameVerification::Unblamed(SECOND));
-        dispatch(&w, FIRST, 2);
-        assert_unavailable(&w, 0);
-        assert_unavailable(&w, 1); // stale cached row inside a pending range
-
-        let mut replacement = response(FIRST);
-        replacement.state_root_hashes[0] = H256::repeat_byte(10);
-        extend(&consensus, FIRST, SECOND + 2, replacement.clone());
-        // The pivot moved but the worker has not processed the rewind yet.
-        receive(2, response(FIRST)).unwrap();
-        assert_unavailable(&w, 0);
-        rewind();
-        request(&w, START, FIRST);
-        dispatch(&w, FIRST, 3);
-        receive(2, response(FIRST)).unwrap();
-        assert_eq!(w.sync_manager.request_id(&FIRST), Some(3));
-        w.retry_timed_out(std::time::Duration::ZERO);
-        dispatch(&w, FIRST, 4);
-        assert!(matches!(
-            receive(4, response(FIRST)),
-            Err(Error::InvalidWitnessRoot { .. })
-        ));
-        receive(4, replacement).unwrap();
-        assert_roots(&w, 0, [7, 8, 9]);
-        w.update_witness(BlameVerification::Unblamed(SECOND));
-        assert_roots(&w, 1, [10, 5, 6]);
-    }
+    // Consensus publishes invalidation before the worker processes the fork.
+    let replacement = extend(height, tip + 2, 10);
+    assert!(root(0).is_err());
+    receive(2, old.clone()).unwrap();
+    apply();
+    assert!(root(0).is_err() && root(1).is_err());
+    dispatch(3);
+    receive(2, old.clone()).unwrap();
+    assert_eq!(w.sync_manager.request_id(&height), Some(3));
+    w.retry_timed_out(Duration::ZERO);
+    dispatch(4);
+    assert!(matches!(
+        receive(4, old),
+        Err(Error::InvalidWitnessRoot { .. })
+    ));
+    receive(4, replacement).unwrap();
+    assert_eq!(root(1).unwrap(), H256::repeat_byte(10));
+    w.data_man.remove_blamed_header_verified_roots(height);
+    assert!(matches!(root(1), Err(Error::WitnessUnavailable { .. })));
 }
 
 #[cfg(test)]

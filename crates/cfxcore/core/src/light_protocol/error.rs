@@ -305,3 +305,95 @@ impl From<&str> for Error {
 impl From<String> for Error {
     fn from(e: String) -> Self { Error::Msg(e) }
 }
+
+#[test]
+fn missing_witness_is_not_a_bad_proof() {
+    use crate::{
+        block_data_manager::block_data_types::BlamedHeaderVerifiedRoots,
+        channel::BlameVerification::CoveredThrough,
+        light_protocol::{
+            common::Peers,
+            handler::sync::{
+                StateEntries, StateRoots, StorageRoots, Witnesses,
+            },
+            message::{
+                StateEntryProof, StateKey, StorageRootKey, StorageRootProof,
+            },
+        },
+        sync::utils::initialize_light_graph,
+        Notifications, UniqueId,
+    };
+    use primitives::{MptValue, StorageRoot};
+    let db = tempfile::tempdir().unwrap();
+    let n = Notifications::init();
+    let (_, graph) =
+        initialize_light_graph(db.path().to_str().unwrap(), n.clone());
+    let peers = Arc::new(Peers::new());
+    let ids = Arc::new(UniqueId::new());
+    let w = Witnesses::new(
+        graph.clone(),
+        peers.clone(),
+        ids.clone(),
+        n.blame_verification_results.clone(),
+    );
+    // Epoch 2 has a valid current root but its previous snapshot (1) is
+    // missing.
+    let height = cfx_parameters::consensus::DEFERRED_STATE_EPOCH_COUNT + 2;
+    let roots = BlamedHeaderVerifiedRoots {
+        deferred_state_root: StateRoot::default().compute_state_root_hash(),
+        deferred_receipts_root: H256::zero(),
+        deferred_logs_bloom_hash: H256::zero(),
+    };
+    graph
+        .data_manager()
+        .insert_blamed_header_verified_roots(height, roots);
+    w.update_witness(CoveredThrough(height));
+    let states =
+        Arc::new(StateRoots::new(peers.clone(), ids.clone(), 1, Arc::new(w)));
+    let entries = StateEntries::new(peers.clone(), states.clone(), ids.clone());
+    let storage = StorageRoots::new(peers, states, ids);
+    for (epoch, bad) in [(1, false), (2, false), (2, true)] {
+        let mut root = StateRoot::default();
+        if bad {
+            root.snapshot_root = H256::repeat_byte(1);
+        }
+        let prev = (epoch == 2).then(StateRoot::default);
+        let entry = StateEntryProof {
+            state_root: root.clone(),
+            prev_snapshot_state_root: prev.clone(),
+            ..Default::default()
+        };
+        let proof = StorageRootProof {
+            state_root: root,
+            prev_snapshot_state_root: prev,
+            ..Default::default()
+        };
+        let key = StateKey {
+            epoch,
+            ..Default::default()
+        };
+        let address = StorageRootKey {
+            epoch,
+            ..Default::default()
+        };
+        let empty = StorageRoot {
+            delta: MptValue::None,
+            intermediate: MptValue::None,
+            snapshot: None,
+        };
+        for result in [
+            entries.validate_and_store(key, None, entry),
+            storage.validate_and_store(address, empty, proof),
+        ] {
+            let Error::ClonableErrorWrapper(err) = result.unwrap_err() else {
+                panic!("expected cache error")
+            };
+            match *err.0.lock() {
+                Error::WitnessUnavailable { epoch: 1 } => assert!(!bad),
+                Error::InvalidStateProof { .. }
+                | Error::InvalidStorageRootProof { .. } => assert!(bad),
+                ref other => panic!("unexpected validation error: {other:?}"),
+            };
+        }
+    }
+}

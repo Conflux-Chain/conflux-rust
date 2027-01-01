@@ -377,3 +377,32 @@ pub fn initialize_synchronization_graph(
 
     (sync, consensus, data_man, genesis_block)
 }
+
+#[cfg(test)]
+pub(crate) fn extend_light_chain(
+    graph: &ConsensusGraph, first: u64, tip: u64,
+    configure: impl Fn(u64, &mut BlockHeaderBuilder),
+) {
+    let data = graph.data_manager();
+    let mut parent = graph.inner.read().epoch_hash(first - 1).unwrap();
+    let mut difficulty =
+        *data.block_header_by_hash(&parent).unwrap().difficulty();
+    if tip < graph.best_epoch_number() {
+        difficulty *= 4; // Let a shorter branch replace the tip.
+    }
+    for height in first..=tip {
+        let mut builder = BlockHeaderBuilder::new();
+        builder
+            .with_parent_hash(parent)
+            .with_height(height)
+            .with_difficulty(difficulty)
+            .with_gas_limit(GENESIS_GAS_LIMIT.into());
+        configure(height, &mut builder);
+        let mut header = builder.build();
+        header.pow_hash =
+            Some(pow::pow_quality_to_hash(&difficulty, &header.nonce()));
+        parent = header.compute_hash();
+        data.insert_block_header(parent, Arc::new(header), false);
+        graph.on_new_block(&parent);
+    }
+}

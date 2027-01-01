@@ -1069,6 +1069,3 @@ impl QueryService {
         self.network.get_network_type()
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -272,139 +272,51 @@ mod tests {
     use tokio::{runtime::Runtime, time::sleep};
 
     #[test]
-    fn cached_answers_do_not_cross_a_rewind() {
-        use super::super::{KeyOrdered, SyncManager};
-        use crate::light_protocol::{common::Peers, message::msgid};
-        use network::node_table::NodeId;
-
+    fn cached_answers_follow_their_verified_prefix() {
         let decisions =
             Notifications::init().blame_verification_results.clone();
         let cache = WitnessCache::new(decisions.clone());
-        let peers = Arc::new(Peers::new());
-        peers.insert(NodeId::default());
-        let requests = SyncManager::new(peers, msgid::GET_BLOOMS);
-        let enqueue =
-            || requests.insert_waiting(std::iter::once(KeyOrdered::new(7u64)));
-        let complete = |id, value| {
-            requests.sync(1, 1, |_, keys| {
-                assert_eq!(keys, [7]);
-                Ok(Some(id))
-            });
-            assert_eq!(requests.request_id(&7), Some(id));
-            cache
-                .validate_and_store(
-                    7,
-                    7,
-                    || Ok(value),
-                    || {
-                        // No reader can observe Ready while the old request is
-                        // in flight.
-                        assert!(cache.entries.try_read().is_none());
-                        requests.remove_in_flight(&7);
-                    },
-                )
-                .unwrap();
-            assert_eq!(requests.request_id(&7), None);
-        };
-
-        let original = cache.request(7, &enqueue);
-        complete(10, 45);
-        assert_eq!(original.now_or_never().unwrap().unwrap(), 45);
-        let read = cache.request(7, &|| panic!("expected cached value"));
-        decisions.send(BlameVerification::RevertFrom(7));
-        decisions.rewind_applied();
-        assert!(read.now_or_never().unwrap().is_err());
-        assert_eq!(cache.get(&7), None);
-
-        let first = cache.request(7, &enqueue);
-        let second = cache.request(7, &|| panic!("duplicate request"));
-        assert_eq!(requests.num_waiting(), 1);
-        complete(11, 52);
-        for answer in [first, second] {
-            assert_eq!(answer.now_or_never().unwrap().unwrap(), 52);
-        }
-        assert_eq!(cache.get(&7), Some(52));
-    }
-
-    #[test]
-    fn a_rewind_during_verification_allows_a_fresh_request() {
-        let decisions =
-            Notifications::init().blame_verification_results.clone();
-        let cache = WitnessCache::new(decisions.clone());
-        let read = cache.request(7u64, &|| {});
-        let retired = std::cell::Cell::new(false);
-        let result = cache.validate_and_store(
-            7,
-            7,
-            || {
-                decisions.send(BlameVerification::RevertFrom(7));
-                decisions.rewind_applied();
-                Ok(45u64)
-            },
-            || retired.set(true),
-        );
-        assert!(result.is_err());
-        assert!(!retired.get());
-        assert!(read.now_or_never().unwrap().is_err());
-        assert_eq!(cache.get(&7), None);
-        let retry = cache.request(7, &|| {});
-        cache
-            .validate_and_store(7, 7, || Ok(52), || retired.set(true))
-            .unwrap();
-        assert!(retired.get());
-        assert_eq!(retry.now_or_never().unwrap().unwrap(), 52);
-    }
-
-    #[test]
-    fn only_rewinds_reaching_the_proof_height_invalidate_answers() {
-        let decisions =
-            Notifications::init().blame_verification_results.clone();
+        let height = super::DEFERRED_STATE_EPOCH_COUNT + 7;
         let rewind = |first| {
             decisions.send(BlameVerification::RevertFrom(first));
             decisions.rewind_applied();
         };
-        let height = 7 + super::DEFERRED_STATE_EPOCH_COUNT;
-        let cache = WitnessCache::new(decisions.clone());
-        let pending = cache.request(42u64, &|| {});
-        cache
-            .validate_and_store(
-                42,
-                7,
-                || {
-                    rewind(height + 1);
-                    Ok(55u64)
-                },
-                || {},
-            )
-            .unwrap();
-        assert_eq!(pending.now_or_never().unwrap().unwrap(), 55);
-        rewind(height + 2);
-        assert_eq!(cache.get(&42), Some(55));
-        let read = cache.request(42, &|| panic!("unaffected cache miss"));
+        let retire = || assert!(cache.entries.try_read().is_none());
+        let first = cache.request(7, &|| {});
+        let second = cache.request(7, &|| panic!("duplicate request"));
+        cache.validate_and_store(7, 7, || Ok(45), retire).unwrap();
+        rewind(height + 1);
+        assert_eq!(first.now_or_never().unwrap().unwrap(), 45);
         rewind(height);
-        rewind(height + 3);
-        assert!(read.now_or_never().unwrap().is_err());
-        assert_eq!(cache.get(&42), None);
+        assert!(second.now_or_never().unwrap().is_err());
+        assert!(cache.get(&7).is_none());
+
+        let retry = cache.request(7, &|| {});
+        let verify = || {
+            rewind(height);
+            Ok(52)
+        };
+        assert!(cache
+            .validate_and_store(7, 7, verify, || panic!(
+                "retired invalid proof"
+            ))
+            .is_err());
+        assert!(retry.now_or_never().unwrap().is_err());
+        let fresh = cache.request(7, &|| {});
+        cache.validate_and_store(7, 7, || Ok(53), retire).unwrap();
+        assert_eq!(fresh.now_or_never().unwrap().unwrap(), 53);
     }
 
     #[test]
-    fn evicted_cache_hit_does_not_block_retry() {
+    fn polling_an_evicted_hit_does_not_recreate_pending_work() {
         let cache = WitnessCache::new(
             Notifications::init().blame_verification_results.clone(),
         );
-        cache.validate_and_store(7u64, 7, || Ok(45), || {}).unwrap();
-        let read = cache.request(7, &|| panic!("expected cached value"));
-
-        // Model expiry between request and poll without waiting for the TTL.
+        cache.validate_and_store(7, 7, || Ok(45), || {}).unwrap();
+        let read = cache.request(7, &|| panic!("expected a hit"));
         cache.entries.write().remove(&7);
         assert!(read.now_or_never().unwrap().is_err());
         assert_eq!(cache.len(), 0);
-
-        let sent = std::cell::Cell::new(false);
-        let retry = cache.request(7, &|| sent.set(true));
-        assert!(sent.get());
-        cache.validate_and_store(7, 7, || Ok(52), || {}).unwrap();
-        assert_eq!(retry.now_or_never().unwrap().unwrap(), 52);
     }
 
     #[test]

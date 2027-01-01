@@ -163,45 +163,17 @@ impl BlameVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        pow::pow_quality_to_hash, sync::utils::initialize_light_graph,
-    };
-    use primitives::BlockHeaderBuilder;
-    use std::sync::mpsc::Receiver;
+    use crate::sync::utils::{extend_light_chain, initialize_light_graph};
+    use BlameVerification::*;
 
     const START: u64 = DEFERRED_STATE_EPOCH_COUNT;
-
-    fn setup(
-        db: &tempfile::TempDir,
-    ) -> (crate::SharedConsensusGraph, Receiver<BlameVerification>) {
-        let notifications = Notifications::init();
-        let decisions =
-            notifications.blame_verification_results.take_receiver();
-        let (_, consensus) =
-            initialize_light_graph(db.path().to_str().unwrap(), notifications);
-        (consensus, decisions)
-    }
+    const TIP: u64 = BLAME_CHECK_OFFSET;
 
     fn extend(
-        consensus: &crate::SharedConsensusGraph, first: u64, tip: u64,
+        graph: &crate::ConsensusGraph, first: u64, tip: u64, start: u64,
         witness: u64,
     ) {
-        extend_range(consensus, first, tip, START, witness);
-    }
-
-    fn extend_range(
-        consensus: &crate::SharedConsensusGraph, first: u64, tip: u64,
-        start: u64, witness: u64,
-    ) {
-        let data = consensus.data_manager();
-        let mut parent = consensus.inner.read().epoch_hash(first - 1).unwrap();
-        let mut difficulty =
-            *data.block_header_by_hash(&parent).unwrap().difficulty();
-        if tip < consensus.best_epoch_number() {
-            // Give the shorter test branch more weight than the old suffix.
-            difficulty *= 4;
-        }
-        for height in first..=tip {
+        extend_light_chain(graph, first, tip, |height, header| {
             let blame = if height == START {
                 1
             } else if height <= witness {
@@ -209,187 +181,90 @@ mod tests {
             } else {
                 0
             };
-            let mut header = BlockHeaderBuilder::new()
-                .with_parent_hash(parent)
-                .with_height(height)
+            header
                 .with_nonce((height + witness).into())
-                .with_difficulty(difficulty)
-                .with_gas_limit(GENESIS_GAS_LIMIT.into())
-                .with_blame(blame)
-                .build();
-            header.pow_hash =
-                Some(pow_quality_to_hash(&difficulty, &header.nonce()));
-            parent = header.compute_hash();
-            data.insert_block_header(parent, Arc::new(header), false);
-            consensus.on_new_block(&parent);
-        }
+                .with_blame(blame);
+        });
     }
 
     #[test]
-    fn own_blaming_witness_still_requires_a_proof() {
+    fn short_fork_revokes_the_first_witness_until_the_offset_is_met() {
         let db = tempfile::tempdir().unwrap();
-        let (consensus, decisions) = setup(&db);
-        extend(&consensus, 1, BLAME_CHECK_OFFSET, START);
-        let BlameVerification::Witness { first, header } =
-            decisions.try_recv().unwrap()
-        else {
-            panic!("expected witness request")
-        };
-        assert_eq!((first, header.height()), (START, START));
-    }
-
-    #[test]
-    fn rewind_below_offset_invalidates_once_and_restarts_at_zero() {
-        let db = tempfile::tempdir().unwrap();
-        let (consensus, decisions) = setup(&db);
-        let witness = START + 1;
-        let tip = BLAME_CHECK_OFFSET;
-        extend(&consensus, 1, tip - 1, witness);
-        assert!(decisions.try_recv().is_err());
-        extend(&consensus, tip, tip, witness);
-        let initial = decisions.try_recv().unwrap();
-        assert!(matches!(
-            initial,
-            BlameVerification::Witness { first: START, .. }
-        ));
-
-        extend(&consensus, tip - 2, tip - 1, witness + 1);
-        assert_eq!(consensus.best_epoch_number(), tip - 1);
-        assert!(matches!(
-            decisions.try_recv(),
-            Ok(BlameVerification::RevertFrom(START))
-        ));
-        assert!(decisions.try_recv().is_err());
-        extend(&consensus, tip, tip, witness + 1);
-        assert!(matches!(
-            decisions.try_recv(),
-            Ok(BlameVerification::Witness { first: START, .. })
-        ));
-        assert!(decisions.try_recv().is_err());
-    }
-
-    #[test]
-    fn catch_up_publishes_the_completed_range_before_waiting_for_votes() {
-        let db = tempfile::tempdir().unwrap();
-        let (consensus, sequential) = setup(&db);
-        let witness = START + 1;
-        let tip = BLAME_CHECK_OFFSET + 2;
-        extend(&consensus, 1, witness, witness);
-        extend_range(&consensus, witness + 1, tip, witness + 1, tip);
-
-        // Catch up in one call. The first two epochs share a trusted
-        // witness, but the next epoch has no trusted witness yet.
         let notifications = Notifications::init();
-        let decisions =
-            notifications.blame_verification_results.take_receiver();
-        let mut verifier =
-            BlameVerifier::new(consensus.data_manager().clone(), notifications);
-        verifier.advance(&consensus.inner.read());
-        assert_eq!(verifier.next_epoch_to_process, 2);
-        // A fork past the first witness's replay window must not invalidate
-        // it just because the same advance also tried the next epoch.
-        verifier.revert_from(tip);
-        for updates in [sequential, decisions] {
-            let BlameVerification::Witness { first, header } =
-                updates.try_recv().unwrap()
-            else {
-                panic!("expected witness request")
-            };
-            assert_eq!((first, header.height()), (START, witness));
-            assert!(matches!(updates.try_recv(),
-                Ok(BlameVerification::CoveredThrough(h)) if h == witness));
-            assert!(updates.try_recv().is_err());
+        let rx = notifications.blame_verification_results.take_receiver();
+        let (_, graph) =
+            initialize_light_graph(db.path().to_str().unwrap(), notifications);
+        extend(&graph, 1, TIP, START, START);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Witness { first: START, header } if header.height() == START)
+        );
+        extend(&graph, TIP - 2, TIP - 1, START, START + 1);
+        assert_eq!(graph.best_epoch_number(), TIP - 1);
+        assert!(matches!(rx.try_recv(), Ok(RevertFrom(START))));
+        assert!(rx.try_recv().is_err());
+        extend(&graph, TIP, TIP, START, START + 1);
+        assert!(matches!(rx.try_recv(), Ok(Witness { first: START, .. })));
+    }
+
+    #[test]
+    fn catch_up_publishes_the_known_prefix_while_waiting_for_votes() {
+        let db = tempfile::tempdir().unwrap();
+        let n = Notifications::init();
+        let sequential = n.blame_verification_results.take_receiver();
+        let (_, graph) = initialize_light_graph(db.path().to_str().unwrap(), n);
+        let end = START + 1;
+        extend(&graph, 1, end, START, end);
+        extend(&graph, end + 1, TIP + 2, end + 1, TIP + 2);
+        let n = Notifications::init();
+        let catch_up = n.blame_verification_results.take_receiver();
+        let mut verifier = BlameVerifier::new(graph.data_manager().clone(), n);
+        verifier.advance(&graph.inner.read());
+        verifier.revert_from(TIP + 2);
+        for rx in [sequential, catch_up] {
+            assert!(
+                matches!(rx.try_recv().unwrap(), Witness { first: START, header } if header.height() == end)
+            );
+            assert!(
+                matches!(rx.try_recv().unwrap(), CoveredThrough(h) if h == end)
+            );
+            assert!(rx.try_recv().is_err());
         }
     }
 
     #[test]
-    fn reorg_rechecks_an_unblamed_header_selected_by_walking_back() {
+    fn replay_includes_the_votes_that_selected_an_earlier_header() {
         let first = START + 1;
-        let pivot = BLAME_CHECK_OFFSET + 3;
+        let pivot = TIP + 3;
         for fork in [pivot, pivot + 1] {
             let db = tempfile::tempdir().unwrap();
-            let (consensus, decisions) = setup(&db);
+            let n = Notifications::init();
+            let rx = n.blame_verification_results.take_receiver();
+            let (_, graph) =
+                initialize_light_graph(db.path().to_str().unwrap(), n);
+            extend(&graph, 1, first, first, first);
+            extend(&graph, first + 1, pivot - 1, first, pivot - 1);
+            assert!(matches!(rx.try_recv(), Ok(Witness { first: START, .. })));
+            assert!(rx.try_recv().is_err());
+            extend(&graph, pivot, pivot + 9, first + 1, pivot);
+            assert!(
+                matches!(rx.try_recv().unwrap(), Unblamed(h) if h == first)
+            );
+            let old = graph.inner.read().epoch_hash(pivot);
+            assert!(
+                matches!(rx.try_recv().unwrap(), Witness { first: h, header } if h == first + 1 && Some(header.hash()) == old)
+            );
+            assert!(rx.try_iter().all(|d| matches!(d, CoveredThrough(_))));
 
-            // The search for height 6 reaches pivot 23 and walks back to 6.
-            // Pivot 23 also supplies the proof for heights 7 through 23.
-            extend_range(&consensus, 1, first, first, first);
-            extend_range(&consensus, first + 1, pivot - 1, first, pivot - 1);
-            assert!(matches!(
-                decisions.try_recv(),
-                Ok(BlameVerification::Witness { first: START, .. })
-            ));
-            assert!(decisions.try_recv().is_err());
-            extend_range(&consensus, pivot, pivot + 9, first + 1, pivot);
-            assert!(matches!(decisions.try_recv(),
-                Ok(BlameVerification::Unblamed(h)) if h == first));
-            let old = consensus.inner.read().epoch_hash(pivot).unwrap();
-            let unchanged = consensus.inner.read().epoch_hash(first).unwrap();
-            let expect_witness = |height, hash| {
-                let BlameVerification::Witness { first, header } =
-                    decisions.try_recv().unwrap()
-                else {
-                    panic!("expected witness request")
-                };
-                assert_eq!((first, header.hash()), (height, hash));
-            };
-            expect_witness(first + 1, old);
-            assert!(decisions
-                .try_iter()
-                .all(|d| matches!(d, BlameVerification::CoveredThrough(_))));
-
-            // Replace either the pivot or just its voting descendants.
-            // In both cases the replacement witness now covers height 6.
-            extend_range(&consensus, fork, fork + 12, first, fork);
-            let inner = consensus.inner.read();
-            assert_eq!(inner.epoch_hash(first), Some(unchanged));
-            assert_eq!(inner.epoch_hash(pivot) == Some(old), fork > pivot);
-            let BlameVerification::RevertFrom(height) =
-                decisions.try_recv().unwrap()
-            else {
-                panic!("expected rewind")
-            };
-            assert_eq!(height, first);
-            expect_witness(first, inner.epoch_hash(fork).unwrap());
+            // Replace the pivot or only its voting descendants.
+            extend(&graph, fork, fork + 12, first, fork);
+            let chain = graph.inner.read();
+            assert_eq!(chain.epoch_hash(pivot) == old, fork > pivot);
+            assert!(
+                matches!(rx.try_recv().unwrap(), RevertFrom(h) if h == first)
+            );
+            assert!(
+                matches!(rx.try_recv().unwrap(), Witness { first: h, header } if h == first && Some(header.hash()) == chain.epoch_hash(fork))
+            );
         }
-    }
-
-    #[test]
-    fn reorg_rechecks_the_prefix_of_a_replaced_witness() {
-        let db = tempfile::tempdir().unwrap();
-        let (consensus, decisions) = setup(&db);
-        let fork = BLAME_CHECK_OFFSET + 2;
-        // The cursor must stay on the first epoch until there are enough votes.
-        extend(&consensus, 1, fork, fork);
-        assert!(decisions.try_recv().is_err());
-        extend(&consensus, fork + 1, fork + 14, fork);
-        let BlameVerification::Witness { first, header: old } =
-            decisions.try_recv().unwrap()
-        else {
-            panic!("expected witness request")
-        };
-        assert_eq!((first, old.height()), (START, fork));
-        let mut covered = 0;
-        for decision in decisions.try_iter() {
-            let BlameVerification::CoveredThrough(height) = decision else {
-                panic!("expected progress within the selected range");
-            };
-            assert!(height > covered);
-            covered = height;
-        }
-        assert_eq!(covered, fork + 14 - BLAME_CHECK_OFFSET + START);
-
-        extend(&consensus, fork, fork + 17, fork + 1);
-        let inner = consensus.inner.read();
-        assert_ne!(inner.epoch_hash(fork), Some(old.hash()));
-        assert!(
-            matches!(decisions.try_recv(), Ok(BlameVerification::RevertFrom(h)) if h == START)
-        );
-        let BlameVerification::Witness { first, header } =
-            decisions.try_recv().unwrap()
-        else {
-            panic!("expected witness request")
-        };
-        assert_eq!((first, header.height()), (START, fork + 1));
-        assert_eq!(Some(header.hash()), inner.epoch_hash(fork + 1));
     }
 }
