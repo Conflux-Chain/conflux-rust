@@ -27,3 +27,4 @@ pub use error::Error;
 pub use handler::Handler;
 pub use provider::Provider;
 pub use query_service::QueryService;
+pub use throttling::token_bucket::TokenBucketConfig;

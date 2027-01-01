@@ -11,10 +11,15 @@ use std::{
     time::Instant,
 };
 
-use crate::message::MsgId;
+use crate::{
+    light_protocol::{message::msgid, LIGHT_PROTO_V2},
+    message::MsgId,
+};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf as DeriveMallocSizeOf;
-use network::{node_table::NodeId, service::ProtocolVersion};
+use network::{
+    node_table::NodeId, service::ProtocolVersion, NetworkContext, SessionId,
+};
 use rand::prelude::IndexedRandom;
 use smart_default::SmartDefault;
 use throttling::token_bucket::{ThrottledManager, TokenBucketManager};
@@ -38,8 +43,15 @@ pub struct LightPeerState {
     pub last_heartbeat: Instant,
 }
 
+#[derive(DeriveMallocSizeOf)]
+struct Peer<T> {
+    #[ignore_malloc_size_of = "shared with the transport session"]
+    session: SessionId,
+    state: Arc<RwLock<T>>,
+}
+
 #[derive(Default)]
-pub struct Peers<T: Default>(RwLock<HashMap<NodeId, Arc<RwLock<T>>>>);
+pub struct Peers<T: Default>(RwLock<HashMap<NodeId, Peer<T>>>);
 
 impl<T: Default + MallocSizeOf> MallocSizeOf for Peers<T> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
@@ -53,24 +65,52 @@ where T: Default
     pub fn new() -> Peers<T> { Self::default() }
 
     pub fn get(&self, peer: &NodeId) -> Option<Arc<RwLock<T>>> {
-        self.0.read().get(&peer).cloned()
+        self.0.read().get(peer).map(|p| p.state.clone())
     }
 
-    pub fn insert(&self, peer: NodeId) {
-        self.0
-            .write()
-            .entry(peer)
-            .or_insert(Arc::new(RwLock::new(T::default())));
+    pub fn connect(&self, io: &dyn NetworkContext, id: &NodeId, state: T) {
+        let Some(session) = io.session_id() else {
+            return;
+        };
+        self.insert_if_current(*id, session, state, || {
+            io.is_current_session(id)
+        });
     }
 
+    fn insert_if_current(
+        &self, id: NodeId, session: &SessionId, state: T,
+        is_current: impl FnOnce() -> bool,
+    ) {
+        let mut peers = self.0.write();
+        // A disconnect may have finished while the callback was preparing
+        // the peer. Later disconnects take this same lock.
+        if is_current() {
+            peers.insert(
+                id,
+                Peer {
+                    session: session.clone(),
+                    state: Arc::new(RwLock::new(state)),
+                },
+            );
+        }
+    }
+
+    pub fn disconnect(&self, id: &NodeId, session: Option<&SessionId>) {
+        let mut peers = self.0.write();
+        if peers.get(id).is_some_and(|p| Some(&p.session) == session) {
+            peers.remove(id);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn insert(&self, peer: NodeId) { self.insert_with(peer, |_| {}); }
+
+    #[cfg(test)]
     pub fn insert_with<F>(&self, peer: NodeId, f: F)
     where F: FnOnce(&mut T) {
-        let peer_lock = {
-            let mut peers = self.0.write();
-            let entry = peers.entry(peer);
-            entry.or_insert(Arc::new(RwLock::new(T::default()))).clone()
-        };
-        f(&mut peer_lock.write());
+        let mut state = T::default();
+        f(&mut state);
+        self.insert_if_current(peer, &SessionId::default(), state, || true);
     }
 
     pub fn is_empty(&self) -> bool { self.0.read().is_empty() }
@@ -79,15 +119,13 @@ where T: Default
         self.0.read().contains_key(&peer)
     }
 
-    pub fn remove(&self, peer: &NodeId) { self.0.write().remove(&peer); }
-
     pub fn all_peers_satisfying<F>(&self, mut predicate: F) -> Vec<NodeId>
     where F: FnMut(&mut T) -> bool {
         self.0
             .read()
             .iter()
-            .filter_map(|(id, state)| {
-                if predicate(&mut *state.write()) {
+            .filter_map(|(id, peer)| {
+                if predicate(&mut *peer.state.write()) {
                     Some(*id)
                 } else {
                     None
@@ -98,7 +136,7 @@ where T: Default
 
     pub fn fold<B, F>(&self, init: B, f: F) -> B
     where F: FnMut(B, &Arc<RwLock<T>>) -> B {
-        self.0.write().values().fold(init, f)
+        self.0.write().values().map(|p| &p.state).fold(init, f)
     }
 }
 
@@ -126,6 +164,12 @@ impl FullPeerFilter {
 
     pub fn select_all(self, peers: Arc<Peers<FullPeerState>>) -> Vec<NodeId> {
         peers.all_peers_satisfying(|peer| {
+            if self.msg_id == msgid::GET_STORAGE_ROOTS
+                && peer.protocol_version < LIGHT_PROTO_V2
+            {
+                return false;
+            }
+
             if peer.throttled_msgs.check_throttled(&self.msg_id) {
                 return false;
             }
@@ -134,4 +178,18 @@ impl FullPeerFilter {
             peer.best_epoch >= min_best_epoch
         })
     }
+}
+
+#[test]
+fn stale_callbacks_leave_the_current_session_alone() {
+    let peers = Peers::new();
+    let id = NodeId::default();
+    let old = SessionId::default();
+    let new = SessionId::default();
+    peers.insert_if_current(id, &new, 2, || true);
+    peers.insert_if_current(id, &old, 1, || false);
+    peers.disconnect(&id, Some(&old));
+    assert_eq!(*peers.get(&id).unwrap().read(), 2);
+    peers.disconnect(&id, Some(&new));
+    assert!(peers.is_empty());
 }

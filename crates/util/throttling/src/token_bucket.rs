@@ -22,7 +22,7 @@ pub enum ThrottleResult {
     AlreadyThrottled,
 }
 
-#[derive(DeriveMallocSizeOf)]
+#[derive(Clone, DeriveMallocSizeOf)]
 pub struct ThrottleTokens {
     max_tokens: u64,    // maximum tokens allowed in bucket
     cur_tokens: u64,    // current tokens in bucket
@@ -43,7 +43,7 @@ impl ThrottleTokens {
     }
 }
 
-#[derive(DeriveMallocSizeOf)]
+#[derive(Clone, DeriveMallocSizeOf)]
 pub struct TokenBucket {
     cpu_tokens: ThrottleTokens,
     message_size_tokens: ThrottleTokens,
@@ -231,7 +231,7 @@ impl FromStr for TokenBucket {
 
         if fields.len() != 5 {
             return Err(format!(
-                "invalid number of fields, expected = 9, actual = {}",
+                "invalid number of fields, expected = 5, actual = {}",
                 fields.len()
             ));
         }
@@ -244,6 +244,9 @@ impl FromStr for TokenBucket {
             nums.push(num);
         }
 
+        if nums[1] > nums[0] {
+            return Err("initial tokens exceed bucket capacity".into());
+        }
         // TODO: Correctly set the message token information.
         let mut bucket =
             TokenBucket::new(nums[0], nums[1], nums[2], nums[3], 1, 1, 1, 0);
@@ -275,6 +278,23 @@ impl TokenBucketManager {
     pub fn load(
         toml_file: &str, section: Option<&str>,
     ) -> Result<Self, String> {
+        Ok(TokenBucketConfig::load(toml_file, section, false)?.new_manager())
+    }
+}
+
+/// Parsed initial limits. Each peer starts with independent balances and
+/// clocks.
+#[derive(Default, DeriveMallocSizeOf)]
+pub struct TokenBucketConfig(Vec<(String, TokenBucket)>);
+
+impl TokenBucketConfig {
+    pub fn load_optional(file: &str, section: &str) -> Result<Self, String> {
+        Self::load(file, Some(section), true)
+    }
+
+    fn load(
+        toml_file: &str, section: Option<&str>, optional: bool,
+    ) -> Result<Self, String> {
         let content = read_to_string(toml_file)
             .map_err(|e| format!("failed to read toml file: {:?}", e))?;
         let toml_val = content
@@ -284,13 +304,13 @@ impl TokenBucketManager {
         let val = match section {
             Some(section) => match toml_val.get(section) {
                 Some(val) => val,
+                None if optional => return Ok(Self::default()),
                 None => return Err(format!("section [{}] not found", section)),
             },
             None => &toml_val,
         };
-        let table = val.as_table().expect("not table value");
-
-        let mut manager = TokenBucketManager::default();
+        let table = val.as_table().ok_or("expected a token bucket table")?;
+        let mut buckets = Vec::with_capacity(table.len());
 
         for (k, v) in table.iter() {
             let v = match v.as_str() {
@@ -303,10 +323,23 @@ impl TokenBucketManager {
                 }
             };
 
-            manager.register(k.into(), TokenBucket::from_str(v)?);
+            buckets.push((k.clone(), TokenBucket::from_str(v)?));
         }
+        Ok(Self(buckets))
+    }
 
-        Ok(manager)
+    pub fn new_manager(&self) -> TokenBucketManager {
+        let mut manager = TokenBucketManager::default();
+        for (name, bucket) in &self.0 {
+            manager.register(
+                name.clone(),
+                TokenBucket {
+                    last_update: Instant::now(),
+                    ..bucket.clone()
+                },
+            );
+        }
+        manager
     }
 }
 

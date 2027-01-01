@@ -209,7 +209,7 @@ where
                 Some(peer) => peer,
                 None => {
                     warn!("No peers available");
-                    waiting.extend(batch.to_owned().into_iter());
+                    waiting.extend(batch);
                     return;
                 }
             };
@@ -219,10 +219,9 @@ where
             match request(&peer, keys) {
                 Ok(None) => {}
                 Ok(Some(request_id)) => {
-                    let new_in_flight =
-                        batch.to_owned().into_iter().map(|item| {
-                            (item.key(), InFlightRequest::new(item, request_id))
-                        });
+                    let new_in_flight = batch.into_iter().map(|item| {
+                        (item.key(), InFlightRequest::new(item, request_id))
+                    });
 
                     in_flight.extend(new_in_flight);
                 }
@@ -232,7 +231,9 @@ where
                         batch, peer, e
                     );
 
-                    waiting.extend(batch.to_owned().into_iter());
+                    // Retry on the next sync tick, not in this loop.
+                    waiting.extend(batch);
+                    return;
                 }
             }
         }
@@ -315,4 +316,30 @@ where
             }
         }
     }
+}
+
+#[test]
+fn retry_storage_roots_on_a_compatible_peer() {
+    use super::KeyOrdered;
+    use crate::light_protocol::{
+        message::msgid, LIGHT_PROTO_V1, LIGHT_PROTO_V2,
+    };
+    let peers = Arc::new(Peers::<FullPeerState>::new());
+    let peer = NodeId::default();
+    peers.insert_with(peer, |p| p.protocol_version = LIGHT_PROTO_V1);
+    let sync = SyncManager::new(peers.clone(), msgid::GET_STORAGE_ROOTS);
+    sync.request_now(std::iter::once(KeyOrdered::new(42)), |_, _| panic!("v1"));
+
+    peers.insert_with(peer, |p| p.protocol_version = LIGHT_PROTO_V2);
+    let attempted = std::cell::Cell::new(false);
+    sync.sync(1, 1, |_, _| {
+        assert!(!attempted.replace(true));
+        Err("send failed".into())
+    });
+    assert!(attempted.get());
+    sync.sync(1, 1, |_, keys| {
+        assert_eq!(keys, [42]);
+        Ok(Some(7))
+    });
+    assert_eq!((sync.num_waiting(), sync.num_in_flight()), (0, 1));
 }

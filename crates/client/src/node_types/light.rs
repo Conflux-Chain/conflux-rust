@@ -19,8 +19,8 @@ use crate::{
 use blockgen::BlockGenerator;
 use cfx_tasks::TaskManager;
 use cfxcore::{
-    pow::PowComputer, ConsensusGraph, LightQueryService, NodeType,
-    TransactionPool,
+    light_protocol::TokenBucketConfig, pow::PowComputer, ConsensusGraph,
+    LightQueryService, NodeType, TransactionPool,
 };
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 
@@ -58,6 +58,17 @@ impl LightClient {
         Box<ClientComponents<BlockGenerator, LightClientExtraComponents>>,
         String,
     > {
+        let throttling = conf
+            .raw_conf
+            .throttling_conf
+            .as_deref()
+            .map(|file| {
+                TokenBucketConfig::load_optional(
+                    file,
+                    "light_protocol::unexpected_msgs",
+                )
+            })
+            .transpose()?;
         let (
             _machine,
             secret_store,
@@ -82,7 +93,7 @@ impl LightClient {
             consensus.clone(),
             sync_graph.clone(),
             network.clone(),
-            conf.raw_conf.throttling_conf.clone(),
+            throttling,
             notifications.clone(),
             conf.light_node_config(),
         ));
