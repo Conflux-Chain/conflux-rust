@@ -282,7 +282,7 @@ impl RoundState {
             self.new_round_sent = false;
             let votes =
                 std::mem::replace(&mut self.pending_votes, PendingVotes::new());
-            self.vote_sent = None;
+            self.clear_vote();
             let timeout = self.setup_timeout(sync_info.epoch());
             // The new round reason is QCReady in case both QC and TC are equal
             let new_round_reason =
@@ -328,6 +328,8 @@ impl RoundState {
     }
 
     pub fn vote_sent(&self) -> Option<Vote> { self.vote_sent.clone() }
+
+    pub fn clear_vote(&mut self) { self.vote_sent = None; }
 
     pub fn get_round_certificate(
         &self, verifier: &ValidatorVerifier,

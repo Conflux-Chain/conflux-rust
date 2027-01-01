@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs::File,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -34,13 +34,43 @@ pub struct OnDiskStorage {
 
 impl OnDiskStorage {
     pub fn new(file_path: PathBuf) -> Self {
-        if !file_path.exists() {
-            File::create(&file_path).expect("Unable to create storage");
+        // Never truncate an existing store, even if a metadata lookup fails.
+        if let Err(error) = File::create_new(&file_path) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                panic!("Unable to create storage: {}", error);
+            }
         }
-        Self { file_path }
+        Self::from_existing(file_path)
     }
 
+    /// Bind an existing path without creating it. Reads report missing files.
+    pub fn from_existing(file_path: PathBuf) -> Self { Self { file_path } }
+
     pub fn file_path(&self) -> &PathBuf { &self.file_path }
+
+    fn parent_dir(&self) -> &Path {
+        self.file_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    pub fn sync_parent(&self) -> Result<(), Error> {
+        #[cfg(unix)]
+        File::open(self.parent_dir())?.sync_all()?;
+        Ok(())
+    }
+
+    /// Re-establish durability after a previous write may have failed
+    /// between the rename and the directory sync.
+    pub fn sync_all(&self) -> Result<(), Error> {
+        File::options()
+            .read(true)
+            .write(cfg!(windows))
+            .open(&self.file_path)?
+            .sync_all()?;
+        self.sync_parent()
+    }
 
     fn read(&self) -> Result<HashMap<String, Value>, Error> {
         let mut file = File::open(&self.file_path)?;
@@ -54,21 +84,15 @@ impl OnDiskStorage {
 
     fn write(&self, data: &HashMap<String, Value>) -> Result<(), Error> {
         let contents = serde_json::to_vec(data)?;
-        let dir = self
-            .file_path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temp = tempfile::Builder::new().tempfile_in(dir)?;
+        let mut temp =
+            tempfile::Builder::new().tempfile_in(self.parent_dir())?;
         temp.write_all(&contents)?;
         // Flush the new signing state before replacing the previous file.
         temp.as_file().sync_all()?;
         temp.persist(&self.file_path)
             .map_err(|e| Error::from(e.error))?;
         // On Unix the rename itself needs a separate directory sync.
-        #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
-        Ok(())
+        self.sync_parent()
     }
 }
 

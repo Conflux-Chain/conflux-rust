@@ -145,7 +145,6 @@ pub struct RoundManager {
     )>,
     chain_id: ChainId,
 
-    is_voting: bool,
     election_control: Arc<AtomicBool>,
     consensus_private_key: Option<ConfigKey<ConsensusPrivateKey>>,
     vrf_private_key: Option<ConfigKey<ConsensusVRFPrivateKey>>,
@@ -164,7 +163,7 @@ impl RoundManager {
             SignedTransaction,
             oneshot::Sender<anyhow::Result<SubmissionStatus>>,
         )>,
-        chain_id: ChainId, is_voting: bool, election_control: Arc<AtomicBool>,
+        chain_id: ChainId, election_control: Arc<AtomicBool>,
         consensus_private_key: Option<ConfigKey<ConsensusPrivateKey>>,
         vrf_private_key: Option<ConfigKey<ConsensusVRFPrivateKey>>,
     ) -> Self {
@@ -174,7 +173,6 @@ impl RoundManager {
             round_state,
             proposer_election,
             proposal_generator,
-            is_voting,
             safety_rules,
             network,
             storage,
@@ -311,7 +309,7 @@ impl RoundManager {
             diem_debug!("Skip election for election_control");
             return Ok(());
         }
-        if !self.is_voting {
+        if !self.safety_rules.read().is_voting() {
             // This node does not participate in any signing or voting.
             return Ok(());
         }
@@ -704,27 +702,26 @@ impl RoundManager {
             return Ok(());
         }
 
-        let (use_last_vote, mut timeout_vote) =
-            match self.round_state.vote_sent() {
-                Some(vote) if vote.vote_data().proposed().round() == round => {
-                    (true, vote)
-                }
-                _ => {
-                    // Didn't vote in this round yet, generate a backup vote
-                    let nil_block = self
-                        .proposal_generator
-                        .as_ref()
-                        .expect("checked in is_validator")
-                        .generate_nil_block(round)?;
-                    diem_debug!(
-                        self.new_log(LogEvent::VoteNIL),
-                        "Planning to vote for a NIL block {}",
-                        nil_block
-                    );
-                    let nil_vote = self.execute_and_vote(nil_block).await?;
-                    (false, nil_vote)
-                }
-            };
+        // SafetyRules persists the vote before ConsensusDB and RoundState.
+        // A missing local copy does not mean we can vote for a NIL block.
+        let (use_last_vote, mut timeout_vote) = match self.current_vote()? {
+            Some(vote) => (true, vote),
+            None => {
+                // Didn't vote in this round yet, generate a backup vote
+                let nil_block = self
+                    .proposal_generator
+                    .as_ref()
+                    .expect("checked in is_validator")
+                    .generate_nil_block(round)?;
+                diem_debug!(
+                    self.new_log(LogEvent::VoteNIL),
+                    "Planning to vote for a NIL block {}",
+                    nil_block
+                );
+                let nil_vote = self.execute_and_vote(nil_block).await?;
+                (false, nil_vote)
+            }
+        };
 
         if !timeout_vote.is_timeout() {
             let timeout = timeout_vote.timeout();
@@ -888,11 +885,6 @@ impl RoundManager {
             self.round_state.vote_sent().is_none(),
             "[RoundManager] Already vote on this round {}",
             self.round_state.current_round()
-        );
-
-        ensure!(
-            !self.sync_only,
-            "[RoundManager] sync_only flag is set, stop voting"
         );
 
         let maybe_signed_vote_proposal =
@@ -1127,8 +1119,8 @@ impl RoundManager {
             .expect(
                 "Can not jump start a round_state from existing certificates.",
             );
-        if let Some(vote) = last_vote_sent {
-            self.round_state.record_vote(vote);
+        if let Err(error) = self.restore_vote(last_vote_sent) {
+            diem_warn!(error = ?error, "Cannot recover last vote at startup");
         }
         if let Err(e) = self.process_new_round_event(new_round_event).await {
             diem_error!(error = ?e, "[RoundManager] Error during start");
@@ -1146,9 +1138,48 @@ impl RoundManager {
     }
 
     fn is_validator(&self) -> bool {
-        let r = self.proposal_generator.is_some();
-        diem_debug!("Check validator: r={} is_voting={}", r, self.is_voting);
-        r && self.is_voting
+        !self.sync_only
+            && self.proposal_generator.is_some()
+            && self.safety_rules.read().is_voting()
+    }
+
+    fn current_vote(&self) -> Result<Option<Vote>> {
+        if let Some(vote) = self.round_state.vote_sent() {
+            return Ok(Some(vote));
+        }
+        let vote = self
+            .safety_rules
+            .write()
+            .recovered_vote(self.round_state.current_round())?;
+        if let Some(vote) = &vote {
+            self.block_store
+                .verify_genesis_parent(vote.vote_data().parent())?;
+        }
+        Ok(vote)
+    }
+
+    // Only signing history travels with the voter. ConsensusDB may be
+    // behind after a restart or belong to the previous local voter.
+    fn restore_vote(&mut self, last_vote_sent: Option<Vote>) -> Result<()> {
+        // Even a fully signed timeout belongs to the previous history.
+        self.round_state.clear_vote();
+        if !self.is_validator() {
+            return Ok(());
+        }
+        let round = self.round_state.current_round();
+        let vote = self.current_vote()?;
+        if last_vote_sent.as_ref().is_some_and(|local| {
+            local.vote_data().proposed().round() == round
+                && Some(local) != vote.as_ref()
+        }) {
+            diem_warn!(
+                "Ignoring ConsensusDB vote inconsistent with signing history"
+            );
+        }
+        if let Some(vote) = vote {
+            self.round_state.record_vote(vote);
+        }
+        Ok(())
     }
 
     /// Return true for blocks that we need to process
@@ -1277,22 +1308,11 @@ impl RoundManager {
     }
 
     pub fn start_voting(&mut self, initialize: bool) -> anyhow::Result<()> {
-        if !initialize {
-            self.safety_rules
-                .write()
-                .start_voting(initialize)
-                .map_err(anyhow::Error::from)?;
-        }
-        self.is_voting = true;
-        Ok(())
-    }
-
-    pub fn stop_voting(&mut self) -> anyhow::Result<()> {
         self.safety_rules
             .write()
-            .stop_voting()
-            .map_err(anyhow::Error::from)?;
-        self.is_voting = false;
-        Ok(())
+            .start_voting(initialize, &self.epoch_state)?;
+        self.restore_vote(None).inspect_err(|_| {
+            self.safety_rules.write().disable_voting();
+        })
     }
 }

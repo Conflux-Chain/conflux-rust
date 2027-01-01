@@ -14,3 +14,15 @@ fn on_disk() {
     let mut storage = OnDiskStorage::new(dir.path().join("storage.json"));
     suite::execute_all_storage_tests(&mut storage);
 }
+
+#[test]
+fn reopening_preserves_contents_and_recovery_never_creates_a_file() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("storage.json");
+    let missing = OnDiskStorage::from_existing(path.clone());
+    assert!(missing.sync_all().is_err());
+    assert!(!path.exists());
+    std::fs::write(&path, b"existing history").unwrap();
+    OnDiskStorage::new(path.clone()).sync_all().unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), b"existing history");
+}
