@@ -133,6 +133,22 @@ fn test_bad_execution_output(safety_rules: &Callback) {
 
     let a3_block = safety_rules.construct_and_sign_vote(&a3);
     assert!(a3_block.is_ok());
+
+    // A stale execution proof must leave the round available for a retry.
+    let a4 =
+        make_proposal_with_parent(round + 4, &a3, None, &signer, key.as_ref());
+    let stale = make_proposal_with_qc_and_proof(
+        round + 4,
+        test_utils::empty_proof(),
+        a4.block().quorum_cert().clone(),
+        &signer,
+        key.as_ref(),
+    );
+    assert!(matches!(
+        safety_rules.construct_and_sign_vote(&stale),
+        Err(Error::InvalidProposal(_))
+    ));
+    safety_rules.construct_and_sign_vote(&a4).unwrap();
 }
 
 fn test_commit_rule_consecutive_rounds(safety_rules: &Callback) {
@@ -471,10 +487,15 @@ fn test_voting(safety_rules: &Callback) {
         Err(Error::IncorrectLastVotedRound(5, 7))
     );
 
-    // return the last vote for the same round
-    assert_eq!(
+    // Only a matching retry may return the vote. A different proposal
+    // cannot replace it or prevent recovery of the original on timeout.
+    assert!(matches!(
         safety_rules.construct_and_sign_vote(&a4_prime),
-        Ok(vote.clone())
+        Err(Error::InvalidProposal(_))
+    ));
+    assert_eq!(
+        safety_rules.recovered_vote(round + 7),
+        Ok(Some(vote.clone()))
     );
     assert_eq!(safety_rules.construct_and_sign_vote(&a4), Ok(vote));
 

@@ -40,12 +40,13 @@ use log::error;
 use serde::Serialize;
 use std::cmp::Ordering;
 
-const SAFETY_STORAGE_SAVE_SUFFIX: &str = "json.save";
-
 /// @TODO consider a cache of verified QCs to cut down on verification costs
 pub struct SafetyRules {
     persistent_storage: PersistentSafetyStorage,
     export_consensus_key: bool,
+    // Voting may be enabled outside the committee (e.g. for elections).
+    // A disabled voter never retains a signer.
+    voting_enabled: bool,
     validator_signer: Option<ConfigurableValidatorSigner>,
     epoch_state: Option<EpochState>,
     vrf_private_key: Option<ConsensusVRFPrivateKey>,
@@ -72,6 +73,7 @@ impl SafetyRules {
             }
         }
         Self {
+            voting_enabled: !persistent_storage.handoff_pending(),
             persistent_storage,
             export_consensus_key,
             validator_signer: None,
@@ -249,7 +251,7 @@ impl SafetyRules {
     // logging and metrics
 
     fn guarded_consensus_state(&mut self) -> Result<ConsensusState, Error> {
-        let safety_data = self.persistent_storage.safety_data()?;
+        let safety_data = self.safety_data()?;
 
         diem_info!(SafetyLogSchema::new(LogEntry::State, LogEvent::Update)
             .author(self.persistent_storage.author()?)
@@ -257,19 +259,23 @@ impl SafetyRules {
             .last_voted_round(safety_data.last_voted_round)
             .preferred_round(safety_data.preferred_round));
 
-        Ok(ConsensusState::new(
-            self.persistent_storage.safety_data()?,
-            self.signer().is_ok(),
-        ))
+        Ok(ConsensusState::new(safety_data, self.signer().is_ok()))
     }
 
     fn guarded_initialize(
         &mut self, epoch_state: &EpochState,
     ) -> Result<(), Error> {
-        let current_epoch = self.persistent_storage.safety_data()?.epoch;
+        let author = self.persistent_storage.author()?;
+        let current_epoch = self.safety_data()?.epoch;
 
+        if current_epoch > epoch_state.epoch {
+            return Err(Error::IncorrectEpoch(
+                epoch_state.epoch,
+                current_epoch,
+            ));
+        }
         if current_epoch < epoch_state.epoch {
-            self.persistent_storage.set_safety_data(SafetyData::new(
+            self.set_safety_data(SafetyData::new(
                 epoch_state.epoch,
                 0,
                 0,
@@ -278,10 +284,13 @@ impl SafetyRules {
 
             diem_info!(SafetyLogSchema::new(LogEntry::Epoch, LogEvent::Update)
                 .epoch(epoch_state.epoch));
+        } else {
+            // A readable file may have been renamed but not yet synced.
+            // Advancing the epoch above already syncs the replacement.
+            self.persistent_storage.sync_all()?;
         }
         self.epoch_state = Some(epoch_state.clone());
 
-        let author = self.persistent_storage.author()?;
         let expected_key = epoch_state.verifier().get_public_key(&author);
         let initialize_result = match expected_key {
             None => {
@@ -366,17 +375,29 @@ impl SafetyRules {
 
         let vote_proposal = &maybe_signed_vote_proposal.vote_proposal;
         let proposed_block = vote_proposal.block();
-        let mut safety_data = self.persistent_storage.safety_data()?;
+        let mut safety_data = self.safety_data()?;
 
         self.verify_epoch(proposed_block.epoch(), &safety_data)?;
 
-        // if already voted on this round, send back the previous vote
-        // note: this needs to happen after verifying the epoch as we just check
-        // the round here
-        if let Some(vote) = safety_data.last_vote.clone() {
-            if vote.vote_data().proposed().round() == proposed_block.round() {
-                return Ok(vote);
+        // A retry must describe exactly the execution and commit we signed.
+        // Timeout recovery has no new proposal and uses recovered_vote
+        // directly.
+        if let Some(vote) =
+            self.verified_vote(&safety_data, proposed_block.round())?
+        {
+            let expected = Self::extension_check(vote_proposal)?;
+            if vote.vote_data() != &expected
+                || vote.ledger_info()
+                    != &Self::construct_ledger_info(
+                        proposed_block,
+                        vote.ledger_info().consensus_data_hash(),
+                    )?
+            {
+                return Err(Error::InvalidProposal(
+                    "Proposal differs from the signed vote".into(),
+                ));
             }
+            return Ok(vote.clone());
         }
 
         self.verify_qc(proposed_block.quorum_cert())?;
@@ -395,6 +416,9 @@ impl SafetyRules {
 
         // Construct and sign vote
         let vote_data = Self::extension_check(vote_proposal)?;
+        vote_data
+            .verify()
+            .map_err(|e| Error::InvalidProposal(e.to_string()))?;
         let author = self.signer()?.author();
         let ledger_info =
             Self::construct_ledger_info(proposed_block, vote_data.hash())?;
@@ -403,9 +427,43 @@ impl SafetyRules {
             Vote::new_with_signature(vote_data, author, ledger_info, signature);
 
         safety_data.last_vote = Some(vote.clone());
-        self.persistent_storage.set_safety_data(safety_data)?;
+        self.set_safety_data(safety_data)?;
 
         Ok(vote)
+    }
+
+    fn verified_vote<'a>(
+        &self, data: &'a SafetyData, round: Round,
+    ) -> Result<Option<&'a Vote>, Error> {
+        let Some(vote) = data
+            .last_vote
+            .as_ref()
+            .filter(|v| v.vote_data().proposed().round() == round)
+        else {
+            return Ok(None);
+        };
+        self.verify_epoch(vote.epoch(), data)?;
+        if vote.author() != self.signer()?.author()
+            || round > data.last_voted_round
+        {
+            return Err(Error::InvalidProposal(
+                "Vote inconsistent with signing history".into(),
+            ));
+        }
+        vote.verify(self.epoch_state()?.verifier())
+            .map_err(|e| Error::InvalidProposal(e.to_string()))?;
+        Ok(Some(vote))
+    }
+
+    /// Recover a local vote for a timeout, even if the node stopped before
+    /// writing the second copy to ConsensusDB or took over from another node.
+    pub fn recovered_vote(
+        &mut self, round: Round,
+    ) -> Result<Option<Vote>, Error> {
+        self.signer()?;
+        let data = self.safety_data()?;
+        self.verify_epoch(self.epoch_state()?.epoch, &data)?;
+        Ok(self.verified_vote(&data, round)?.cloned())
     }
 
     fn guarded_sign_proposal(
@@ -414,7 +472,7 @@ impl SafetyRules {
         self.signer()?;
         self.verify_author(block_data.author())?;
 
-        let mut safety_data = self.persistent_storage.safety_data()?;
+        let mut safety_data = self.safety_data()?;
         self.verify_epoch(block_data.epoch(), &safety_data)?;
 
         if block_data.round() <= safety_data.last_voted_round {
@@ -442,7 +500,7 @@ impl SafetyRules {
         // Reserve the round before signing, even if the preferred round did
         // not advance. Voting in this round must remain possible.
         safety_data.last_proposed_round = block_data.round();
-        self.persistent_storage.set_safety_data(safety_data)?;
+        self.set_safety_data(safety_data)?;
 
         let signature = self.sign(&block_data)?;
         Ok(Block::new_proposal_from_block_data_and_signature(
@@ -455,7 +513,7 @@ impl SafetyRules {
     ) -> Result<ConsensusSignature, Error> {
         self.signer()?;
 
-        let mut safety_data = self.persistent_storage.safety_data()?;
+        let mut safety_data = self.safety_data()?;
         self.verify_epoch(timeout.epoch(), &safety_data)?;
 
         if timeout.round() <= safety_data.preferred_round {
@@ -475,27 +533,66 @@ impl SafetyRules {
                 timeout.round(),
                 &mut safety_data,
             )?;
-            self.persistent_storage.set_safety_data(safety_data)?;
+            self.set_safety_data(safety_data)?;
         }
 
         let signature = self.sign(timeout)?;
         Ok(signature)
     }
 
-    pub fn start_voting(&mut self, initialize: bool) -> Result<(), Error> {
-        if initialize {
-            // If the node starts voting with its local safety data,
-            // `SafetyRule` just remains the same.
-            Ok(())
+    pub fn is_voting(&self) -> bool { self.voting_enabled }
+
+    pub fn disable_voting(&mut self) {
+        self.voting_enabled = false;
+        self.validator_signer = None;
+    }
+
+    fn safety_data(&mut self) -> Result<SafetyData, Error> {
+        self.persistent_storage
+            .safety_data()
+            .inspect_err(|_| self.disable_voting())
+    }
+
+    fn set_safety_data(&mut self, data: SafetyData) -> Result<(), Error> {
+        self.persistent_storage
+            .set_safety_data(data)
+            .inspect_err(|_| self.disable_voting())
+    }
+
+    pub fn start_voting(
+        &mut self, initialize: bool, epoch: &EpochState,
+    ) -> Result<(), Error> {
+        let previous = if initialize {
+            if self.persistent_storage.handoff_pending() {
+                return Err(Error::InternalError(
+                    "Restore the saved voting state before starting".into(),
+                ));
+            }
+            self.persistent_storage.invalidate_cache();
+            None
         } else {
-            self.persistent_storage
-                .replace_with_suffix(SAFETY_STORAGE_SAVE_SUFFIX)
+            if self.is_voting() {
+                return Err(Error::InternalError(
+                    "Cannot replace active voting history".into(),
+                ));
+            }
+            Some(self.persistent_storage.begin_restore()?)
+        };
+        let initialized = self.guarded_initialize(epoch);
+        match previous {
+            Some(current) => {
+                self.persistent_storage.finish_restore(current, initialized)
+            }
+            None => initialized,
         }
+        .inspect_err(|_| self.disable_voting())?;
+        self.voting_enabled = true;
+        Ok(())
     }
 
     pub fn stop_voting(&mut self) -> Result<(), Error> {
-        self.persistent_storage
-            .save_to_suffix(SAFETY_STORAGE_SAVE_SUFFIX)
+        self.disable_voting();
+        self.persistent_storage.save_for_handoff()
     }
 
     pub fn consensus_state(&mut self) -> Result<ConsensusState, Error> {
@@ -506,8 +603,13 @@ impl SafetyRules {
     pub fn initialize(
         &mut self, epoch_state: &EpochState,
     ) -> Result<(), Error> {
+        // Epoch changes must not recreate signing history during a handoff.
+        if !self.is_voting() {
+            return Ok(());
+        }
         let cb = || self.guarded_initialize(epoch_state);
         run_and_log(cb, |log| log, LogEntry::Initialize)
+            .inspect_err(|_| self.disable_voting())
     }
 
     pub fn construct_and_sign_vote(

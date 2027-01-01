@@ -21,7 +21,9 @@ use consensus_types::{
 };
 use diem_crypto::HashValue;
 use diem_logger::prelude::*;
-use diem_types::ledger_info::LedgerInfoWithSignatures;
+use diem_types::{
+    block_info::BlockInfo, ledger_info::LedgerInfoWithSignatures,
+};
 use executor_types::{Error, StateComputeResult};
 use parking_lot::RwLock;
 use pow_types::PowInterface;
@@ -220,6 +222,19 @@ impl BlockStore {
         Ok(())
     }
 
+    /// An unsigned round-zero QC can only certify the local epoch genesis.
+    /// Use the same full BlockInfo comparison as insert_single_quorum_cert,
+    /// including after timeouts when the child round may be greater than one.
+    pub(crate) fn verify_genesis_parent(
+        &self, parent: &BlockInfo,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            parent.round() != 0 || *parent == self.root().block_info(),
+            "Round-zero parent does not match the local epoch genesis"
+        );
+        Ok(())
+    }
+
     /// Execute and insert a block if it passes all validation tests.
     /// Returns the Arc to the block kept in the block store after persisting it
     /// to storage
@@ -235,6 +250,12 @@ impl BlockStore {
         &self, block: Block, catch_up_mode: bool, force_compute: bool,
     ) -> anyhow::Result<Arc<ExecutedBlock>> {
         diem_debug!("execute_and_insert_block: block={:?}", block.id());
+        // Check live proposals (including NIL) before using a cached block.
+        // Catch-up inserts the parent QC separately; a restart also replays
+        // blocks persisted by older clients.
+        if !catch_up_mode {
+            self.verify_genesis_parent(block.quorum_cert().certified_block())?;
+        }
         if !force_compute {
             if let Some(existing_block) = self.get_block(block.id()) {
                 return Ok(existing_block);
@@ -449,4 +470,61 @@ impl BlockStore {
         self.insert_single_quorum_cert(block.quorum_cert().clone())?;
         self.execute_and_insert_block(block, false, false)
     }
+}
+
+#[test]
+fn round_zero_parent_must_match_the_local_genesis() -> anyhow::Result<()> {
+    use crate::pos::consensus::{
+        persistent_liveness_storage::StorageWriteProxy,
+        state_computer::ExecutionProxy,
+        util::mock_time_service::SimulatedTimeService,
+    };
+    use cached_pos_ledger_db::CachedPosLedgerDB;
+    use diem_config::config::NodeConfig;
+    use diem_types::term_state::pos_state_config::{
+        PosStateConfig, POS_STATE_CONFIG,
+    };
+    use executor::{db_bootstrapper::maybe_bootstrap, Executor};
+    use pos_ledger_db::PosLedgerDB;
+    use storage_interface::DbReaderWriter;
+
+    POS_STATE_CONFIG.get_or_init(PosStateConfig::default);
+    let dir = tempfile::tempdir()?;
+    let db = DbReaderWriter::new(PosLedgerDB::open(
+        &dir,
+        false,
+        Default::default(),
+    )?);
+    maybe_bootstrap(&db, Some(Default::default()), vec![], vec![], vec![])?;
+    let mut config = NodeConfig::default();
+    config.set_data_dir(dir.path().to_owned());
+    let storage = Arc::new(StorageWriteProxy::new(&config, db.reader.clone()));
+    let pow = Arc::new(pow_types::FakePowHandler {});
+    let executor = Executor::new(
+        Arc::new(CachedPosLedgerDB::new(db)),
+        pow.clone(),
+        storage.consensus_db(),
+    );
+    let store = BlockStore::new(
+        storage.clone(),
+        storage.start(),
+        Arc::new(ExecutionProxy::new(
+            Box::new(executor),
+            futures::channel::mpsc::channel(1).0,
+            0,
+        )),
+        0,
+        Arc::new(SimulatedTimeService::new()),
+        pow,
+    );
+    let genesis = store.highest_quorum_cert();
+    store.verify_genesis_parent(genesis.certified_block())?;
+    let parent = store.root().block().gen_block_info(
+        Default::default(),
+        genesis.certified_block().version() + 1,
+        None,
+        None,
+    );
+    assert!(store.verify_genesis_parent(&parent).is_err());
+    Ok(())
 }

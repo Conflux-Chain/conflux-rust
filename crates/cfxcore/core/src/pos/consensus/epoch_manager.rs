@@ -97,7 +97,6 @@ pub struct EpochManager {
         SignedTransaction,
         oneshot::Sender<anyhow::Result<SubmissionStatus>>,
     )>,
-    is_voting: bool,
 }
 
 impl EpochManager {
@@ -134,13 +133,16 @@ impl EpochManager {
         } = chain_params;
         let consensus_private_key = ConfigKey::new(consensus_private_key);
         let vrf_private_key = ConfigKey::new(vrf_private_key);
-        let safety_rules = safety_rules::create_safety_rules(
+        let mut safety_rules = safety_rules::create_safety_rules(
             sr_config,
             author,
             consensus_private_key.private_key(),
             Some(vrf_private_key.private_key()),
             /* export_consensus_key */ true,
         );
+        if !started_as_voter {
+            safety_rules.disable_voting();
+        }
         diem_debug!("EpochManager.author={:?}", author);
         Self {
             author,
@@ -163,7 +165,6 @@ impl EpochManager {
             pow_handler,
             election_control: Arc::new(AtomicBool::new(true)),
             tx_sender,
-            is_voting: started_as_voter,
         }
     }
 
@@ -431,7 +432,6 @@ impl EpochManager {
             self.config.sync_only,
             self.tx_sender.clone(),
             self.chain_id,
-            self.is_voting,
             self.election_control.clone(),
             Some(self.consensus_private_key.clone()),
             Some(self.vrf_private_key.clone()),
@@ -707,15 +707,19 @@ impl EpochManager {
                 tx.send(chosen).map_err(|e| anyhow!("send: err={:?}", e))
             }
             TestCommand::StartVoting((initialize, tx)) => {
-                let r = self.start_voting(initialize).await;
+                let r = self.processor_mut().start_voting(initialize);
                 tx.send(r).map_err(|e| anyhow!("send: err={:?}", e))
             }
             TestCommand::StopVoting(tx) => {
-                let r = self.stop_voting().await;
+                let r = self
+                    .safety_rules
+                    .write()
+                    .stop_voting()
+                    .map_err(anyhow::Error::from);
                 tx.send(r).map_err(|e| anyhow!("send: err={:?}", e))
             }
             TestCommand::GetVotingStatus(tx) => {
-                let r = self.voting_status().await;
+                let r = self.safety_rules.read().is_voting();
                 tx.send(r).map_err(|e| anyhow!("send: err={:?}", e))
             }
         }
@@ -749,18 +753,4 @@ impl EpochManager {
             .force_sign_pivot_decision(pivot_decision)
             .await
     }
-
-    async fn start_voting(&mut self, initialize: bool) -> anyhow::Result<()> {
-        self.processor_mut().start_voting(initialize)?;
-        self.is_voting = true;
-        Ok(())
-    }
-
-    async fn stop_voting(&mut self) -> anyhow::Result<()> {
-        self.processor_mut().stop_voting()?;
-        self.is_voting = false;
-        Ok(())
-    }
-
-    async fn voting_status(&self) -> bool { self.is_voting }
 }

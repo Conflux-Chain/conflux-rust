@@ -1342,13 +1342,13 @@ pub enum RpcLocalPosCommand {
     /// Stop sending PoS election transactions.
     #[command(name = "stop_election")]
     StopElection(RpcLocalPosStopElectionArgs),
-    /// Start PoS voting.
+    /// Resume PoS voting from the saved handoff file.
     #[command(name = "start_voting")]
     StartVoting(RpcLocalPosStartVotingArgs),
-    /// Stop PoS voting.
+    /// Stop PoS voting and export signing history to the .save file.
     #[command(name = "stop_voting")]
     StopVoting(RpcLocalPosStopVotingArgs),
-    /// Show if the node is voting.
+    /// Show whether PoS voting is enabled on this node.
     #[command(name = "voting_status")]
     VotingStatus(RpcLocalPosVotingStatusArgs),
 }
@@ -1403,8 +1403,8 @@ pub struct RpcLocalPosStartVotingArgs {
         value_delimiter = ','
     )]
     pub rpc_args: Vec<String>,
-    /// set this means the node uses its local safety data instead of a saved
-    /// data file from another primary node
+    /// Use the active local signing history. Only valid when no handoff
+    /// is pending. Omit this flag after stop_voting.
     #[arg(long)]
     pub initialize: bool,
 }
