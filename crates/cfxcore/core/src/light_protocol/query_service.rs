@@ -485,6 +485,7 @@ impl QueryService {
             epoch, contract, user
         );
 
+        let revision = self.current_revision();
         let epoch = self.get_height_from_epoch_number(epoch)?;
 
         // check if sponsorship is enabled for all users
@@ -519,15 +520,11 @@ impl QueryService {
         let (all_sponsored, user_sponsored) =
             future::join(all_sponsored, user_sponsored).await;
 
-        if matches!(all_sponsored?, Some(n) if !n.value.is_zero()) {
-            return Ok(true);
-        }
+        let sponsored = matches!(all_sponsored?, Some(n) if !n.value.is_zero())
+            || matches!(user_sponsored?, Some(n) if !n.value.is_zero());
 
-        if matches!(user_sponsored?, Some(n) if !n.value.is_zero()) {
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.check_revision(revision, epoch)?;
+        Ok(sponsored)
     }
 
     pub async fn get_storage_root(
@@ -573,6 +570,7 @@ impl QueryService {
     ) -> Result<[U256; 3], LightError> {
         debug!("get_PoSEconomics epoch={:?}", epoch);
 
+        let revision = self.current_revision();
         let epoch = self.get_height_from_epoch_number(epoch)?;
 
         let key1 = global_params::TotalPosStaking::STORAGE_KEY.to_key_bytes();
@@ -586,6 +584,7 @@ impl QueryService {
             self.retrieve_state_entry::<U256>(epoch, key2),
             self.retrieve_state_entry::<U256>(epoch, key3)
         )?;
+        self.check_revision(revision, epoch)?;
         Ok([
             total_pos_staking.0.unwrap_or_default(),
             total_pos_staking.1.unwrap_or_default(),
@@ -920,7 +919,11 @@ impl QueryService {
         }
     }
 
-    fn check_revision(
+    pub fn current_revision(&self) -> u64 {
+        self.handler.witnesses.decisions.revision()
+    }
+
+    pub fn check_revision(
         &self, revision: u64, epoch: u64,
     ) -> Result<(), LightError> {
         let height = epoch.saturating_add(DEFERRED_STATE_EPOCH_COUNT);
@@ -1066,3 +1069,6 @@ impl QueryService {
         self.network.get_network_type()
     }
 }
+
+#[cfg(test)]
+mod tests;

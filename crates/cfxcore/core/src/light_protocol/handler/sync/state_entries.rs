@@ -123,14 +123,15 @@ impl StateEntries {
     pub fn validate_and_store(
         &self, key: StateKey, entry: Option<Vec<u8>>, proof: StateEntryProof,
     ) -> Result<()> {
-        self.verified
-            .validate_and_store(key.clone(), key.epoch, || {
+        self.verified.validate_and_store(
+            key.clone(),
+            key.epoch,
+            || {
                 self.validate_state_entry(key.epoch, &key.key, &entry, proof)?;
                 Ok(entry)
-            })?;
-        self.sync_manager.remove_in_flight(&key);
-
-        Ok(())
+            },
+            || self.sync_manager.remove_in_flight(&key),
+        )
     }
 
     #[inline]
@@ -186,28 +187,31 @@ impl StateEntries {
         // validate state root
         let state_root = proof.state_root;
 
+        let map_root_err = |reason| {
+            move |e| match e {
+                Error::WitnessUnavailable { .. } => e,
+                e => Error::InvalidStateProof {
+                    epoch,
+                    key: key.clone(),
+                    value: value.clone(),
+                    reason,
+                    source: Some(Box::new(e)),
+                },
+            }
+        };
+
         self.state_roots
             .validate_state_root(epoch, &state_root)
-            .map_err(|e| Error::InvalidStateProof {
-                epoch,
-                key: key.clone(),
-                value: value.clone(),
-                reason: "Validation of current state root failed",
-                source: Some(Box::new(e)),
-            })?;
+            .map_err(map_root_err("Validation of current state root failed"))?;
 
         // validate previous state root
         let maybe_prev_root = proof.prev_snapshot_state_root;
 
         self.state_roots
             .validate_prev_snapshot_state_root(epoch, &maybe_prev_root)
-            .map_err(|e| Error::InvalidStateProof {
-                epoch,
-                key: key.clone(),
-                value: value.clone(),
-                reason: "Validation of previous state root failed",
-                source: Some(Box::new(e)),
-            })?;
+            .map_err(map_root_err(
+                "Validation of previous state root failed",
+            ))?;
 
         // construct padding
         let maybe_intermediate_padding = maybe_prev_root.map(|root| {

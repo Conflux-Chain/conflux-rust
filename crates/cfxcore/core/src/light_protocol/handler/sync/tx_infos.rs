@@ -134,11 +134,12 @@ impl TxInfos {
     #[inline]
     fn validate_and_store(&self, info: TxInfo) -> Result<()> {
         let hash = info.tx.hash();
-        self.verified.validate_and_store(hash, info.epoch, || {
-            self.validate_tx_info(info)
-        })?;
-        self.sync_manager.remove_in_flight(&hash);
-        Ok(())
+        self.verified.validate_and_store(
+            hash,
+            info.epoch,
+            || self.validate_tx_info(info),
+            || self.sync_manager.remove_in_flight(&hash),
+        )
     }
 
     fn validate_tx_info(&self, info: TxInfo) -> Result<TxInfoValidated> {

@@ -121,12 +121,15 @@ impl Receipts {
     pub fn validate_and_store(
         &self, epoch: u64, receipts: Vec<BlockReceipts>,
     ) -> Result<()> {
-        self.verified.validate_and_store(epoch, epoch, || {
-            self.validate_receipts(epoch, &receipts)?;
-            Ok(receipts)
-        })?;
-        self.sync_manager.remove_in_flight(&epoch);
-        Ok(())
+        self.verified.validate_and_store(
+            epoch,
+            epoch,
+            || {
+                self.validate_receipts(epoch, &receipts)?;
+                Ok(receipts)
+            },
+            || self.sync_manager.remove_in_flight(&epoch),
+        )
     }
 
     #[inline]

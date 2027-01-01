@@ -123,16 +123,21 @@ impl<K, V, E> Future for FutureItem<K, V, E>
 where
     K: Clone + Eq + Hash + Ord,
     V: Clone,
-    E: Clone,
+    E: Clone + From<Error>,
 {
     type Output = Result<V, E>;
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context) -> Poll<Self::Output> {
-        self.verified
-            .write()
-            .entry(self.key.clone())
-            .or_insert(PendingItem::pending())
-            .poll(ctx)
+        // Callers insert or verify an entry before creating `FutureItem`.
+        // Never resurrect an expired entry into an orphan `Pending` slot
+        // without a matching in-flight request.
+        match self.verified.write().get_mut(&self.key) {
+            Some(item) => item.poll(ctx),
+            None => Poll::Ready(Err(Error::InternalError(
+                "Cached light query expired".into(),
+            )
+            .into())),
+        }
     }
 }
 
@@ -211,6 +216,7 @@ impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
 
     pub fn validate_and_store(
         &self, key: K, epoch: u64, verify: impl FnOnce() -> Result<V, Error>,
+        on_store: impl FnOnce(),
     ) -> Result<(), Error> {
         let height = epoch.saturating_add(DEFERRED_STATE_EPOCH_COUNT);
         let revision = self.decisions.revision();
@@ -226,6 +232,10 @@ impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
         };
         match result {
             Ok(value) => {
+                // Retire the in-flight request before exposing `Ready` so a
+                // racing rewind + re-request cannot observe `Ready` while the
+                // old flight still suppresses sending a replacement.
+                on_store();
                 entry.set(Verified {
                     revision,
                     height,
@@ -250,7 +260,11 @@ impl<K: Clone + Eq + Hash + Ord, V: Clone> WitnessCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::{FutureItem, PendingItem, WitnessCache};
-    use crate::{channel::BlameVerification, Notifications};
+    use crate::{
+        channel::BlameVerification,
+        light_protocol::error::{ClonableError, Error},
+        Notifications,
+    };
     use futures::{future::join3, FutureExt};
     use lru_time_cache::LruCache;
     use parking_lot::RwLock;
@@ -259,22 +273,53 @@ mod tests {
 
     #[test]
     fn cached_answers_do_not_cross_a_rewind() {
+        use super::super::{KeyOrdered, SyncManager};
+        use crate::light_protocol::{common::Peers, message::msgid};
+        use network::node_table::NodeId;
+
         let decisions =
             Notifications::init().blame_verification_results.clone();
         let cache = WitnessCache::new(decisions.clone());
-        cache.validate_and_store(7u64, 7, || Ok(45u64)).unwrap();
+        let peers = Arc::new(Peers::new());
+        peers.insert(NodeId::default());
+        let requests = SyncManager::new(peers, msgid::GET_BLOOMS);
+        let enqueue =
+            || requests.insert_waiting(std::iter::once(KeyOrdered::new(7u64)));
+        let complete = |id, value| {
+            requests.sync(1, 1, |_, keys| {
+                assert_eq!(keys, [7]);
+                Ok(Some(id))
+            });
+            assert_eq!(requests.request_id(&7), Some(id));
+            cache
+                .validate_and_store(
+                    7,
+                    7,
+                    || Ok(value),
+                    || {
+                        // No reader can observe Ready while the old request is
+                        // in flight.
+                        assert!(cache.entries.try_read().is_none());
+                        requests.remove_in_flight(&7);
+                    },
+                )
+                .unwrap();
+            assert_eq!(requests.request_id(&7), None);
+        };
+
+        let original = cache.request(7, &enqueue);
+        complete(10, 45);
+        assert_eq!(original.now_or_never().unwrap().unwrap(), 45);
         let read = cache.request(7, &|| panic!("expected cached value"));
         decisions.send(BlameVerification::RevertFrom(7));
         decisions.rewind_applied();
         assert!(read.now_or_never().unwrap().is_err());
         assert_eq!(cache.get(&7), None);
 
-        let requests = std::cell::Cell::new(0);
-        let send = || requests.set(requests.get() + 1);
-        let first = cache.request(7, &send);
-        let second = cache.request(7, &send);
-        assert_eq!(requests.get(), 1);
-        cache.validate_and_store(7, 7, || Ok(52)).unwrap();
+        let first = cache.request(7, &enqueue);
+        let second = cache.request(7, &|| panic!("duplicate request"));
+        assert_eq!(requests.num_waiting(), 1);
+        complete(11, 52);
         for answer in [first, second] {
             assert_eq!(answer.now_or_never().unwrap().unwrap(), 52);
         }
@@ -287,16 +332,26 @@ mod tests {
             Notifications::init().blame_verification_results.clone();
         let cache = WitnessCache::new(decisions.clone());
         let read = cache.request(7u64, &|| {});
-        let result = cache.validate_and_store(7, 7, || {
-            decisions.send(BlameVerification::RevertFrom(7));
-            decisions.rewind_applied();
-            Ok(45u64)
-        });
+        let retired = std::cell::Cell::new(false);
+        let result = cache.validate_and_store(
+            7,
+            7,
+            || {
+                decisions.send(BlameVerification::RevertFrom(7));
+                decisions.rewind_applied();
+                Ok(45u64)
+            },
+            || retired.set(true),
+        );
         assert!(result.is_err());
+        assert!(!retired.get());
         assert!(read.now_or_never().unwrap().is_err());
         assert_eq!(cache.get(&7), None);
         let retry = cache.request(7, &|| {});
-        cache.validate_and_store(7, 7, || Ok(52)).unwrap();
+        cache
+            .validate_and_store(7, 7, || Ok(52), || retired.set(true))
+            .unwrap();
+        assert!(retired.get());
         assert_eq!(retry.now_or_never().unwrap().unwrap(), 52);
     }
 
@@ -312,10 +367,15 @@ mod tests {
         let cache = WitnessCache::new(decisions.clone());
         let pending = cache.request(42u64, &|| {});
         cache
-            .validate_and_store(42, 7, || {
-                rewind(height + 1);
-                Ok(55u64)
-            })
+            .validate_and_store(
+                42,
+                7,
+                || {
+                    rewind(height + 1);
+                    Ok(55u64)
+                },
+                || {},
+            )
             .unwrap();
         assert_eq!(pending.now_or_never().unwrap().unwrap(), 55);
         rewind(height + 2);
@@ -328,13 +388,34 @@ mod tests {
     }
 
     #[test]
+    fn evicted_cache_hit_does_not_block_retry() {
+        let cache = WitnessCache::new(
+            Notifications::init().blame_verification_results.clone(),
+        );
+        cache.validate_and_store(7u64, 7, || Ok(45), || {}).unwrap();
+        let read = cache.request(7, &|| panic!("expected cached value"));
+
+        // Model expiry between request and poll without waiting for the TTL.
+        cache.entries.write().remove(&7);
+        assert!(read.now_or_never().unwrap().is_err());
+        assert_eq!(cache.len(), 0);
+
+        let sent = std::cell::Cell::new(false);
+        let retry = cache.request(7, &|| sent.set(true));
+        assert!(sent.get());
+        cache.validate_and_store(7, 7, || Ok(52), || {}).unwrap();
+        assert_eq!(retry.now_or_never().unwrap().unwrap(), 52);
+    }
+
+    #[test]
     fn test_set() {
         const KEY: u64 = 1;
         const VALUE: u64 = 2;
-        const ERROR: u64 = 3;
 
-        let cache = LruCache::<u64, PendingItem<u64, u64>>::with_capacity(1);
+        let cache =
+            LruCache::<u64, PendingItem<u64, ClonableError>>::with_capacity(1);
         let verified = Arc::new(RwLock::new(cache));
+        let err = ClonableError::from(Error::InternalError("test".into()));
 
         let runtime = Runtime::new().expect("Unable to create a runtime");
 
@@ -343,11 +424,11 @@ mod tests {
             .write()
             .entry(KEY)
             .or_insert(PendingItem::pending())
-            .set_error(ERROR);
+            .set_error(err.clone());
 
         // caller should get the error
         let res = runtime.block_on(FutureItem::new(KEY, verified.clone()));
-        assert_eq!(res, Err(ERROR));
+        assert!(res.is_err());
 
         // set value
         verified
@@ -358,18 +439,18 @@ mod tests {
 
         // caller should get the value
         let res = runtime.block_on(FutureItem::new(KEY, verified.clone()));
-        assert_eq!(res, Ok(VALUE));
+        assert_eq!(res.unwrap(), VALUE);
 
         // set error again
         verified
             .write()
             .entry(KEY)
             .or_insert(PendingItem::pending())
-            .set_error(ERROR);
+            .set_error(err);
 
         // result is not overwritten by error
         let res = runtime.block_on(FutureItem::new(KEY, verified.clone()));
-        assert_eq!(res, Ok(VALUE));
+        assert_eq!(res.unwrap(), VALUE);
     }
 
     #[test]
@@ -378,8 +459,10 @@ mod tests {
         const VALUE: u64 = 2;
         const DELAY: u64 = 10;
 
-        let cache = LruCache::<u64, PendingItem<u64, ()>>::with_capacity(1);
+        let cache =
+            LruCache::<u64, PendingItem<u64, ClonableError>>::with_capacity(1);
         let verified = Arc::new(RwLock::new(cache));
+        verified.write().insert(KEY, PendingItem::pending());
 
         // we will simulate 3 concurrent accesses to the same item
         let item1 = FutureItem::new(KEY, verified.clone());
@@ -411,8 +494,8 @@ mod tests {
         let runtime = Runtime::new().expect("Unable to create a runtime");
         let (res1, (res2, res3), _) = runtime.block_on(join3(fut1, fut2, fut3));
 
-        assert_eq!(res1, Ok(VALUE));
-        assert_eq!(res2, Ok(VALUE));
-        assert_eq!(res3, Ok(VALUE));
+        assert_eq!(res1.unwrap(), VALUE);
+        assert_eq!(res2.unwrap(), VALUE);
+        assert_eq!(res3.unwrap(), VALUE);
     }
 }
