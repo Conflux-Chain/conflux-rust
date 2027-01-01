@@ -237,10 +237,6 @@ pub fn handle(
 
         // network errors
         Error::Network(kind) => match kind {
-            network::Error::SendUnsupportedMessage{..} => {
-                unreachable!("This is a bug in protocol version maintenance. {:?}", kind);
-            }
-
             network::Error::MessageDeprecated{..} => {
                 op = Some(UpdateNodeOperation::Failure);
                 error!(
@@ -250,7 +246,8 @@ pub fn handle(
                 );
             }
 
-            network::Error::AddressParse
+            network::Error::SendUnsupportedMessage{..}
+            | network::Error::AddressParse
             | network::Error::AddressResolve(_)
             | network::Error::Auth
             | network::Error::BadAddr

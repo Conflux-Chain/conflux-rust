@@ -10,7 +10,7 @@ use crate::{
         handler::sync::TxInfoValidated,
         message::msgid,
         Error as LightError, Handler as LightHandler, LightNodeConfiguration,
-        LIGHT_PROTOCOL_ID, LIGHT_PROTOCOL_VERSION,
+        TokenBucketConfig, LIGHT_PROTOCOL_ID, LIGHT_PROTOCOL_VERSION,
     },
     sync::SynchronizationGraph,
     Notifications,
@@ -88,13 +88,13 @@ pub struct QueryService {
 impl QueryService {
     pub fn new(
         consensus: SharedConsensusGraph, graph: Arc<SynchronizationGraph>,
-        network: Arc<NetworkService>, throttling_config_file: Option<String>,
+        network: Arc<NetworkService>, throttling: Option<TokenBucketConfig>,
         notifications: Arc<Notifications>, config: LightNodeConfiguration,
     ) -> Self {
         let handler = Arc::new(LightHandler::new(
             consensus.clone(),
             graph,
-            throttling_config_file,
+            throttling,
             notifications,
             config,
         ));

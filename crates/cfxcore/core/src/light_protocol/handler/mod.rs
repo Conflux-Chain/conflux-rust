@@ -8,7 +8,9 @@ use crate::{
     block_data_manager::BlockDataManager,
     consensus::SharedConsensusGraph,
     light_protocol::{
-        common::{validate_chain_id, FullPeerState, Peers},
+        common::{
+            decode_light_message, validate_chain_id, FullPeerState, Peers,
+        },
         error::*,
         handle_error,
         message::{
@@ -54,7 +56,7 @@ use sync::{
     BlockTxs, Blooms, Epochs, HashSource, Headers, Receipts, StateEntries,
     StateRoots, StorageRoots, TxInfos, Txs, Witnesses,
 };
-use throttling::token_bucket::TokenBucketManager;
+use throttling::token_bucket::TokenBucketConfig;
 
 type TimerToken = usize;
 
@@ -112,8 +114,8 @@ pub struct Handler {
     // tx info sync manager
     pub tx_infos: TxInfos,
 
-    // path to unexpected messages config file
-    throttling_config_file: Option<String>,
+    // Initial limits for unexpected messages from each peer.
+    throttling: TokenBucketConfig,
 
     // witness sync manager
     pub witnesses: Arc<Witnesses>,
@@ -122,7 +124,7 @@ pub struct Handler {
 impl Handler {
     pub fn new(
         consensus: SharedConsensusGraph, graph: Arc<SynchronizationGraph>,
-        throttling_config_file: Option<String>,
+        throttling: Option<TokenBucketConfig>,
         notifications: Arc<Notifications>, config: LightNodeConfiguration,
     ) -> Self {
         let peers = Arc::new(Peers::new());
@@ -223,7 +225,7 @@ impl Handler {
             state_roots,
             stopped,
             storage_roots,
-            throttling_config_file,
+            throttling: throttling.unwrap_or_default(),
             tx_infos,
             txs,
             witnesses,
@@ -325,19 +327,16 @@ impl Handler {
         }
     }
 
-    #[allow(unused)]
     #[inline]
-    fn peer_version(&self, peer: &NodeId) -> Result<ProtocolVersion> {
-        Ok(self.get_existing_peer_state(peer)?.read().protocol_version)
-    }
-
-    #[inline]
-    fn validate_peer_state(&self, peer: &NodeId, msg_id: MsgId) -> Result<()> {
-        let state = self.get_existing_peer_state(&peer)?;
+    fn validate_peer_state(
+        &self, peer: &NodeId, msg_id: MsgId,
+    ) -> Result<ProtocolVersion> {
+        let state = self.get_existing_peer_state(peer)?;
+        let state = state.read();
 
         if msg_id != msgid::STATUS_PONG_DEPRECATED
             && msg_id != msgid::STATUS_PONG_V2
-            && !state.read().handshake_completed
+            && !state.handshake_completed
         {
             warn!("Received msg={:?} from handshaking peer={:?}", msg_id, peer);
             bail!(Error::UnexpectedMessage {
@@ -349,7 +348,7 @@ impl Handler {
             });
         }
 
-        Ok(())
+        Ok(state.protocol_version)
     }
 
     #[inline]
@@ -378,31 +377,30 @@ impl Handler {
         &self, io: &dyn NetworkContext, peer: &NodeId, msg_id: MsgId, rlp: Rlp,
     ) -> Result<()> {
         trace!("Dispatching message: peer={:?}, msg_id={:?}", peer, msg_id);
-        self.validate_peer_state(peer, msg_id)?;
+        let peer_version = self.validate_peer_state(peer, msg_id)?;
         let min_supported_ver = self.minimum_supported_version();
-        let protocol = io.get_protocol();
 
         match msg_id {
             // general messages
-            msgid::STATUS_PONG_DEPRECATED => self.on_status_deprecated(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::STATUS_PONG_V2 => self.on_status_v2(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
+            msgid::STATUS_PONG_DEPRECATED => self.on_status_deprecated(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::STATUS_PONG_V2 => self.on_status_v2(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
 
             // sync messages
-            msgid::BLOCK_HASHES => self.on_block_hashes(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::BLOCK_HEADERS => self.on_block_headers(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::BLOCK_TXS => self.on_block_txs(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::BLOOMS => self.on_blooms(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::NEW_BLOCK_HASHES => self.on_new_block_hashes(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::RECEIPTS => self.on_receipts(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::STATE_ENTRIES => self.on_state_entries(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::STATE_ROOTS => self.on_state_roots(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::STORAGE_ROOTS => self.on_storage_roots(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::TXS => self.on_txs(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::TX_INFOS => self.on_tx_infos(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::WITNESS_INFO => self.on_witness_info(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
+            msgid::BLOCK_HASHES => self.on_block_hashes(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::BLOCK_HEADERS => self.on_block_headers(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::BLOCK_TXS => self.on_block_txs(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::BLOOMS => self.on_blooms(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::NEW_BLOCK_HASHES => self.on_new_block_hashes(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::RECEIPTS => self.on_receipts(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::STATE_ENTRIES => self.on_state_entries(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::STATE_ROOTS => self.on_state_roots(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::STORAGE_ROOTS => self.on_storage_roots(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::TXS => self.on_txs(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::TX_INFOS => self.on_tx_infos(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::WITNESS_INFO => self.on_witness_info(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
 
             // request was throttled by service provider
-            msgid::THROTTLED => self.on_throttled(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
+            msgid::THROTTLED => self.on_throttled(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, io.get_protocol())?),
 
             _ => bail!(Error::UnknownMessage{id: msg_id}),
         }
@@ -500,7 +498,7 @@ impl Handler {
             });
         }
 
-        msg.send(io, peer)?;
+        msg.send_with_options(io, peer, io.session_id(), false)?;
         Ok(())
     }
 
@@ -985,19 +983,15 @@ impl NetworkProtocolHandler for Handler {
 
         match self.send_status(io, node_id, peer_protocol_version) {
             Ok(_) => {
-                // insert handshaking peer
-                self.peers.insert(*node_id);
-                self.peers.get(node_id).unwrap().write().protocol_version =
-                    peer_protocol_version;
-
-                if let Some(ref file) = self.throttling_config_file {
-                    let peer = self.peers.get(node_id).expect("peer not found");
-                    peer.write().unexpected_msgs = TokenBucketManager::load(
-                        file,
-                        Some("light_protocol::unexpected_msgs"),
-                    )
-                    .expect("invalid throttling configuration file");
-                }
+                self.peers.connect(
+                    io,
+                    node_id,
+                    FullPeerState {
+                        protocol_version: peer_protocol_version,
+                        unexpected_msgs: self.throttling.new_manager(),
+                        ..Default::default()
+                    },
+                );
             }
             Err(e) => {
                 warn!("Error while sending status: {}", e);
@@ -1015,9 +1009,9 @@ impl NetworkProtocolHandler for Handler {
         }
     }
 
-    fn on_peer_disconnected(&self, _io: &dyn NetworkContext, peer: &NodeId) {
+    fn on_peer_disconnected(&self, io: &dyn NetworkContext, peer: &NodeId) {
         debug!("on_peer_disconnected: peer={}", peer);
-        self.peers.remove(peer);
+        self.peers.disconnect(peer, io.session_id());
     }
 
     fn on_timeout(&self, io: &dyn NetworkContext, timer: TimerToken) {

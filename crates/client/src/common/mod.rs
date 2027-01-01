@@ -35,6 +35,7 @@ use cfxcore::{
         pos_handler::{PosConfiguration, PosVerifier},
     },
     genesis_block::{self as genesis, genesis_block},
+    light_protocol::TokenBucketConfig,
     pow::PowComputer,
     statistics::Statistics,
     sync::SyncPhaseType,
@@ -498,6 +499,12 @@ pub fn initialize_not_light_node_modules(
     ),
     String,
 > {
+    let throttling = conf
+        .raw_conf
+        .throttling_conf
+        .as_deref()
+        .map(|file| TokenBucketConfig::load_optional(file, "light_protocol"))
+        .transpose()?;
     let (
         _machine,
         secret_store,
@@ -519,7 +526,7 @@ pub fn initialize_not_light_node_modules(
         sync_graph.clone(),
         Arc::downgrade(&network),
         txpool.clone(),
-        conf.raw_conf.throttling_conf.clone(),
+        throttling,
         node_type,
     ));
     light_provider.register(network.clone()).unwrap();

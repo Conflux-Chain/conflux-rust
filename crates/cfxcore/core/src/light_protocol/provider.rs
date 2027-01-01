@@ -8,8 +8,8 @@ use crate::{
     },
     light_protocol::{
         common::{
-            partition_results, validate_chain_id, LedgerInfo, LightPeerState,
-            Peers,
+            decode_light_message, partition_results, validate_chain_id,
+            LedgerInfo, LightPeerState, Peers,
         },
         error::*,
         handle_error,
@@ -34,9 +34,12 @@ use crate::{
         LIGHT_PROTOCOL_ID, LIGHT_PROTOCOL_OLD_VERSIONS_TO_SUPPORT,
         LIGHT_PROTOCOL_VERSION, LIGHT_PROTO_V1,
     },
-    message::{decode_msg, decode_rlp_and_check_deprecation, Message, MsgId},
+    message::{decode_msg, Message, MsgId},
     sync::{message::Throttled, SynchronizationGraph},
-    verification::{compute_epoch_receipt_proof, compute_transaction_proof},
+    verification::{
+        compute_block_receipt_proof, compute_epoch_receipt_proof,
+        compute_transaction_proof,
+    },
     TransactionPool,
 };
 use cfx_internal_common::ChainIdParamsDeprecated;
@@ -62,7 +65,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use throttling::token_bucket::{ThrottleResult, TokenBucketManager};
+use throttling::token_bucket::{ThrottleResult, TokenBucketConfig};
 
 type TimerToken = usize;
 
@@ -95,14 +98,14 @@ pub struct Provider {
     // shared transaction pool
     tx_pool: Arc<TransactionPool>,
 
-    throttling_config_file: Option<String>,
+    throttling: TokenBucketConfig,
 }
 
 impl Provider {
     pub fn new(
         consensus: SharedConsensusGraph, graph: Arc<SynchronizationGraph>,
         network: Weak<NetworkService>, tx_pool: Arc<TransactionPool>,
-        throttling_config_file: Option<String>, node_type: NodeType,
+        throttling: Option<TokenBucketConfig>, node_type: NodeType,
     ) -> Self {
         let ledger = LedgerInfo::new(consensus.clone());
         let peers = Peers::new();
@@ -116,7 +119,7 @@ impl Provider {
             network,
             peers,
             tx_pool,
-            throttling_config_file,
+            throttling: throttling.unwrap_or_default(),
         }
     }
 
@@ -157,12 +160,15 @@ impl Provider {
     }
 
     #[inline]
-    fn validate_peer_state(&self, peer: &NodeId, msg_id: MsgId) -> Result<()> {
-        let state = self.get_existing_peer_state(&peer)?;
+    fn validate_peer_state(
+        &self, peer: &NodeId, msg_id: MsgId,
+    ) -> Result<ProtocolVersion> {
+        let state = self.get_existing_peer_state(peer)?;
+        let state = state.read();
 
         if msg_id != msgid::STATUS_PING_DEPRECATED
             && msg_id != msgid::STATUS_PING_V2
-            && !state.read().handshake_completed
+            && !state.handshake_completed
         {
             warn!("Received msg={:?} from handshaking peer={:?}", msg_id, peer);
             bail!(Error::UnexpectedMessage {
@@ -174,7 +180,7 @@ impl Provider {
             });
         }
 
-        Ok(())
+        Ok(state.protocol_version)
     }
 
     #[rustfmt::skip]
@@ -182,25 +188,24 @@ impl Provider {
         &self, io: &dyn NetworkContext, peer: &NodeId, msg_id: MsgId, rlp: Rlp,
     ) -> Result<()> {
         trace!("Dispatching message: peer={:?}, msg_id={:?}", peer, msg_id);
-        self.validate_peer_state(peer, msg_id)?;
+        let peer_version = self.validate_peer_state(peer, msg_id)?;
         let min_supported_ver = self.minimum_supported_version();
-        let protocol = io.get_protocol();
 
         match msg_id {
-            msgid::STATUS_PING_DEPRECATED => self.on_status_deprecated(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::STATUS_PING_V2 => self.on_status_v2(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_STATE_ENTRIES => self.on_get_state_entries(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_STATE_ROOTS => self.on_get_state_roots(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_BLOCK_HASHES_BY_EPOCH => self.on_get_block_hashes_by_epoch(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_BLOCK_HEADERS => self.on_get_block_headers(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::SEND_RAW_TX => self.on_send_raw_tx(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_RECEIPTS => self.on_get_receipts(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_TXS => self.on_get_txs(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_WITNESS_INFO => self.on_get_witness_info(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_BLOOMS => self.on_get_blooms(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_BLOCK_TXS => self.on_get_block_txs(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_TX_INFOS => self.on_get_tx_infos(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
-            msgid::GET_STORAGE_ROOTS => self.on_get_storage_roots(io, peer, decode_rlp_and_check_deprecation(&rlp, min_supported_ver, protocol)?),
+            msgid::STATUS_PING_DEPRECATED => self.on_status_deprecated(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::STATUS_PING_V2 => self.on_status_v2(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_STATE_ENTRIES => self.on_get_state_entries(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_STATE_ROOTS => self.on_get_state_roots(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_BLOCK_HASHES_BY_EPOCH => self.on_get_block_hashes_by_epoch(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_BLOCK_HEADERS => self.on_get_block_headers(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::SEND_RAW_TX => self.on_send_raw_tx(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_RECEIPTS => self.on_get_receipts(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_TXS => self.on_get_txs(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_WITNESS_INFO => self.on_get_witness_info(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_BLOOMS => self.on_get_blooms(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_BLOCK_TXS => self.on_get_block_txs(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_TX_INFOS => self.on_get_tx_infos(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
+            msgid::GET_STORAGE_ROOTS => self.on_get_storage_roots(io, peer, decode_light_message(&rlp, min_supported_ver, peer_version)?),
             _ => bail!(Error::UnknownMessage{id: msg_id}),
         }
     }
@@ -279,9 +284,6 @@ impl Provider {
         let tx_index_in_block = tx_index.real_index;
         let num_txs_in_block = block.transactions.len();
 
-        let tx_proof =
-            compute_transaction_proof(&block.transactions, tx_index_in_block);
-
         let epoch = match self.consensus.get_block_epoch_number(&block_hash) {
             Some(epoch) => epoch,
             None => {
@@ -321,14 +323,23 @@ impl Provider {
                 }
             };
 
-        let epoch_receipts = self
-            .ledger
-            .receipts_of(epoch)?
-            .iter()
-            .cloned()
-            .map(Arc::new)
-            .collect::<Vec<_>>();
+        let epoch_receipts = self.ledger.receipts_for_blocks(&epoch_hashes)?;
+        // The transaction lookup may have used a different pivot.
+        let block_receipts = epoch_receipts
+            .get(block_index_in_epoch)
+            .map(|block| &block.receipts)
+            .filter(|receipts| {
+                receipts.len() == num_txs_in_block
+                    && receipts.get(tx_index_in_block) == Some(&receipt)
+            })
+            .ok_or_else(|| Error::UnableToProduceTxInfo {
+                reason: format!(
+                    "Inconsistent receipts for {hash:?} in epoch {epoch}"
+                ),
+            })?;
 
+        let tx_proof =
+            compute_transaction_proof(&block.transactions, tx_index_in_block);
         let epoch_receipt_proof = compute_epoch_receipt_proof(
             &epoch_receipts,
             block_index_in_epoch,
@@ -336,21 +347,12 @@ impl Provider {
         );
 
         let (maybe_prev_receipt, maybe_prev_receipt_proof) =
-            match tx_index_in_block {
-                0 => (None, None),
-                _ => {
-                    let receipt = epoch_receipts[block_index_in_epoch].receipts
-                        [tx_index_in_block - 1]
-                        .clone();
-
-                    let proof = compute_epoch_receipt_proof(
-                        &epoch_receipts,
-                        block_index_in_epoch,
-                        tx_index_in_block - 1,
-                    );
-
-                    (Some(receipt), Some(proof.block_receipt_proof))
-                }
+            match tx_index_in_block.checked_sub(1) {
+                None => (None, None),
+                Some(prev) => (
+                    Some(block_receipts[prev].clone()),
+                    Some(compute_block_receipt_proof(block_receipts, prev)),
+                ),
             };
 
         Ok(TxInfo {
@@ -1049,7 +1051,7 @@ impl NetworkProtocolHandler for Provider {
     }
 
     fn on_peer_connected(
-        &self, _io: &dyn NetworkContext, node_id: &NodeId,
+        &self, io: &dyn NetworkContext, node_id: &NodeId,
         peer_protocol_version: ProtocolVersion,
         _pos_public_key: Option<(ConsensusPublicKey, ConsensusVRFPublicKey)>,
     ) {
@@ -1058,21 +1060,20 @@ impl NetworkProtocolHandler for Provider {
             node_id, peer_protocol_version
         );
 
-        // insert handshaking peer, wait for StatusPing
-        self.peers.insert_with(*node_id, |peer| {
-            if let Some(ref file) = self.throttling_config_file {
-                peer.throttling =
-                    TokenBucketManager::load(file, Some("light_protocol"))
-                        .expect("invalid throttling configuration file");
-            }
-            peer.protocol_version = peer_protocol_version;
-            peer.last_heartbeat = Instant::now();
-        });
+        self.peers.connect(
+            io,
+            node_id,
+            LightPeerState {
+                protocol_version: peer_protocol_version,
+                throttling: self.throttling.new_manager(),
+                ..Default::default()
+            },
+        );
     }
 
-    fn on_peer_disconnected(&self, _io: &dyn NetworkContext, peer: &NodeId) {
+    fn on_peer_disconnected(&self, io: &dyn NetworkContext, peer: &NodeId) {
         debug!("on_peer_disconnected: peer={}", peer);
-        self.peers.remove(peer);
+        self.peers.disconnect(peer, io.session_id());
     }
 
     fn on_timeout(&self, io: &dyn NetworkContext, timer: TimerToken) {

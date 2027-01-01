@@ -18,6 +18,7 @@ use primitives::{
     Block, BlockHeader, BlockHeaderBuilder, BlockReceipts, CheckInput,
     EpochNumber, StorageKeyWithSpace, StorageRoot,
 };
+use std::sync::Arc;
 
 pub struct LedgerInfo {
     // shared consensus graph
@@ -247,25 +248,34 @@ impl LedgerInfo {
             return Ok(vec![]);
         }
 
-        let pivot = self.pivot_hash_of(epoch)?;
         let hashes = self.block_hashes_in(epoch)?;
-
-        hashes
+        Ok(self
+            .receipts_for_blocks(&hashes)?
             .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect())
+    }
+
+    /// Use the pivot at the end of this execution order, even if the current
+    /// pivot changes while looking up receipts.
+    pub fn receipts_for_blocks(
+        &self, hashes: &[H256],
+    ) -> Result<Vec<Arc<BlockReceipts>>, Error> {
+        let pivot = hashes.last().ok_or("Empty epoch")?;
+        hashes
+            .iter()
             .map(|h| {
                 self.consensus
                     .data_manager()
                     .block_execution_result_by_hash_with_epoch(
-                        &h, &pivot, false, /* update_pivot_assumption */
+                        h, pivot, false, /* update_pivot_assumption */
                         false, /* update_cache */
                     )
-                    .map(|res| (*res.block_receipts).clone())
+                    .map(|res| res.block_receipts)
                     .ok_or_else(|| {
                         Error::InternalError(format!(
-                            "Receipts of epoch {} not found",
-                            epoch
+                            "Receipts of block {h:?} under pivot {pivot:?} not found"
                         ))
-                        .into()
                     })
             })
             .collect()
@@ -350,5 +360,57 @@ impl LedgerInfo {
             receipt_hashes,
             bloom_hashes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block_data_manager::DbType,
+        sync::utils::initialize_synchronization_graph,
+    };
+
+    #[test]
+    fn receipts_follow_the_pivot_in_the_supplied_block_order() {
+        let db = tempfile::tempdir().unwrap();
+        let (_, consensus, data, _) = initialize_synchronization_graph(
+            db.path().to_str().unwrap(),
+            1,
+            1,
+            2,
+            1,
+            50_000,
+            DbType::Rocksdb,
+        );
+        let ledger = LedgerInfo::new(consensus);
+        let [shared, a, b] = [1, 2, 3].map(H256::repeat_byte);
+        let insert = |hash, pivot, block_number| {
+            let receipts = BlockReceipts {
+                receipts: vec![],
+                block_number,
+                secondary_reward: Default::default(),
+                tx_execution_error_messages: vec![],
+            };
+            data.insert_block_execution_result(
+                hash,
+                pivot,
+                Arc::new(receipts),
+                false,
+            );
+        };
+        insert(shared, a, 10);
+        insert(a, a, 11);
+        insert(shared, b, 20);
+        assert!(ledger.receipts_for_blocks(&[shared, b]).is_err());
+        insert(b, b, 21);
+        for (pivot, expected) in [(a, [10, 11]), (b, [20, 21])] {
+            let receipts =
+                ledger.receipts_for_blocks(&[shared, pivot]).unwrap();
+            assert_eq!(
+                receipts.iter().map(|r| r.block_number).collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 }

@@ -209,7 +209,7 @@ where
                 Some(peer) => peer,
                 None => {
                     warn!("No peers available");
-                    waiting.extend(batch.to_owned().into_iter());
+                    waiting.extend(batch);
                     return;
                 }
             };
@@ -219,10 +219,9 @@ where
             match request(&peer, keys) {
                 Ok(None) => {}
                 Ok(Some(request_id)) => {
-                    let new_in_flight =
-                        batch.to_owned().into_iter().map(|item| {
-                            (item.key(), InFlightRequest::new(item, request_id))
-                        });
+                    let new_in_flight = batch.into_iter().map(|item| {
+                        (item.key(), InFlightRequest::new(item, request_id))
+                    });
 
                     in_flight.extend(new_in_flight);
                 }
@@ -232,7 +231,9 @@ where
                         batch, peer, e
                     );
 
-                    waiting.extend(batch.to_owned().into_iter());
+                    // Retry on the next sync tick, not in this loop.
+                    waiting.extend(batch);
+                    return;
                 }
             }
         }
@@ -314,5 +315,45 @@ where
                 self.insert_waiting(missing.into_iter());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::light_protocol::{
+        handler::sync::common::KeyReverseOrdered, message::msgid,
+        LIGHT_PROTO_V1, LIGHT_PROTO_V2,
+    };
+    use std::cell::Cell;
+
+    #[test]
+    fn storage_root_requests_retry_on_a_compatible_peer() {
+        let peers = Arc::new(Peers::<FullPeerState>::new());
+        let old = NodeId::from_low_u64_be(1);
+        let current = NodeId::from_low_u64_be(2);
+        peers.insert_with(old, |p| p.protocol_version = LIGHT_PROTO_V1);
+        let manager = SyncManager::new(peers.clone(), msgid::GET_STORAGE_ROOTS);
+        manager.request_now(
+            std::iter::once(KeyReverseOrdered::new(42)),
+            |_, _| panic!("v1 cannot serve storage roots"),
+        );
+        assert_eq!(manager.num_waiting(), 1);
+
+        peers.insert_with(current, |p| p.protocol_version = LIGHT_PROTO_V2);
+        let attempted = Cell::new(false);
+        manager.sync(1, 1, |peer, _| {
+            assert_eq!(*peer, current);
+            assert!(!attempted.replace(true), "retried in the same tick");
+            Err(Error::InternalError("send failed".into()))
+        });
+        assert!(attempted.get());
+        assert_eq!((manager.num_waiting(), manager.num_in_flight()), (1, 0));
+        manager.sync(1, 1, |peer, keys| {
+            assert_eq!(*peer, current);
+            assert_eq!(keys, [42]);
+            Ok(Some(7))
+        });
+        assert_eq!((manager.num_waiting(), manager.num_in_flight()), (0, 1));
     }
 }
