@@ -62,7 +62,9 @@ impl LedgerInfo {
 
     /// Get hash of block at `height` on the pivot chain, if it exists.
     #[inline]
-    fn pivot_hash_of(&self, height: u64) -> Result<H256, Error> {
+    pub(in crate::light_protocol) fn pivot_hash_of(
+        &self, height: u64,
+    ) -> Result<H256, Error> {
         let epoch = EpochNumber::Number(height);
         Ok(self
             .consensus

@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    common::{FutureItem, PendingItem, SyncManager, TimeOrdered},
+    common::{SyncManager, TimeOrdered, WitnessCache},
     witnesses::Witnesses,
 };
 use crate::{
@@ -16,13 +16,10 @@ use crate::{
     UniqueId,
 };
 use cfx_parameters::light::{
-    CACHE_TIMEOUT, MAX_STATE_ROOTS_IN_FLIGHT, STATE_ROOT_REQUEST_BATCH_SIZE,
+    MAX_STATE_ROOTS_IN_FLIGHT, STATE_ROOT_REQUEST_BATCH_SIZE,
     STATE_ROOT_REQUEST_TIMEOUT,
 };
-use futures::future::FutureExt;
-use lru_time_cache::LruCache;
 use network::{node_table::NodeId, NetworkContext};
-use parking_lot::RwLock;
 use primitives::StateRoot;
 use std::{future::Future, sync::Arc};
 
@@ -36,8 +33,6 @@ struct Statistics {
 
 type MissingStateRoot = TimeOrdered<u64>;
 
-type PendingStateRoot = PendingItem<StateRoot, ClonableError>;
-
 pub struct StateRoots {
     // series of unique request ids
     request_id_allocator: Arc<UniqueId>,
@@ -49,10 +44,10 @@ pub struct StateRoots {
     sync_manager: SyncManager<u64, MissingStateRoot>,
 
     // bloom filters received from full node
-    verified: Arc<RwLock<LruCache<u64, PendingStateRoot>>>,
+    verified: WitnessCache<u64, StateRoot>,
 
     // witness sync manager
-    witnesses: Arc<Witnesses>,
+    pub(super) witnesses: Arc<Witnesses>,
 }
 
 impl StateRoots {
@@ -63,8 +58,7 @@ impl StateRoots {
         let sync_manager =
             SyncManager::new(peers.clone(), msgid::GET_STATE_ROOTS);
 
-        let cache = LruCache::with_expiry_duration(*CACHE_TIMEOUT);
-        let verified = Arc::new(RwLock::new(cache));
+        let verified = WitnessCache::new(witnesses.decisions.clone());
 
         StateRoots {
             request_id_allocator,
@@ -80,7 +74,7 @@ impl StateRoots {
         debug!(
             "state root sync statistics: {:?}",
             Statistics {
-                cached: self.verified.read().len(),
+                cached: self.verified.len(),
                 in_flight: self.sync_manager.num_in_flight(),
                 waiting: self.sync_manager.num_waiting(),
             }
@@ -90,33 +84,20 @@ impl StateRoots {
     /// Get state root for `epoch` from local cache.
     #[inline]
     pub fn state_root_of(&self, epoch: u64) -> Option<StateRoot> {
-        match self.verified.write().get(&epoch) {
-            Some(PendingItem::Ready(i)) => Some(i.clone()),
-            _ => None,
-        }
+        self.verified.get(&epoch)
     }
 
     #[inline]
     pub fn request_now(
         &self, io: &dyn NetworkContext, epoch: u64,
     ) -> impl Future<Output = Result<StateRoot>> {
-        let mut verified = self.verified.write();
-
-        if !verified.contains_key(&epoch) {
+        self.verified.request(epoch, &|| {
             let missing = std::iter::once(MissingStateRoot::new(epoch));
 
             self.sync_manager.request_now(missing, |peer, epochs| {
                 self.send_request(io, peer, epochs)
             });
-        }
-
-        verified
-            .entry(epoch)
-            .or_insert(PendingItem::pending())
-            .clear_error();
-
-        FutureItem::new(epoch, self.verified.clone())
-            .map(|res| res.map_err(|e| e.into()))
+        })
     }
 
     #[inline]
@@ -144,30 +125,15 @@ impl StateRoots {
     pub fn validate_and_store(
         &self, epoch: u64, state_root: StateRoot,
     ) -> Result<()> {
-        // validate state root
-        if let Err(e) = self.validate_state_root(epoch, &state_root) {
-            // forward error to both rpc caller(s) and sync handler
-            // so we need to make it clonable
-            let e = ClonableError::from(e);
-
-            self.verified
-                .write()
-                .entry(epoch)
-                .or_insert(PendingItem::pending())
-                .set_error(e.clone());
-
-            bail!(e);
-        }
-
-        // store state root by epoch
-        self.verified
-            .write()
-            .entry(epoch)
-            .or_insert(PendingItem::pending())
-            .set(state_root);
-
-        self.sync_manager.remove_in_flight(&epoch);
-        Ok(())
+        self.verified.validate_and_store(
+            epoch,
+            epoch,
+            || {
+                self.validate_state_root(epoch, &state_root)?;
+                Ok(state_root)
+            },
+            || self.sync_manager.remove_in_flight(&epoch),
+        )
     }
 
     #[inline]
@@ -179,7 +145,7 @@ impl StateRoots {
         self.sync_manager.insert_waiting(roots.into_iter());
 
         // trigger cache cleanup
-        self.verified.write().get(&Default::default());
+        self.verified.clean_up();
     }
 
     #[inline]

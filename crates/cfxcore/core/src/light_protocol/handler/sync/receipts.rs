@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    common::{FutureItem, KeyOrdered, PendingItem, SyncManager},
+    common::{KeyOrdered, SyncManager, WitnessCache},
     witnesses::Witnesses,
 };
 use crate::{
@@ -17,13 +17,9 @@ use crate::{
     UniqueId,
 };
 use cfx_parameters::light::{
-    CACHE_TIMEOUT, MAX_RECEIPTS_IN_FLIGHT, RECEIPT_REQUEST_BATCH_SIZE,
-    RECEIPT_REQUEST_TIMEOUT,
+    MAX_RECEIPTS_IN_FLIGHT, RECEIPT_REQUEST_BATCH_SIZE, RECEIPT_REQUEST_TIMEOUT,
 };
-use futures::future::FutureExt;
-use lru_time_cache::LruCache;
 use network::{node_table::NodeId, NetworkContext};
-use parking_lot::RwLock;
 use primitives::BlockReceipts;
 use std::{future::Future, sync::Arc};
 
@@ -38,8 +34,6 @@ struct Statistics {
 // prioritize higher epochs
 type MissingReceipts = KeyOrdered<u64>;
 
-type PendingReceipts = PendingItem<Vec<BlockReceipts>, ClonableError>;
-
 pub struct Receipts {
     // series of unique request ids
     request_id_allocator: Arc<UniqueId>,
@@ -48,7 +42,7 @@ pub struct Receipts {
     sync_manager: SyncManager<u64, MissingReceipts>,
 
     // epoch receipts received from full node
-    verified: Arc<RwLock<LruCache<u64, PendingReceipts>>>,
+    verified: WitnessCache<u64, Vec<BlockReceipts>>,
 
     // witness sync manager
     witnesses: Arc<Witnesses>,
@@ -61,8 +55,7 @@ impl Receipts {
     ) -> Self {
         let sync_manager = SyncManager::new(peers.clone(), msgid::GET_RECEIPTS);
 
-        let cache = LruCache::with_expiry_duration(*CACHE_TIMEOUT);
-        let verified = Arc::new(RwLock::new(cache));
+        let verified = WitnessCache::new(witnesses.decisions.clone());
 
         Receipts {
             request_id_allocator,
@@ -77,7 +70,7 @@ impl Receipts {
         debug!(
             "receipt sync statistics: {:?}",
             Statistics {
-                cached: self.verified.read().len(),
+                cached: self.verified.len(),
                 in_flight: self.sync_manager.num_in_flight(),
                 waiting: self.sync_manager.num_waiting(),
             }
@@ -88,24 +81,15 @@ impl Receipts {
     pub fn request(
         &self, epoch: u64,
     ) -> impl Future<Output = Result<Vec<BlockReceipts>>> {
-        let mut verified = self.verified.write();
-
         if epoch == 0 {
-            verified.insert(0, PendingItem::ready(vec![]));
+            return futures::future::Either::Left(futures::future::ready(Ok(
+                vec![],
+            )));
         }
-
-        if !verified.contains_key(&epoch) {
+        futures::future::Either::Right(self.verified.request(epoch, &|| {
             let missing = MissingReceipts::new(epoch);
             self.sync_manager.insert_waiting(std::iter::once(missing));
-        }
-
-        verified
-            .entry(epoch)
-            .or_insert(PendingItem::pending())
-            .clear_error();
-
-        FutureItem::new(epoch, self.verified.clone())
-            .map(|res| res.map_err(|e| e.into()))
+        }))
     }
 
     #[inline]
@@ -137,30 +121,15 @@ impl Receipts {
     pub fn validate_and_store(
         &self, epoch: u64, receipts: Vec<BlockReceipts>,
     ) -> Result<()> {
-        // validate receipts
-        if let Err(e) = self.validate_receipts(epoch, &receipts) {
-            // forward error to both rpc caller(s) and sync handler
-            // so we need to make it clonable
-            let e = ClonableError::from(e);
-
-            self.verified
-                .write()
-                .entry(epoch)
-                .or_insert(PendingItem::pending())
-                .set_error(e.clone());
-
-            bail!(e);
-        }
-
-        // store receipts by epoch
-        self.verified
-            .write()
-            .entry(epoch)
-            .or_insert(PendingItem::pending())
-            .set(receipts);
-
-        self.sync_manager.remove_in_flight(&epoch);
-        Ok(())
+        self.verified.validate_and_store(
+            epoch,
+            epoch,
+            || {
+                self.validate_receipts(epoch, &receipts)?;
+                Ok(receipts)
+            },
+            || self.sync_manager.remove_in_flight(&epoch),
+        )
     }
 
     #[inline]
@@ -172,7 +141,7 @@ impl Receipts {
         self.sync_manager.insert_waiting(receipts.into_iter());
 
         // trigger cache cleanup
-        self.verified.write().get(&Default::default());
+        self.verified.clean_up();
     }
 
     #[inline]

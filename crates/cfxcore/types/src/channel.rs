@@ -5,8 +5,12 @@
 use crate::UniqueId;
 use cfx_types::H256;
 use log::warn;
-use parking_lot::RwLock;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{mpsc as std_mpsc, Arc},
+    time::Duration,
+};
 use tokio::{runtime, sync::mpsc, time::timeout};
 
 pub use tokio::{sync::mpsc::error::TryRecvError, time::error::Elapsed};
@@ -109,10 +113,113 @@ impl<T: Clone> Channel<T> {
     }
 }
 
+/// Light-client decisions are ordered. A rewind always starts at a range
+/// boundary.
+#[derive(Clone, Debug)]
+pub enum BlameVerification {
+    RevertFrom(u64),
+    Unblamed(u64),
+    /// The verification offset now permits more of an existing range.
+    CoveredThrough(u64),
+    Witness {
+        first: u64,
+        header: Arc<primitives::BlockHeader>,
+    },
+}
+
+/// The verifier may enqueue several rewinds before the single witness worker
+/// catches up. Keep the earliest affected height hidden until it applies them
+/// all.
+pub struct BlameVerificationChannel {
+    sender: std_mpsc::Sender<BlameVerification>,
+    receiver: Mutex<Option<std_mpsc::Receiver<BlameVerification>>>,
+    rewinds: RwLock<Rewinds>,
+}
+
+// Retain only a bounded window. Older readers must revalidate.
+const REWIND_HISTORY: usize = 64;
+
+struct Rewinds {
+    pending: usize,
+    height_limit: u64,
+    // Unlike the temporary limit, this survives the worker's acknowledgement.
+    revision: u64,
+    first_heights: VecDeque<u64>,
+}
+
+impl BlameVerificationChannel {
+    fn new() -> Self {
+        let (sender, receiver) = std_mpsc::channel();
+        Self {
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+            rewinds: RwLock::new(Rewinds {
+                pending: 0,
+                height_limit: u64::MAX,
+                revision: 0,
+                first_heights: VecDeque::new(),
+            }),
+        }
+    }
+
+    pub fn take_receiver(&self) -> std_mpsc::Receiver<BlameVerification> {
+        self.receiver
+            .lock()
+            .take()
+            .expect("only one witness worker")
+    }
+
+    pub fn send(&self, decision: BlameVerification) {
+        if let BlameVerification::RevertFrom(first) = decision {
+            // Limit reads before enqueueing. A stopped worker cannot
+            // acknowledge the rewind, so the revoked roots stay hidden.
+            let mut state = self.rewinds.write();
+            state.pending += 1;
+            state.height_limit =
+                state.height_limit.min(first.saturating_sub(1));
+            state.revision += 1;
+            if state.first_heights.len() == REWIND_HISTORY {
+                state.first_heights.pop_front();
+            }
+            state.first_heights.push_back(first);
+        }
+        if self.sender.send(decision).is_err() {
+            warn!("Witness worker stopped receiving blame decisions");
+        }
+    }
+
+    pub fn rewind_applied(&self) {
+        let mut state = self.rewinds.write();
+        state.pending -= 1;
+        if state.pending == 0 {
+            state.height_limit = u64::MAX;
+        }
+    }
+
+    pub fn height_limit(&self) -> u64 { self.rewinds.read().height_limit }
+
+    pub fn revision(&self) -> u64 { self.rewinds.read().revision }
+
+    /// Did every rewind since `revision` leave `height` in the verified prefix?
+    pub fn unchanged_through(&self, revision: u64, height: u64) -> bool {
+        let state = self.rewinds.read();
+        let Some(count) = state.revision.checked_sub(revision) else {
+            return false;
+        };
+        count <= state.first_heights.len() as u64
+            && state
+                .first_heights
+                .iter()
+                .rev()
+                .take(count as usize)
+                .all(|&first| height < first)
+    }
+}
+
 pub struct Notifications {
     pub new_block_hashes: Arc<Channel<H256>>,
     pub epochs_ordered: Arc<Channel<(u64, Vec<H256>)>>,
-    pub blame_verification_results: Arc<Channel<(u64, Option<u64>)>>, /* <height, witness> */
+    pub blame_verification_results: Arc<BlameVerificationChannel>,
 }
 
 impl Notifications {
@@ -120,9 +227,9 @@ impl Notifications {
         Arc::new(Notifications {
             new_block_hashes: Arc::new(Channel::new("new-block-hashes")),
             epochs_ordered: Arc::new(Channel::new("epochs-executed")),
-            blame_verification_results: Arc::new(Channel::new(
-                "blame-verification-results",
-            )),
+            blame_verification_results: Arc::new(
+                BlameVerificationChannel::new(),
+            ),
         })
     }
 }
@@ -133,6 +240,21 @@ mod tests {
     use futures::future::join3;
     use rand::Rng;
     use tokio::runtime::Runtime;
+
+    #[test]
+    fn expired_rewind_history_requires_revalidation() {
+        let channel = super::BlameVerificationChannel::new();
+        let start = channel.revision();
+        for _ in 0..super::REWIND_HISTORY {
+            channel.send(super::BlameVerification::RevertFrom(20));
+            channel.rewind_applied();
+        }
+        assert!(channel.unchanged_through(start, 19));
+        assert!(!channel.unchanged_through(start, 20));
+        channel.send(super::BlameVerification::RevertFrom(21));
+        assert!(!channel.unchanged_through(start, 19));
+        assert!(channel.unchanged_through(start + 1, 19));
+    }
 
     #[test]
     fn test_sync() {

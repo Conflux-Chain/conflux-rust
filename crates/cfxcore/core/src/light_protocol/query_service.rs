@@ -485,6 +485,7 @@ impl QueryService {
             epoch, contract, user
         );
 
+        let revision = self.current_revision();
         let epoch = self.get_height_from_epoch_number(epoch)?;
 
         // check if sponsorship is enabled for all users
@@ -519,15 +520,11 @@ impl QueryService {
         let (all_sponsored, user_sponsored) =
             future::join(all_sponsored, user_sponsored).await;
 
-        if matches!(all_sponsored?, Some(n) if !n.value.is_zero()) {
-            return Ok(true);
-        }
+        let sponsored = matches!(all_sponsored?, Some(n) if !n.value.is_zero())
+            || matches!(user_sponsored?, Some(n) if !n.value.is_zero());
 
-        if matches!(user_sponsored?, Some(n) if !n.value.is_zero()) {
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.check_revision(revision, epoch)?;
+        Ok(sponsored)
     }
 
     pub async fn get_storage_root(
@@ -573,6 +570,7 @@ impl QueryService {
     ) -> Result<[U256; 3], LightError> {
         debug!("get_PoSEconomics epoch={:?}", epoch);
 
+        let revision = self.current_revision();
         let epoch = self.get_height_from_epoch_number(epoch)?;
 
         let key1 = global_params::TotalPosStaking::STORAGE_KEY.to_key_bytes();
@@ -586,6 +584,7 @@ impl QueryService {
             self.retrieve_state_entry::<U256>(epoch, key2),
             self.retrieve_state_entry::<U256>(epoch, key3)
         )?;
+        self.check_revision(revision, epoch)?;
         Ok([
             total_pos_staking.0.unwrap_or_default(),
             total_pos_staking.1.unwrap_or_default(),
@@ -595,11 +594,13 @@ impl QueryService {
 
     pub async fn get_tx_info(&self, hash: H256) -> Result<TxInfo, LightError> {
         debug!("get_tx_info hash={:?}", hash);
+        let revision = self.handler.witnesses.decisions.revision();
 
         // Note: if a transaction does not exist, we fail with timeout, as
         //       peers cannot provide non-existence proofs for transactions.
         // FIXME: is there a better way?
         let TxInfoValidated {
+            epoch,
             tx,
             receipt,
             tx_index,
@@ -614,6 +615,7 @@ impl QueryService {
             .and_then(|e| self.handler.witnesses.root_hashes_of(e).ok())
             .map(|roots| roots.state_root_hash);
 
+        self.check_revision(revision, epoch)?;
         Ok(TxInfo {
             tx,
             maybe_block_number,
@@ -752,6 +754,11 @@ impl QueryService {
             .block_hashes_in(epoch)
             .map_err(|e| format!("{}", e))?;
 
+        if hashes.len() != receipts.len() {
+            return Err(format!(
+                "Block and receipt counts differ in epoch {epoch}"
+            ));
+        }
         receipts.reverse();
         hashes.reverse();
 
@@ -912,16 +919,40 @@ impl QueryService {
         }
     }
 
+    pub fn current_revision(&self) -> u64 {
+        self.handler.witnesses.decisions.revision()
+    }
+
+    pub fn check_revision(
+        &self, revision: u64, epoch: u64,
+    ) -> Result<(), LightError> {
+        let height = epoch.saturating_add(DEFERRED_STATE_EPOCH_COUNT);
+        if !self
+            .handler
+            .witnesses
+            .decisions
+            .unchanged_through(revision, height)
+        {
+            return Err(LightError::InternalError(
+                "Pivot changed during light query".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn get_logs(
         &self, filter: LogFilter,
     ) -> Result<Vec<LocalizedLogEntry>, LightError> {
         debug!("get_logs filter = {:?}", filter);
+        let revision = self.handler.witnesses.decisions.revision();
 
         // find epochs and blocks to match against
         let (epochs, block_filter) = self
             .get_filter_epochs(&filter)
             .map_err(|e| format!("{}", e))?;
 
+        // Both filter variants return epochs in descending order.
+        let highest = epochs.first().copied();
         debug!("Executing filter on epochs {:?}", epochs);
 
         // construct blooms for matching epochs
@@ -948,8 +979,8 @@ impl QueryService {
         // TryStream<T> = futures::stream::TryStream<Ok = T, Error = String>
         // TryFuture<T> = futures::future::TryFuture<Ok = T, Error = String>
         let stream =
-            // process epochs one by one
-            stream::iter(epochs)
+            // Genesis has a header but no transaction receipts or logs.
+            stream::iter(epochs.into_iter().filter(|&epoch| epoch != 0))
             // --> Stream<u64>
 
             // retrieve blooms
@@ -1012,17 +1043,13 @@ impl QueryService {
             .buffered(LOG_FILTERING_LOOKAHEAD)
             // --> TryStream<(LocalizedLogEntry, Vec<SignedTransaction>)>
 
-            .map_ok(|(mut log, txs)| {
+            .and_then(|(mut log, txs)| async move {
                 debug!("processing log = {:?} txs = {:?}", log, txs);
-
-                // at this point, we're trying to retrieve a block tx based on verified
-                // bloom, receipt, and tx information. if all the verifications passed
-                // before, then we must have the corresponding tx in this block.
-                assert!(log.transaction_index < txs.len());
-
-                // set tx hash
-                log.transaction_hash = txs[log.transaction_index].hash();
-                log
+                let tx = txs.get(log.transaction_index).ok_or_else(|| {
+                    LightError::InternalError("Receipt does not match block transactions".into())
+                })?;
+                log.transaction_hash = tx.hash();
+                Ok(log)
             })
             // Limit logs can return
             .take(self.consensus.config().get_logs_filter_max_limit.unwrap_or(usize::MAX - 1) + 1)
@@ -1030,6 +1057,9 @@ impl QueryService {
         // --> TryFuture<Vec<LocalizedLogEntry>>
 
         let mut matching: Vec<_> = stream.await?;
+        if let Some(epoch) = highest {
+            self.check_revision(revision, epoch)?;
+        }
         matching.reverse();
         debug!("Collected matching logs = {:?}", matching);
         Ok(matching)

@@ -1409,6 +1409,14 @@ impl ConsensusNewBlockHandler {
             );
         }
 
+        let capped_fork_at = max(inner.cur_era_stable_height + 1, fork_at);
+        if pivot_changed
+            && !extend_pivot
+            && matches!(self.node_type, NodeType::Light)
+        {
+            self.blame_verifier.lock().revert_from(capped_fork_at);
+        }
+
         // Only process blocks in the subtree of stable
         if (inner.arena[me].height <= inner.cur_era_stable_height
             || (inner.arena[me].height > inner.cur_era_stable_height
@@ -1438,10 +1446,6 @@ impl ConsensusNewBlockHandler {
             );
             return;
         }
-        // Note that only pivot chain height after the capped_fork_at needs to
-        // update execution state.
-        let capped_fork_at = max(inner.cur_era_stable_height + 1, fork_at);
-
         inner.adjust_difficulty(*inner.pivot_chain.last().expect("not empty"));
         if me % CONFIRMATION_METER_UPDATE_FREQUENCY == 0 || pivot_changed {
             meter.update_confirmation_risks(inner);
@@ -1589,13 +1593,10 @@ impl ConsensusNewBlockHandler {
 
             // send epoch to pub-sub layer
             self.epochs_sender.send((epoch_number, epoch_hashes));
+        }
 
-            // send epoch to blame verifier
-            if let NodeType::Light = self.node_type {
-                // ConsensusNewBlockHandler is single-threaded,
-                // lock should always succeed.
-                self.blame_verifier.lock().process(inner, epoch_number);
-            }
+        if from < to && matches!(self.node_type, NodeType::Light) {
+            self.blame_verifier.lock().advance(inner);
         }
 
         // If we are inserting header only, we will skip execution and

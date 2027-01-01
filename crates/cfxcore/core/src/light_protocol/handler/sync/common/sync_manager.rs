@@ -105,12 +105,15 @@ where
         }
     }
 
+    pub fn request_id(&self, key: &Key) -> Option<RequestId> {
+        self.in_flight.read().get(key).map(|req| req.request_id)
+    }
+
     #[inline]
     pub fn check_if_requested(
         &self, peer: &NodeId, request_id: RequestId, key: &Key,
     ) -> Result<Option<RequestId>, Error> {
-        let id = match self.in_flight.read().get(&key).map(|req| req.request_id)
-        {
+        let id = match self.request_id(key) {
             Some(id) if id == request_id => return Ok(Some(id)),
             x => x,
         };
@@ -140,6 +143,14 @@ where
     #[inline]
     pub fn remove_in_flight(&self, key: &Key) {
         self.in_flight.write().remove(&key);
+    }
+
+    /// Filter both collections under the same lock order as `sync`.
+    pub fn retain_requests(&self, keep: impl Fn(&Key) -> bool) {
+        let mut in_flight = self.in_flight.write();
+        let mut waiting = self.waiting.write();
+        in_flight.retain(|key, _| keep(key));
+        waiting.retain(keep);
     }
 
     #[inline]

@@ -931,14 +931,28 @@ impl RpcImpl {
             return Err(invalid_params_msg(&format!("storage_limit has to be within the range of u64 but {} supplied!", storage_limit)));
         }
 
+        let revision = light.current_revision();
+        let epoch_height = light
+            .get_height_from_epoch_number(epoch)
+            .map_err(into_rpc_err)?;
+        let resolved_epoch = primitives::EpochNumber::Number(epoch_height);
+
         // retrieve accounts and sponsor info in parallel
         let (user_account, contract_account, is_sponsored) = future::try_join3(
-            light.get_account(epoch.clone(), account_addr),
-            light.get_account(epoch.clone(), contract_addr),
-            light.is_user_sponsored(epoch, contract_addr, account_addr),
+            light.get_account(resolved_epoch.clone(), account_addr),
+            light.get_account(resolved_epoch.clone(), contract_addr),
+            light.is_user_sponsored(
+                resolved_epoch,
+                contract_addr,
+                account_addr,
+            ),
         )
         .await
         .map_err(into_rpc_err)?;
+
+        light
+            .check_revision(revision, epoch_height)
+            .map_err(into_rpc_err)?;
 
         Ok(check_balance_against_transaction(
             user_account,

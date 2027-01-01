@@ -5,7 +5,6 @@
 pub mod sync;
 
 use crate::{
-    block_data_manager::BlockDataManager,
     consensus::SharedConsensusGraph,
     light_protocol::{
         common::{validate_chain_id, FullPeerState, Peers},
@@ -45,6 +44,7 @@ use rlp::Rlp;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
+        mpsc::RecvTimeoutError,
         Arc,
     },
     thread,
@@ -147,6 +147,7 @@ impl Handler {
             consensus.clone(),
             peers.clone(),
             request_id_allocator.clone(),
+            notifications.blame_verification_results.clone(),
         ));
 
         let blooms = Blooms::new(
@@ -206,7 +207,6 @@ impl Handler {
             notifications,
             witnesses.clone(),
             stopped.clone(),
-            consensus.data_manager().clone(),
         ));
 
         Handler {
@@ -234,14 +234,12 @@ impl Handler {
     // this thread will be joined when `Handler` is dropped.
     fn start_witness_worker(
         notifications: Arc<Notifications>, witnesses: Arc<Witnesses>,
-        stopped: Arc<AtomicBool>, data_man: Arc<BlockDataManager>,
+        stopped: Arc<AtomicBool>,
     ) -> thread::JoinHandle<()> {
+        let receiver = notifications.blame_verification_results.take_receiver();
         thread::Builder::new()
             .name("Witness Worker".into())
             .spawn(move || {
-                let mut receiver =
-                    notifications.blame_verification_results.subscribe();
-
                 loop {
                     // `stopped` is set during Drop
                     if stopped.load(Ordering::SeqCst) {
@@ -251,58 +249,11 @@ impl Handler {
                     // receive next item from channel
                     let wait_for = Duration::from_secs(1);
 
-                    let (height, maybe_witness) =
-                        match receiver.recv_with_timeout(wait_for) {
-                            Err(_) => continue, // channel empty, try again
-                            Ok(None) => return, // sender dropped, terminate
-                            Ok(Some(val)) => val,
-                        };
-
-                    trace!(
-                        "Witness worker received: height = {:?}, maybe_witness = {:?}",
-                        height, maybe_witness
-                    );
-
-                    // avoid serving stale roots from db
-                    //
-                    //                 blame
-                    //              ............
-                    //              v          |
-                    //             ---        ---
-                    //         .- | B | <--- | C | <--- ...
-                    //  ---    |   ---        ---
-                    // | A | <-*
-                    //  ---    |   ---
-                    //         .- | D | <--- ...
-                    //             ---
-                    //              ^
-                    //          height = X
-                    //
-                    // we receive A, B, C, ..., A, D (chain reorg),
-                    // we stored the verified roots of B on disk,
-                    // after chain reorg, height X is not blamed anymore
-                    // --> need to make sure to serve correct roots directly from
-                    //     header D instead of the stale roots retrieved for B
-                    data_man.remove_blamed_header_verified_roots(height);
-
-                    // handle witness
-                    match maybe_witness {
-                        // request witness for blamed headers [height..=w];
-                        // pass the authoritative `height`, not `w`'s unchecked
-                        // `blame` field (which could underflow).
-                        Some(w) => {
-                            debug!("Requesting witness at height {}", w);
-                            witnesses.request(height, w);
-                        }
-
-                        // for non-blamed headers, we will serve roots from disk
-                        None => {
-                            // `height` might have been blamed before a chain reorg
-                            witnesses.in_flight.write().remove(&height);
-                        }
+                    match receiver.recv_timeout(wait_for) {
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(decision) => witnesses.update_witness(decision),
                     }
-
-                    *witnesses.height_of_latest_verified_header.write() = height;
                 }
             })
             .expect("Starting the Witness Worker should succeed")

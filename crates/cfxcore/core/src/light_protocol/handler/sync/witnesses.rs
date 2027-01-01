@@ -7,6 +7,7 @@ use crate::{
     block_data_manager::{
         block_data_types::BlamedHeaderVerifiedRoots, BlockDataManager,
     },
+    channel::{BlameVerification, BlameVerificationChannel},
     consensus::SharedConsensusGraph,
     light_protocol::{
         common::{FullPeerState, LedgerInfo, Peers},
@@ -26,7 +27,7 @@ use cfx_parameters::{
 use cfx_types::H256;
 use network::{node_table::NodeId, NetworkContext};
 use parking_lot::RwLock;
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -56,18 +57,35 @@ impl From<BlamedHeaderVerifiedRoots> for VerifiedRoots {
 // prioritize lower epochs
 type MissingWitness = KeyReverseOrdered<u64>;
 
+#[derive(Default)]
+struct WitnessState {
+    latest: u64,
+    // Disjoint ranges keyed by the height of the selected witness.
+    // A malformed local witness blocks the range but cannot be requested.
+    pending: BTreeMap<u64, (u64, Option<H256>)>,
+}
+
+impl WitnessState {
+    fn is_pending(&self, height: u64) -> bool {
+        // Only the first range ending at or above height can cover it.
+        self.pending
+            .range(height..)
+            .next()
+            .is_some_and(|(_, (first, _))| *first <= height)
+    }
+
+    fn witness(&self, height: u64) -> Option<(u64, H256)> {
+        let &(first, hash) = self.pending.get(&height)?;
+        Some((first, hash?))
+    }
+}
+
 pub struct Witnesses {
     // block data manager
     data_man: Arc<BlockDataManager>,
 
-    // height of the latest header for which we have trusted information
-    pub height_of_latest_verified_header: RwLock<u64>,
-
-    // collection used to track the heights for which we have requested
-    // witnesses. e.g. if header 3 is blamed by header 4, we will request
-    // witness 4 and insert both 3 and 4 into `in_flight` (as opposed to
-    // `sync_manager.in_flight` that will only contain 4).
-    pub in_flight: RwLock<HashSet<u64>>,
+    state: RwLock<WitnessState>,
+    pub(in crate::light_protocol) decisions: Arc<BlameVerificationChannel>,
 
     // helper API for retrieving ledger information
     ledger: LedgerInfo,
@@ -83,18 +101,17 @@ impl Witnesses {
     pub fn new(
         consensus: SharedConsensusGraph, peers: Arc<Peers<FullPeerState>>,
         request_id_allocator: Arc<UniqueId>,
+        decisions: Arc<BlameVerificationChannel>,
     ) -> Self {
         let data_man = consensus.data_manager().clone();
-        let height_of_latest_verified_header = RwLock::new(0);
-        let in_flight = RwLock::new(HashSet::new());
         let ledger = LedgerInfo::new(consensus.clone());
         let sync_manager =
             SyncManager::new(peers.clone(), msgid::GET_WITNESS_INFO);
 
         Witnesses {
             data_man,
-            height_of_latest_verified_header,
-            in_flight,
+            state: RwLock::default(),
+            decisions,
             ledger,
             request_id_allocator,
             sync_manager,
@@ -103,7 +120,8 @@ impl Witnesses {
 
     #[inline]
     pub fn latest_verified(&self) -> u64 {
-        *self.height_of_latest_verified_header.read()
+        let state = self.state.read();
+        state.latest.min(self.decisions.height_limit())
     }
 
     pub fn print_stats(&self) {
@@ -118,36 +136,40 @@ impl Witnesses {
     }
 
     /// Get root hashes for `epoch` from local cache.
-    #[inline]
     pub fn root_hashes_of(&self, epoch: u64) -> Result<VerifiedRoots> {
         let height = epoch + DEFERRED_STATE_EPOCH_COUNT;
-
-        if height > *self.height_of_latest_verified_header.read() {
+        // Keep the same view through the cache read and header fallback.
+        let state = self.state.read();
+        if height > state.latest || state.is_pending(height) {
             bail!(Error::WitnessUnavailable { epoch });
         }
 
-        match self.data_man.verified_blamed_roots_by_height(height) {
-            Some(roots) => Ok(roots.into()),
-            None => {
-                // we set `height_of_latest_verified_header` before receiving
-                // the response for blamed headers. thus, in some cases, `None`
-                // might mean *haven't received yet* instead of *not blamed*.
-                if self.in_flight.read().contains(&height) {
-                    bail!(Error::WitnessUnavailable { epoch });
-                }
-
-                let header = self
-                    .ledger
-                    .pivot_header_of(height)
-                    .expect("pivot header should exist");
-
-                Ok(VerifiedRoots {
-                    state_root_hash: *header.deferred_state_root(),
-                    receipts_root_hash: *header.deferred_receipts_root(),
-                    logs_bloom_hash: *header.deferred_logs_bloom_hash(),
-                })
+        let roots = if let Some(roots) =
+            self.data_man.verified_blamed_roots_by_height(height)
+        {
+            roots.into()
+        } else {
+            let header = self
+                .ledger
+                .pivot_header_of(height)
+                .map_err(|_| Error::WitnessUnavailable { epoch })?;
+            // A blaming header commits to vectors of roots.
+            if header.blame() != 0 {
+                bail!(Error::WitnessUnavailable { epoch });
             }
+
+            VerifiedRoots {
+                state_root_hash: *header.deferred_state_root(),
+                receipts_root_hash: *header.deferred_receipts_root(),
+                logs_bloom_hash: *header.deferred_logs_bloom_hash(),
+            }
+        };
+        // Consensus can publish a rewind while the worker is still waiting
+        // for our read lock. Check after both the cache and header reads.
+        if height > self.decisions.height_limit() {
+            bail!(Error::WitnessUnavailable { epoch });
         }
+        Ok(roots)
     }
 
     /// Lowest pivot height the header at `witness` vouches for (`witness -
@@ -161,99 +183,48 @@ impl Witnesses {
         }
     }
 
-    #[inline]
-    pub fn request(&self, first_blamed_height: u64, witness: u64) {
-        // Mark the blamed range in-flight (so `root_hashes_of` reports it
-        // unavailable until verified) from the authoritative lower bound, not
-        // `witness - header.blame()`: `blame` is unchecked and could underflow.
-        {
-            let mut in_flight = self.in_flight.write();
-            for h in first_blamed_height..=witness {
-                in_flight.insert(h);
+    pub fn update_witness(&self, decision: BlameVerification) {
+        match decision {
+            BlameVerification::RevertFrom(first) => {
+                let mut state = self.state.write();
+                // The verifier always restarts at a range boundary, even
+                // when it cannot select a replacement yet.
+                state.latest = state.latest.min(first.saturating_sub(1));
+                if !state.pending.split_off(&first).is_empty() {
+                    // Retire queued and in-flight work before acknowledging.
+                    self.sync_manager.retain_requests(|height| *height < first);
+                }
+                self.decisions.rewind_applied();
+            }
+            BlameVerification::Unblamed(height) => {
+                // This worker publishes heights in order. Until publication
+                // the new height is invisible, so old readers need not wait
+                // for the database write.
+                self.data_man.remove_blamed_header_verified_roots(height);
+                self.state.write().latest = height;
+            }
+            BlameVerification::CoveredThrough(height) => {
+                self.state.write().latest = height
+            }
+            BlameVerification::Witness { first, header } => {
+                let height = header.height();
+                let blame = u64::from(header.blame());
+                self.data_man.remove_blamed_header_verified_roots(first);
+                let hash = Self::lowest_blamed_height(height, blame)
+                    .filter(|&start| start <= first)
+                    .map(|_| header.hash());
+                let mut state = self.state.write();
+                state.pending.insert(height, (first, hash));
+                state.latest = first;
+                if hash.is_some() {
+                    // A new assignment needs a fresh ID.
+                    self.sync_manager.remove_in_flight(&height);
+                    self.sync_manager.insert_waiting(std::iter::once(
+                        MissingWitness::new(height),
+                    ));
+                }
             }
         }
-
-        let blame = self
-            .ledger
-            .pivot_header_of(witness)
-            .expect("Pivot header should exist")
-            .blame() as u64;
-
-        // A malformed local header can't be satisfied by an honest peer, and
-        // requesting it would demote peers whose valid response fails to match
-        // it. Leave the range in-flight (unavailable) until a reorg
-        // re-verifies.
-        if Self::lowest_blamed_height(witness, blame).is_none() {
-            debug!(
-                "Not requesting witness at height {}: local pivot header blames \
-                 genesis or earlier (blame = {})",
-                witness, blame
-            );
-            return;
-        }
-
-        let missing = MissingWitness::new(witness);
-        self.sync_manager.insert_waiting(std::iter::once(missing));
-    }
-
-    fn handle_witness_info(&self, item: WitnessInfoWithHeight) -> Result<()> {
-        let witness = item.height;
-        let state_roots = item.state_root_hashes;
-        let receipts = item.receipt_hashes;
-        let blooms = item.bloom_hashes;
-
-        // validate hashes
-        let header = self.ledger.pivot_header_of(witness)?;
-        LedgerProof::StateRoot(state_roots.clone()).validate(&header)?;
-        LedgerProof::ReceiptsRoot(receipts.clone()).validate(&header)?;
-        LedgerProof::LogsBloomHash(blooms.clone()).validate(&header)?;
-
-        // the previous validation should not pass if this is not true
-        assert!(state_roots.len() == receipts.len());
-        assert!(receipts.len() == blooms.len());
-
-        // if we only get one root, that means that the witness is not blaming
-        // any previous headers.
-        if state_roots.len() == 1 {
-            error!("Received witness info of length 1 for height {}", witness);
-            return Ok(());
-        }
-
-        // `witness - ii` below underflows if `blame >= witness`, which means
-        // our *local* header is malformed (e.g. after a reorg the proof
-        // happens to match) — local invalid state, not peer misconduct,
-        // so skip without punishing the peer.
-        let blame = header.blame() as u64;
-        if Self::lowest_blamed_height(witness, blame).is_none() {
-            debug!(
-                "Skipping witness info at height {}: local pivot header blames \
-                 genesis or earlier (blame = {})",
-                witness, blame
-            );
-            return Ok(());
-        }
-
-        let mut in_flight = self.in_flight.write();
-
-        // handle valid hashes
-        for ii in 0..state_roots.len() as u64 {
-            // find corresponding epoch (safe: `witness > blame`, guarded above)
-            let height = witness - ii;
-
-            // insert into db
-            let r = BlamedHeaderVerifiedRoots {
-                deferred_state_root: state_roots[ii as usize],
-                deferred_receipts_root: receipts[ii as usize],
-                deferred_logs_bloom_hash: blooms[ii as usize],
-            };
-
-            self.data_man.insert_blamed_header_verified_roots(height, r);
-
-            // signal receipt
-            in_flight.remove(&height);
-        }
-
-        Ok(())
     }
 
     pub fn receive(
@@ -261,42 +232,66 @@ impl Witnesses {
         witnesses: impl Iterator<Item = WitnessInfoWithHeight>,
     ) -> Result<()> {
         for item in witnesses {
-            trace!("Validating witness info {:?}", item);
-
-            match self.sync_manager.check_if_requested(
-                peer,
-                id,
-                &item.height,
-            )? {
-                None => continue,
-                Some(_) => self.validate_and_store(item)?,
+            let height = item.height;
+            if self.sync_manager.check_if_requested(peer, id, &height)?
+                != Some(id)
+            {
+                continue;
+            }
+            let Some((first, hash)) = self.state.read().witness(height) else {
+                continue;
             };
+
+            let Some(header) = self.data_man.block_header_by_hash(&hash) else {
+                continue;
+            };
+
+            // Check the complete vectors against the exact selected header
+            // outside the lock, even if only a suffix was requested.
+            let proofs = [
+                LedgerProof::StateRoot(item.state_root_hashes),
+                LedgerProof::ReceiptsRoot(item.receipt_hashes),
+                LedgerProof::LogsBloomHash(item.bloom_hashes),
+            ];
+            let validation =
+                proofs.iter().try_for_each(|p| p.validate(&header));
+
+            let mut state = self.state.write();
+            if self.sync_manager.request_id(&height) != Some(id) {
+                continue;
+            }
+            // Discard obsolete errors as well as obsolete roots.
+            if self.ledger.pivot_hash_of(height).ok() != Some(hash) {
+                continue;
+            }
+            validation?;
+            let [state_roots, receipts, blooms] = proofs;
+            for h in first..=height {
+                let index = (height - h) as usize;
+                let roots = BlamedHeaderVerifiedRoots {
+                    deferred_state_root: state_roots[index],
+                    deferred_receipts_root: receipts[index],
+                    deferred_logs_bloom_hash: blooms[index],
+                };
+                self.data_man.insert_blamed_header_verified_roots(h, roots);
+            }
+            state.pending.remove(&height);
+            self.sync_manager.remove_in_flight(&height);
         }
-
         Ok(())
     }
 
-    #[inline]
-    pub fn validate_and_store(
-        &self, item: WitnessInfoWithHeight,
-    ) -> Result<()> {
-        let witness = item.height;
+    pub fn clean_up(&self) { self.retry_timed_out(*WITNESS_REQUEST_TIMEOUT); }
 
-        // validate and store
-        self.handle_witness_info(item)?;
-
-        // signal receipt
-        self.sync_manager.remove_in_flight(&witness);
-
-        Ok(())
-    }
-
-    #[inline]
-    pub fn clean_up(&self) {
-        let timeout = *WITNESS_REQUEST_TIMEOUT;
-        let witnesses = self.sync_manager.remove_timeout_requests(timeout);
-        trace!("Timeout witnesses ({}): {:?}", witnesses.len(), witnesses);
-        self.sync_manager.insert_waiting(witnesses.into_iter());
+    fn retry_timed_out(&self, timeout: Duration) {
+        let state = self.state.read();
+        let mut expired = self.sync_manager.remove_timeout_requests(timeout);
+        expired.retain(|item| {
+            state.witness(item.key).is_some_and(|(_, hash)| {
+                self.ledger.pivot_hash_of(item.key).ok() == Some(hash)
+            })
+        });
+        self.sync_manager.insert_waiting(expired.into_iter());
     }
 
     #[inline]
@@ -333,6 +328,115 @@ impl Witnesses {
             |peer, witnesses| self.send_request(io, peer, witnesses),
         );
     }
+}
+
+#[test]
+fn witness_roots_and_requests_follow_the_pivot() {
+    use crate::{
+        sync::utils::{extend_light_chain, initialize_light_graph},
+        Notifications,
+    };
+    use cfx_parameters::light::BLAME_CHECK_OFFSET;
+    use primitives::BlockHeaderBuilder;
+    use BlameVerification::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let notifications = Notifications::init();
+    let channel = notifications.blame_verification_results.clone();
+    let rx = channel.take_receiver();
+    let (_, graph) =
+        initialize_light_graph(dir.path().to_str().unwrap(), notifications);
+    let peers = Arc::new(Peers::new());
+    let peer = NodeId::default();
+    peers.insert(peer);
+    let w = Witnesses::new(
+        graph.clone(),
+        peers,
+        Arc::new(UniqueId::new()),
+        channel.clone(),
+    );
+    let first = DEFERRED_STATE_EPOCH_COUNT;
+    let height = first + 1;
+    let tip = BLAME_CHECK_OFFSET;
+    let extend = |from, to, tag| {
+        let hashes = [tag, 7].map(H256::repeat_byte).to_vec();
+        let root = BlockHeaderBuilder::compute_blame_state_root_vec_root(
+            hashes.clone(),
+        );
+        extend_light_chain(&graph, from, to, |h, header| {
+            header.with_nonce(h.into());
+            if h == height {
+                header
+                    .with_blame(1)
+                    .with_deferred_state_root(root)
+                    .with_deferred_receipts_root(root)
+                    .with_deferred_logs_bloom_hash(root);
+            }
+        });
+        WitnessInfoWithHeight {
+            height,
+            state_root_hashes: hashes.clone(),
+            receipt_hashes: hashes.clone(),
+            bloom_hashes: hashes,
+        }
+    };
+    let apply = || rx.try_iter().for_each(|d| w.update_witness(d));
+    let root = |epoch| w.root_hashes_of(epoch).map(|r| r.state_root_hash);
+    let dispatch = |id| {
+        w.sync_manager.sync(1, 1, |_, keys| {
+            assert_eq!(keys, [height]);
+            Ok(Some(id))
+        });
+        assert_eq!(w.sync_manager.request_id(&height), Some(id));
+    };
+    let receive = |id, item| w.receive(&peer, id, std::iter::once(item));
+
+    let old = extend(1, tip, 4);
+    apply();
+    dispatch(1);
+    receive(1, old.clone()).unwrap();
+    assert_eq!(root(0).unwrap(), H256::repeat_byte(7));
+    assert!(root(1).is_err()); // Not old enough despite having a proof.
+    extend(tip + 1, tip + 1, 4);
+    apply();
+    assert_eq!(root(1).unwrap(), H256::repeat_byte(4));
+
+    // Replay a suffix. Its pending proof hides the old row, not the prefix.
+    let header = Arc::new(w.ledger.pivot_header_of(height).unwrap());
+    let suffix = Witness {
+        first: height,
+        header,
+    };
+    channel.send(RevertFrom(height));
+    assert!(root(1).is_err());
+    assert!(root(0).is_ok());
+    apply();
+    w.update_witness(suffix.clone());
+    channel.send(RevertFrom(height));
+    apply();
+    assert_eq!(w.sync_manager.num_waiting(), 0);
+    w.update_witness(suffix);
+    dispatch(2);
+
+    // Consensus publishes invalidation before the worker processes the fork.
+    let replacement = extend(height, tip + 2, 10);
+    assert!(root(0).is_err());
+    receive(2, old.clone()).unwrap();
+    apply();
+    assert!(root(0).is_err() && root(1).is_err());
+    dispatch(3);
+    receive(2, old.clone()).unwrap();
+    assert_eq!(w.sync_manager.request_id(&height), Some(3));
+    w.retry_timed_out(Duration::ZERO);
+    dispatch(4);
+    assert!(matches!(
+        receive(4, old),
+        Err(Error::InvalidWitnessRoot { .. })
+    ));
+    receive(4, replacement).unwrap();
+    assert_eq!(root(1).unwrap(), H256::repeat_byte(10));
+    w.data_man.remove_blamed_header_verified_roots(height);
+    assert!(matches!(root(1), Err(Error::WitnessUnavailable { .. })));
 }
 
 #[cfg(test)]

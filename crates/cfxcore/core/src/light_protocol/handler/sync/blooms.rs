@@ -3,12 +3,10 @@
 // See http://www.gnu.org/licenses/
 
 use cfx_types::Bloom;
-use lru_time_cache::LruCache;
-use parking_lot::RwLock;
 use std::{future::Future, sync::Arc};
 
 use super::{
-    common::{FutureItem, KeyOrdered, PendingItem, SyncManager},
+    common::{KeyOrdered, SyncManager, WitnessCache},
     witnesses::Witnesses,
 };
 use crate::{
@@ -22,10 +20,8 @@ use crate::{
     UniqueId,
 };
 use cfx_parameters::light::{
-    BLOOM_REQUEST_BATCH_SIZE, BLOOM_REQUEST_TIMEOUT, CACHE_TIMEOUT,
-    MAX_BLOOMS_IN_FLIGHT,
+    BLOOM_REQUEST_BATCH_SIZE, BLOOM_REQUEST_TIMEOUT, MAX_BLOOMS_IN_FLIGHT,
 };
-use futures::future::FutureExt;
 use network::{node_table::NodeId, NetworkContext};
 
 #[derive(Debug)]
@@ -39,8 +35,6 @@ struct Statistics {
 // prioritize higher epochs
 type MissingBloom = KeyOrdered<u64>;
 
-type PendingBloom = PendingItem<Bloom, ClonableError>;
-
 pub struct Blooms {
     // series of unique request ids
     request_id_allocator: Arc<UniqueId>,
@@ -49,7 +43,7 @@ pub struct Blooms {
     sync_manager: SyncManager<u64, MissingBloom>,
 
     // bloom filters received from full node
-    verified: Arc<RwLock<LruCache<u64, PendingBloom>>>,
+    verified: WitnessCache<u64, Bloom>,
 
     // witness sync manager
     witnesses: Arc<Witnesses>,
@@ -62,8 +56,7 @@ impl Blooms {
     ) -> Self {
         let sync_manager = SyncManager::new(peers.clone(), msgid::GET_BLOOMS);
 
-        let cache = LruCache::with_expiry_duration(*CACHE_TIMEOUT);
-        let verified = Arc::new(RwLock::new(cache));
+        let verified = WitnessCache::new(witnesses.decisions.clone());
 
         Blooms {
             request_id_allocator,
@@ -78,7 +71,7 @@ impl Blooms {
         debug!(
             "bloom sync statistics: {:?}",
             Statistics {
-                cached: self.verified.read().len(),
+                cached: self.verified.len(),
                 in_flight: self.sync_manager.num_in_flight(),
                 waiting: self.sync_manager.num_waiting(),
             }
@@ -87,24 +80,15 @@ impl Blooms {
 
     #[inline]
     pub fn request(&self, epoch: u64) -> impl Future<Output = Result<Bloom>> {
-        let mut verified = self.verified.write();
-
         if epoch == 0 {
-            verified.insert(0, PendingItem::ready(Bloom::zero()));
+            return futures::future::Either::Left(futures::future::ready(Ok(
+                Bloom::zero(),
+            )));
         }
-
-        if !verified.contains_key(&epoch) {
+        futures::future::Either::Right(self.verified.request(epoch, &|| {
             let missing = MissingBloom::new(epoch);
             self.sync_manager.insert_waiting(std::iter::once(missing));
-        }
-
-        verified
-            .entry(epoch)
-            .or_insert(PendingItem::pending())
-            .clear_error();
-
-        FutureItem::new(epoch, self.verified.clone())
-            .map(|res| res.map_err(|e| e.into()))
+        }))
     }
 
     #[inline]
@@ -126,30 +110,15 @@ impl Blooms {
 
     #[inline]
     pub fn validate_and_store(&self, epoch: u64, bloom: Bloom) -> Result<()> {
-        // validate bloom
-        if let Err(e) = self.validate_bloom(epoch, bloom) {
-            // forward error to both rpc caller(s) and sync handler
-            // so we need to make it clonable
-            let e = ClonableError::from(e);
-
-            self.verified
-                .write()
-                .entry(epoch)
-                .or_insert(PendingItem::pending())
-                .set_error(e.clone());
-
-            bail!(e);
-        }
-
-        // store bloom by epoch
-        self.verified
-            .write()
-            .entry(epoch)
-            .or_insert(PendingItem::pending())
-            .set(bloom);
-
-        self.sync_manager.remove_in_flight(&epoch);
-        Ok(())
+        self.verified.validate_and_store(
+            epoch,
+            epoch,
+            || {
+                self.validate_bloom(epoch, bloom)?;
+                Ok(bloom)
+            },
+            || self.sync_manager.remove_in_flight(&epoch),
+        )
     }
 
     #[inline]
@@ -161,7 +130,7 @@ impl Blooms {
         self.sync_manager.insert_waiting(blooms.into_iter());
 
         // trigger cache cleanup
-        self.verified.write().get(&Default::default());
+        self.verified.clean_up();
     }
 
     #[inline]

@@ -3,7 +3,7 @@
 // See http://www.gnu.org/licenses/
 
 use super::{
-    common::{FutureItem, PendingItem, SyncManager, TimeOrdered},
+    common::{SyncManager, TimeOrdered, WitnessCache},
     Witnesses,
 };
 use crate::{
@@ -20,14 +20,10 @@ use crate::{
     UniqueId,
 };
 use cfx_parameters::light::{
-    CACHE_TIMEOUT, MAX_TX_INFOS_IN_FLIGHT, TX_INFO_REQUEST_BATCH_SIZE,
-    TX_INFO_REQUEST_TIMEOUT,
+    MAX_TX_INFOS_IN_FLIGHT, TX_INFO_REQUEST_BATCH_SIZE, TX_INFO_REQUEST_TIMEOUT,
 };
 use cfx_types::{H256, U256};
-use futures::future::FutureExt;
-use lru_time_cache::LruCache;
 use network::{node_table::NodeId, NetworkContext};
-use parking_lot::RwLock;
 use primitives::{
     Receipt, SignedTransaction, TransactionIndex, TransactionStatus,
 };
@@ -46,13 +42,12 @@ type MissingTxInfo = TimeOrdered<H256>;
 
 #[derive(Clone)]
 pub struct TxInfoValidated {
+    pub epoch: u64,
     pub tx: SignedTransaction,
     pub receipt: Receipt,
     pub tx_index: TransactionIndex,
     pub prior_gas_used: U256,
 }
-
-type PendingTxInfo = PendingItem<TxInfoValidated, ClonableError>;
 
 pub struct TxInfos {
     // helper API for retrieving ledger information
@@ -65,7 +60,7 @@ pub struct TxInfos {
     sync_manager: SyncManager<H256, MissingTxInfo>,
 
     // block txs received from full node
-    verified: Arc<RwLock<LruCache<H256, PendingTxInfo>>>,
+    verified: WitnessCache<H256, TxInfoValidated>,
 
     // witness sync manager
     pub witnesses: Arc<Witnesses>,
@@ -79,8 +74,7 @@ impl TxInfos {
         let ledger = LedgerInfo::new(consensus.clone());
         let sync_manager = SyncManager::new(peers.clone(), msgid::GET_TX_INFOS);
 
-        let cache = LruCache::with_expiry_duration(*CACHE_TIMEOUT);
-        let verified = Arc::new(RwLock::new(cache));
+        let verified = WitnessCache::new(witnesses.decisions.clone());
 
         TxInfos {
             ledger,
@@ -96,7 +90,7 @@ impl TxInfos {
         debug!(
             "tx info sync statistics: {:?}",
             Statistics {
-                cached: self.verified.read().len(),
+                cached: self.verified.len(),
                 in_flight: self.sync_manager.num_in_flight(),
                 waiting: self.sync_manager.num_waiting(),
             }
@@ -107,23 +101,13 @@ impl TxInfos {
     pub fn request_now(
         &self, io: &dyn NetworkContext, hash: H256,
     ) -> impl Future<Output = Result<TxInfoValidated>> {
-        let mut verified = self.verified.write();
-
-        if !verified.contains_key(&hash) {
+        self.verified.request(hash, &|| {
             let missing = std::iter::once(MissingTxInfo::new(hash));
 
             self.sync_manager.request_now(missing, |peer, hashes| {
                 self.send_request(io, peer, hashes)
             });
-        }
-
-        verified
-            .entry(hash)
-            .or_insert(PendingItem::pending())
-            .clear_error();
-
-        FutureItem::new(hash, self.verified.clone())
-            .map(|res| res.map_err(|e| e.into()))
+        })
     }
 
     #[inline]
@@ -149,28 +133,16 @@ impl TxInfos {
 
     #[inline]
     fn validate_and_store(&self, info: TxInfo) -> Result<()> {
-        let tx_hash = info.tx.hash();
-
-        // validate bloom
-        if let Err(e) = self.validate_and_store_tx_info(info) {
-            // forward error to both rpc caller(s) and sync handler
-            // so we need to make it clonable
-            let e = ClonableError::from(e);
-
-            self.verified
-                .write()
-                .entry(tx_hash)
-                .or_insert(PendingItem::pending())
-                .set_error(e.clone());
-
-            bail!(e);
-        }
-
-        Ok(())
+        let hash = info.tx.hash();
+        self.verified.validate_and_store(
+            hash,
+            info.epoch,
+            || self.validate_tx_info(info),
+            || self.sync_manager.remove_in_flight(&hash),
+        )
     }
 
-    #[inline]
-    fn validate_and_store_tx_info(&self, info: TxInfo) -> Result<()> {
+    fn validate_tx_info(&self, info: TxInfo) -> Result<TxInfoValidated> {
         let TxInfo {
             epoch,
 
@@ -361,18 +333,13 @@ impl TxInfos {
             rpc_index: None,
         };
 
-        self.verified
-            .write()
-            .entry(tx_hash)
-            .or_insert(PendingItem::pending())
-            .set(TxInfoValidated {
-                tx,
-                receipt,
-                tx_index,
-                prior_gas_used,
-            });
-
-        Ok(())
+        Ok(TxInfoValidated {
+            epoch,
+            tx,
+            receipt,
+            tx_index,
+            prior_gas_used,
+        })
     }
 
     #[inline]
@@ -384,7 +351,7 @@ impl TxInfos {
         self.sync_manager.insert_waiting(infos.into_iter());
 
         // trigger cache cleanup
-        self.verified.write().get(&Default::default());
+        self.verified.clean_up();
     }
 
     #[inline]
@@ -417,5 +384,101 @@ impl TxInfos {
             TX_INFO_REQUEST_BATCH_SIZE,
             |peer, hashes| self.send_request(io, peer, hashes),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        block_data_manager::block_data_types::BlamedHeaderVerifiedRoots,
+        channel::BlameVerification,
+        sync::utils::initialize_light_graph,
+        verification::{
+            compute_epoch_receipt_proof, compute_receipts_root,
+            compute_transaction_proof,
+        },
+        Notifications,
+    };
+    use cfx_parameters::consensus::DEFERRED_STATE_EPOCH_COUNT;
+    use primitives::BlockReceipts;
+    use std::time::Duration;
+
+    #[test]
+    fn only_verified_tx_info_completes_the_request() {
+        let db = tempfile::tempdir().unwrap();
+        let notifications = Notifications::init();
+        let (_, consensus) = initialize_light_graph(
+            db.path().to_str().unwrap(),
+            notifications.clone(),
+        );
+        let peers = Arc::new(Peers::new());
+        let peer = NodeId::default();
+        peers.insert(peer);
+        let ids = Arc::new(UniqueId::new());
+        let witnesses = Arc::new(Witnesses::new(
+            consensus.clone(),
+            peers.clone(),
+            ids.clone(),
+            notifications.blame_verification_results.clone(),
+        ));
+        let infos = TxInfos::new(consensus.clone(), peers, ids, witnesses);
+
+        // Use the genesis transactions with a synthetic set of receipts.
+        let data = consensus.data_manager();
+        let txs = &data.true_genesis.transactions;
+        let receipts = vec![Arc::new(BlockReceipts {
+            receipts: vec![Receipt::default(); txs.len()],
+            block_number: 0,
+            secondary_reward: U256::zero(),
+            tx_execution_error_messages: vec![],
+        })];
+        let proof = compute_epoch_receipt_proof(&receipts, 0, 0);
+        let info = TxInfo {
+            epoch: 0,
+            tx: txs[0].as_ref().clone(),
+            tx_index_in_block: 0,
+            num_txs_in_block: txs.len(),
+            tx_proof: compute_transaction_proof(txs, 0),
+            receipt: receipts[0].receipts[0].clone(),
+            block_index_in_epoch: 0,
+            num_blocks_in_epoch: 1,
+            block_index_proof: proof.block_index_proof,
+            receipt_proof: proof.block_receipt_proof,
+            maybe_prev_receipt: None,
+            maybe_prev_receipt_proof: None,
+        };
+
+        let hash = info.tx.hash();
+        let other = txs[1].hash();
+        let requests = &infos.sync_manager;
+        requests.request_now_from_peer(
+            [hash, other].into_iter().map(MissingTxInfo::new),
+            &peer,
+            |_, _| Ok(Some(1)),
+        );
+
+        // The receipt root is not yet available.
+        assert!(infos.receive(&peer, 1, [info.clone()].into_iter()).is_err());
+        assert_eq!(requests.request_id(&hash), Some(1));
+
+        let height = DEFERRED_STATE_EPOCH_COUNT;
+        data.insert_blamed_header_verified_roots(
+            height,
+            BlamedHeaderVerifiedRoots {
+                deferred_state_root: H256::zero(),
+                deferred_receipts_root: compute_receipts_root(&receipts),
+                deferred_logs_bloom_hash: H256::zero(),
+            },
+        );
+        infos
+            .witnesses
+            .update_witness(BlameVerification::CoveredThrough(height));
+        infos.receive(&peer, 1, [info].into_iter()).unwrap();
+        assert_eq!(infos.verified.get(&hash).unwrap().tx.hash(), hash);
+        assert_eq!(requests.request_id(&hash), None);
+        let expired = requests.remove_timeout_requests(Duration::ZERO);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].key, other);
     }
 }
