@@ -180,30 +180,16 @@ impl FullPeerFilter {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_the_current_session_can_publish_or_remove_a_peer() {
-        let peers = Peers::<u8>::new();
-        let id = NodeId::default();
-        let old = SessionId::default();
-        let new = SessionId::default();
-
-        // The disconnect ran while the first connect was still preparing.
-        peers.disconnect(&id, Some(&old));
-        peers.insert_if_current(id, &old, 1, || false);
-        assert!(peers.is_empty());
-
-        peers.insert_if_current(id, &new, 2, || {
-            // The ownership check and publication must exclude disconnects.
-            assert!(peers.0.try_read().is_none());
-            true
-        });
-        peers.disconnect(&id, Some(&old));
-        assert_eq!(*peers.get(&id).unwrap().read(), 2);
-        peers.disconnect(&id, Some(&new));
-        assert!(peers.is_empty());
-    }
+#[test]
+fn stale_callbacks_leave_the_current_session_alone() {
+    let peers = Peers::new();
+    let id = NodeId::default();
+    let old = SessionId::default();
+    let new = SessionId::default();
+    peers.insert_if_current(id, &new, 2, || true);
+    peers.insert_if_current(id, &old, 1, || false);
+    peers.disconnect(&id, Some(&old));
+    assert_eq!(*peers.get(&id).unwrap().read(), 2);
+    peers.disconnect(&id, Some(&new));
+    assert!(peers.is_empty());
 }

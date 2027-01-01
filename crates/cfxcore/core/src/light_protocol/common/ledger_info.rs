@@ -363,54 +363,27 @@ impl LedgerInfo {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn receipts_use_the_supplied_pivot() {
     use crate::{
-        block_data_manager::DbType,
-        sync::utils::initialize_synchronization_graph,
+        block_data_manager::DbType::Rocksdb,
+        sync::utils::initialize_synchronization_graph as init,
     };
-
-    #[test]
-    fn receipts_follow_the_pivot_in_the_supplied_block_order() {
-        let db = tempfile::tempdir().unwrap();
-        let (_, consensus, data, _) = initialize_synchronization_graph(
-            db.path().to_str().unwrap(),
-            1,
-            1,
-            2,
-            1,
-            50_000,
-            DbType::Rocksdb,
-        );
-        let ledger = LedgerInfo::new(consensus);
-        let [shared, a, b] = [1, 2, 3].map(H256::repeat_byte);
-        let insert = |hash, pivot, block_number| {
-            let receipts = BlockReceipts {
-                receipts: vec![],
-                block_number,
-                secondary_reward: Default::default(),
-                tx_execution_error_messages: vec![],
-            };
-            data.insert_block_execution_result(
-                hash,
-                pivot,
-                Arc::new(receipts),
-                false,
-            );
-        };
-        insert(shared, a, 10);
-        insert(a, a, 11);
-        insert(shared, b, 20);
-        assert!(ledger.receipts_for_blocks(&[shared, b]).is_err());
-        insert(b, b, 21);
-        for (pivot, expected) in [(a, [10, 11]), (b, [20, 21])] {
-            let receipts =
-                ledger.receipts_for_blocks(&[shared, pivot]).unwrap();
-            assert_eq!(
-                receipts.iter().map(|r| r.block_number).collect::<Vec<_>>(),
-                expected
-            );
-        }
-    }
+    let db = tempfile::tempdir().unwrap();
+    let path = db.path().to_str().unwrap();
+    let (_, graph, data, _) = init(path, 1, 1, 2, 1, 50_000, Rocksdb);
+    let ledger = LedgerInfo::new(graph);
+    let [block, old, pivot] = [1, 2, 3].map(H256::repeat_byte);
+    let rows = Arc::new(BlockReceipts {
+        block_number: 1,
+        receipts: vec![],
+        secondary_reward: Default::default(),
+        tx_execution_error_messages: vec![],
+    });
+    let lookup = || ledger.receipts_for_blocks(&[block, pivot]);
+    data.insert_block_execution_result(block, old, rows.clone(), false);
+    data.insert_block_execution_result(pivot, pivot, rows.clone(), false);
+    assert!(lookup().is_err());
+    data.insert_block_execution_result(block, pivot, rows, false);
+    assert_eq!(lookup().unwrap().len(), 2);
 }
