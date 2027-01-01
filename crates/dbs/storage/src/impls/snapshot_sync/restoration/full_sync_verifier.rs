@@ -116,6 +116,13 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
             }
         }
 
+        // Empty values mark deletions in a delta and cannot appear in a full
+        // snapshot.
+        if values.iter().any(Vec::is_empty) {
+            warn!("chunk contains an empty value, rejecting chunk");
+            return Ok(false);
+        }
+
         // Check key monotone.
         if !keys.is_empty() {
             let mut previous = keys.first().unwrap();
@@ -180,7 +187,7 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
             maybe_right_proof,
             maybe_key_range_right_excl.as_ref().map(|v| &**v),
             self.merkle_root.clone(),
-        );
+        )?;
 
         let chunk_rebuilder = chunk_verifier.restore(keys, &values)?;
         if chunk_rebuilder.is_valid {
@@ -258,7 +265,7 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
 
         for (path, mut node) in self.pending_boundary_nodes.drain() {
             let mut subtree_index = BoundarySubtreeIndex {
-                parent_node: node.get_merkle().clone(),
+                parent_path: path,
                 child_index: 0,
             };
             for child_index in 0..CHILDREN_COUNT as u8 {
@@ -274,7 +281,7 @@ impl<SnapshotDbManager: SnapshotDbManagerTrait>
                 }
             }
 
-            snapshot_mpt.write_node(&path, &node)?;
+            snapshot_mpt.write_node(&subtree_index.parent_path, &node)?;
         }
 
         drop(snapshot_mpt);

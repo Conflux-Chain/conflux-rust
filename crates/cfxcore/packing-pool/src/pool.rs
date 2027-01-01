@@ -271,7 +271,7 @@ impl<TX: PackingPoolTransaction> PackingPool<TX> {
                         parent_base_price,
                         min_base_price,
                     );
-                    assert!(base_weight.min_gas_price >= next_price);
+                    assert!(base_weight.min_gas_price >= next_price.unwrap());
                 }
                 gas_limit
             }

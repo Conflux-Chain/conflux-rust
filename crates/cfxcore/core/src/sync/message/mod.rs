@@ -20,7 +20,6 @@ mod heartbeat;
 mod keys;
 mod message;
 mod metrics;
-mod new_block;
 mod new_block_hashes;
 mod snapshot_chunk_request;
 mod snapshot_chunk_response;
@@ -52,7 +51,6 @@ pub use self::{
     heartbeat::Heartbeat,
     keys::{Key, KeyContainer},
     message::{handle_rlp_message, msgid},
-    new_block::NewBlock,
     new_block_hashes::NewBlockHashes,
     snapshot_chunk_request::SnapshotChunkRequest,
     snapshot_chunk_response::SnapshotChunkResponse,

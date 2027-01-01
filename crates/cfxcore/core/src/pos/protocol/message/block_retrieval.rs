@@ -67,16 +67,17 @@ impl Request for BlockRetrievalRpcRequest {
 
 impl Handleable for BlockRetrievalRpcRequest {
     fn handle(self, ctx: &Context) -> Result<(), Error> {
-        let peer_address = ctx.get_peer_account_address()?;
         let req = self.request;
         diem_debug!(
             "Received block retrieval request [block id: {}, request_id: {}]",
             req.block_id(),
             self.request_id
         );
+        let session = ctx.io.session_id().ok_or(Error::UnknownPeer)?;
         let req_with_callback = IncomingBlockRetrievalRequest {
             req,
             peer_id: ctx.peer,
+            session_id: session.clone(),
             request_id: self.request_id,
         };
         // We only keep one pending retrieval with a LIFO style, so if an old
@@ -84,24 +85,45 @@ impl Handleable for BlockRetrievalRpcRequest {
         // sender does not need to wait for timeout.
         let (status_tx, mut status_rx) = oneshot::channel();
         ctx.manager
-            .consensus_network_task
-            .block_retrieval_tx
-            .push_with_feedback(
-                peer_address,
-                req_with_callback,
-                Some(status_tx),
-            )?;
+            .with_current_peer(&ctx.peer_hash, session, |_, account| {
+                ctx.manager
+                    .consensus_network_task
+                    .block_retrieval_tx
+                    .push_with_feedback(
+                        account,
+                        req_with_callback,
+                        Some(status_tx),
+                    )
+            })?
+            .transpose()?;
         if let Ok(Some(ElementStatus::Dropped(request))) = status_rx.try_recv()
         {
-            let response = BlockRetrievalRpcResponse {
-                request_id: request.request_id,
-                response: BlockRetrievalResponse::new(
+            request.respond(
+                ctx.io,
+                BlockRetrievalResponse::new(
                     BlockRetrievalStatus::IdNotFound,
                     vec![],
                 ),
-            };
-            response.send(ctx.io, &ctx.peer)?;
+            )?;
         }
         Ok(())
+    }
+}
+
+impl IncomingBlockRetrievalRequest {
+    pub(crate) fn respond(
+        &self, io: &dyn network::NetworkContext,
+        response: BlockRetrievalResponse,
+    ) -> Result<(), network::Error> {
+        BlockRetrievalRpcResponse {
+            request_id: self.request_id,
+            response,
+        }
+        .send_with_options(
+            io,
+            &self.peer_id,
+            Some(&self.session_id),
+            false,
+        )
     }
 }

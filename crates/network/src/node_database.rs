@@ -158,19 +158,24 @@ impl NodeDatabase {
     fn insert_ip_limit(
         &mut self, id: NodeId, ip: IpAddr, trusted: bool,
     ) -> bool {
-        let mut evictee = None;
-
-        match self.ip_limit.validate_insertion(&id, &ip, self) {
+        let promoting = trusted && self.untrusted_nodes.contains(&id);
+        let evictee = match self.ip_limit.validate_insertion(&id, &ip, self) {
+            ValidateInsertResult::AlreadyExists if promoting => {
+                return self.ip_limit.promote(&id);
+            }
             ValidateInsertResult::AlreadyExists => return true,
             ValidateInsertResult::QuotaNotEnough => return false,
-            ValidateInsertResult::QuotaEnough => {}
-            ValidateInsertResult::OccupyIp(id) => evictee = Some(id),
-            ValidateInsertResult::Evict(id) => evictee = Some(id),
-        }
-
-        if let Some(id) = &evictee {
-            self.remove(id);
-        }
+            ValidateInsertResult::QuotaEnough => None,
+            ValidateInsertResult::OccupyIp(other)
+            | ValidateInsertResult::Evict(other) => {
+                // A promotion within a full subnet can reuse the node's
+                // own slot. Keep its connection record for the caller.
+                if other != id || !promoting {
+                    self.remove(&other);
+                }
+                Some(other)
+            }
+        };
 
         self.ip_limit.insert(id, ip, trusted, evictee)
     }
@@ -210,23 +215,9 @@ impl NodeDatabase {
     fn promote_with_untrusted(
         &mut self, id: &NodeId, new_ip: IpAddr,
     ) -> Option<Node> {
-        let mut evictee = None;
-
-        match self.ip_limit.validate_insertion(id, &new_ip, self) {
-            ValidateInsertResult::AlreadyExists => {}
-            ValidateInsertResult::QuotaNotEnough => return None,
-            ValidateInsertResult::QuotaEnough => {}
-            ValidateInsertResult::OccupyIp(id) => evictee = Some(id),
-            ValidateInsertResult::Evict(id) => evictee = Some(id),
+        if !self.insert_ip_limit(*id, new_ip, true /* trusted */) {
+            return None;
         }
-
-        if let Some(id) = &evictee {
-            self.remove(id);
-        }
-
-        self.ip_limit.remove(id);
-        self.ip_limit.insert(*id, new_ip, true, evictee);
-
         self.untrusted_nodes.remove_with_id(id)
     }
 
@@ -393,37 +384,32 @@ impl NodeDatabase {
                 continue;
             }
 
-            if let Some(node) = self.untrusted_nodes.get(id) {
-                if let Some(lc) = node.last_connected {
-                    if lc.success_for_duration(due) {
-                        if let Some(mut removed_node) =
-                            self.untrusted_nodes.remove_with_id(id)
-                        {
-                            removed_node.last_contact =
-                                removed_node.last_connected;
-                            self.promote_with_untrusted(
-                                id,
-                                removed_node.endpoint.address.ip(),
-                            );
-                            // IP address not changed and always allow to add.
-                            self.trusted_node_tag_index.add_node(&removed_node);
-                            self.trusted_nodes.add_node(
-                                removed_node,
-                                false, /* preserve_last_contact */
-                            );
-                        }
-                    }
-                }
+            let Some(node) = self.untrusted_nodes.get(id) else {
+                continue;
+            };
+            if !node
+                .last_connected
+                .is_some_and(|lc| lc.success_for_duration(due))
+            {
+                continue;
+            }
+
+            let ip = node.endpoint.address.ip();
+            if let Some(mut node) = self.promote_with_untrusted(id, ip) {
+                node.last_contact = node.last_connected;
+                self.trusted_node_tag_index.add_node(&node);
+                self.trusted_nodes
+                    .add_node(node, false /* preserve_last_contact */);
             }
         }
     }
 
     /// Demote the specified node to untrusted if it is trusted.
     pub fn demote(&mut self, node_id: &NodeId) {
-        self.ip_limit.demote(node_id);
         if let Some(removed_trusted_node) =
             self.trusted_nodes.remove_with_id(node_id)
         {
+            self.ip_limit.demote(node_id);
             self.trusted_node_tag_index
                 .remove_node(&removed_trusted_node);
             self.untrusted_nodes.add_node(
@@ -520,14 +506,9 @@ impl NodeDatabase {
             return;
         }
 
-        if !self.ip_limit.is_enabled() {
+        let Some(subnet) = self.ip_limit.subnet(&id) else {
             return;
-        }
-
-        let subnet = self
-            .ip_limit
-            .subnet(&id)
-            .expect("node index should always exist");
+        };
 
         // remove the old tag index
         if let Some(removed) = removed {
@@ -597,8 +578,11 @@ impl NodeDatabase {
 #[cfg(test)]
 mod tests {
     use super::NodeDatabase;
-    use crate::node_table::{NodeEndpoint, NodeEntry, NodeId};
-    use std::{str::FromStr, time::Duration};
+    use crate::node_table::{NodeContact, NodeEndpoint, NodeEntry, NodeId};
+    use std::{
+        str::FromStr,
+        time::{Duration, UNIX_EPOCH},
+    };
 
     fn new_entry(addr: &str) -> NodeEntry {
         NodeEntry {
@@ -707,6 +691,99 @@ mod tests {
         let node = db.get(&entry.id, false /* trusted_only */).unwrap();
         assert_eq!(node.endpoint, entry.endpoint);
         assert_eq!(node.stream_token, Some(5));
+    }
+
+    #[test]
+    fn test_promote_with_new_ip_in_full_subnet() {
+        let mut db = NodeDatabase::new(None, 1);
+        let mut entry = new_entry("127.0.0.1:999");
+        db.insert_with_token(entry.clone(), 5);
+
+        entry.endpoint = NodeEndpoint::from_str("127.0.0.2:999").unwrap();
+        db.insert_with_conditional_promotion(entry.clone());
+
+        let node = db.get(&entry.id, true).unwrap();
+        assert_eq!(node.endpoint, entry.endpoint);
+        assert_eq!(node.stream_token, Some(5));
+        assert!(!db.untrusted_nodes.contains(&entry.id));
+        assert!(db.ip_limit.sample_trusted(1).contains(&entry.id));
+    }
+
+    #[test]
+    fn test_rejected_promotion_keeps_original_entry() {
+        let mut db = NodeDatabase::new(None, 1);
+        let entry = new_entry("127.0.0.1:999");
+        let other = new_entry("127.0.1.1:999");
+        db.insert_with_token(entry.clone(), 5);
+        db.insert_with_token(other.clone(), 6);
+        let subnet = db.ip_limit.subnet(&entry.id).unwrap();
+
+        // The only slot in the destination subnet has a live connection.
+        db.insert_trusted(NodeEntry {
+            id: entry.id,
+            endpoint: NodeEndpoint::from_str("127.0.1.2:999").unwrap(),
+        });
+
+        assert!(!db.trusted_nodes.contains(&entry.id));
+        let node = db.untrusted_nodes.get(&entry.id).unwrap();
+        assert_eq!(node.endpoint, entry.endpoint);
+        assert_eq!(node.stream_token, Some(5));
+        assert_eq!(db.ip_limit.subnet(&entry.id), Some(subnet));
+        assert!(db.untrusted_nodes.contains(&other.id));
+    }
+
+    #[test]
+    fn test_timed_promotion_restores_trusted_sampling() {
+        let mut db = NodeDatabase::new(None, 1);
+        let entry = new_entry("127.0.0.1:999");
+        let id = entry.id;
+        let key = String::from("role");
+        let value = String::from("full");
+        db.insert_trusted(entry);
+        db.set_tag(id, &key, &value);
+        db.demote(&id);
+        db.note_demoted(&id, true);
+        assert!(db
+            .sample_trusted_node_ids_with_tag(1, &key, &value)
+            .is_empty());
+
+        db.note_success(&id, Some(7), false);
+        db.untrusted_nodes.get_mut(&id).unwrap().last_connected =
+            Some(NodeContact::Success(UNIX_EPOCH));
+        db.promote(vec![id], Duration::from_secs(1));
+
+        assert_eq!(db.get(&id, true).unwrap().stream_token, Some(7));
+        assert!(!db.untrusted_nodes.contains(&id));
+        assert!(db.ip_limit.sample_trusted(1).contains(&id));
+        assert!(db
+            .sample_trusted_node_ids_with_tag(1, &key, &value)
+            .contains(&id));
+
+        let updated = String::from("archive");
+        db.set_tag(id, &key, &updated);
+        assert!(db
+            .sample_trusted_node_ids_with_tag(1, &key, &value)
+            .is_empty());
+        assert!(db
+            .sample_trusted_node_ids_with_tag(1, &key, &updated)
+            .contains(&id));
+    }
+
+    #[test]
+    fn test_promotion_without_subnet_limit() {
+        let mut db = NodeDatabase::new(None, 0);
+        let entry = new_entry("127.0.0.1:999");
+        let id = entry.id;
+        db.insert_with_token(entry.clone(), 5);
+        db.insert_trusted(entry);
+        db.set_tag(id, "role", "full");
+
+        let node = db.get(&id, true).unwrap();
+        assert_eq!(node.stream_token, Some(5));
+        assert_eq!(node.tags["role"], "full");
+        assert_eq!(db.ip_limit.subnet(&id), None);
+        db.demote(&id);
+        assert!(db.untrusted_nodes.contains(&id));
     }
 
     #[test]

@@ -27,7 +27,8 @@ pub struct Block {
     pub timestamp: U64,
     ///
     pub pivot_decision: Option<Decision>,
-    ///
+    /// Voters certifying this block. A local certificate may be shown until
+    /// a child in the same epoch commits and supplies the recorded voter set.
     pub signatures: Vec<Signature>,
 }
 

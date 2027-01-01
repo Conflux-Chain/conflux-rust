@@ -806,7 +806,9 @@ impl TransactionPoolInner {
                 min_base_price,
             );
 
-            if base_price <= tx_min_price {
+            if let Some(base_price) =
+                base_price.filter(|price| *price <= tx_min_price)
+            {
                 debug!(
                     "Packing result (espace): gas used: {:?}, base price: {:?}",
                     used_gas, base_price
@@ -826,7 +828,8 @@ impl TransactionPoolInner {
                     U256::zero(),
                     parent_base_price,
                     min_base_price,
-                );
+                )
+                .expect("empty blocks cannot increase the price above U256");
                 (0, 0)
             }
         } else {
@@ -872,7 +875,9 @@ impl TransactionPoolInner {
                 min_base_price,
             );
 
-            if base_price <= tx_min_price {
+            if let Some(base_price) =
+                base_price.filter(|price| *price <= tx_min_price)
+            {
                 debug!(
                     "Packing result (core space): gas used: {:?}, base price: {:?}",
                     used_gas, base_price
@@ -890,7 +895,8 @@ impl TransactionPoolInner {
                     U256::zero(),
                     parent_base_price,
                     min_base_price,
-                );
+                )
+                .expect("empty blocks cannot increase the price above U256");
             }
         }
 
@@ -1174,7 +1180,7 @@ mod tests {
     use cfx_types::{Address, Space, SpaceMap, U256};
     use itertools::Itertools;
     use primitives::{
-        block_header::compute_next_price_tuple,
+        block_header::compute_next_prices,
         transaction::{
             native_transaction::NativeTransaction, Eip155Transaction,
         },
@@ -1254,13 +1260,13 @@ mod tests {
 
         let min_base_price = params.min_base_price();
 
-        let expected_base_price = SpaceMap::zip4(
+        let expected_base_price = compute_next_prices(
             gas_target,
             gas_used,
             parent_base_price,
             min_base_price,
         )
-        .map_all(compute_next_price_tuple);
+        .unwrap();
 
         assert_eq!(expected_base_price, base_price);
         assert!(gas_used[Space::Native] <= core_gas_limit);

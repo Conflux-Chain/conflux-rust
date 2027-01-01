@@ -97,8 +97,8 @@ impl ConsensusExecutionHandler {
             std::mem::swap(&mut epoch_recorder.geth_traces, task.answer);
         }
 
-        // Persist staking events only from canonical (local-pivot) execution,
-        // so every saved row can be trusted as canonical on read.
+        // Only local-pivot execution updates the height-keyed cache. Readers
+        // still check the pivot hash of each row in case of a reorg.
         if !dry_run
             && on_local_pivot
             && self.pos_verifier.pos_option().is_some()

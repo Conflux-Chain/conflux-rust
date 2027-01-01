@@ -149,18 +149,11 @@ impl Ord for TTLOrderingKey {
     }
 }
 
-/// TimelineIndex is an ordered log of all transactions that are "ready" for
-/// broadcast. We only add a transaction to the index if it has a chance to be
-/// included in the next consensus block (which means its status is != NotReady
-/// or its sequential to another "ready" transaction).
-///
-/// It's represented as Map <timeline_id, (Address, hash)>, where
-/// timeline_id is auto increment unique id of "ready" transaction in local
-/// Mempool. (Address, hash) is a logical reference to transaction
-/// content in main storage.
+/// A broadcast cursor refers to monotonically increasing local IDs.
+/// Removing a transaction leaves a gap and never changes a retry range.
 pub struct TimelineIndex {
     timeline_id: u64,
-    timeline: BTreeMap<u64, (AccountAddress, HashValue)>,
+    timeline: BTreeMap<u64, HashValue>,
 }
 
 impl TimelineIndex {
@@ -171,38 +164,17 @@ impl TimelineIndex {
         }
     }
 
-    /// Read all transactions from the timeline since <timeline_id>.
-    pub(crate) fn read_timeline(
-        &mut self, timeline_id: u64, count: usize,
-    ) -> Vec<(AccountAddress, HashValue)> {
-        let mut batch = vec![];
-        for (_id, &(address, hash)) in self
-            .timeline
-            .range((Bound::Excluded(timeline_id), Bound::Unbounded))
-        {
-            batch.push((address, hash));
-            if batch.len() == count {
-                break;
-            }
-        }
-        batch
-    }
-
-    /// Read transactions from the timeline from `start_id` (exclusive) to
-    /// `end_id` (inclusive).
+    /// Timeline IDs and transaction hashes in (start_id, end_id].
     pub(crate) fn timeline_range(
-        &mut self, start_id: u64, end_id: u64,
-    ) -> Vec<(AccountAddress, HashValue)> {
+        &self, start_id: u64, end_id: u64,
+    ) -> impl Iterator<Item = (u64, &HashValue)> {
         self.timeline
             .range((Bound::Excluded(start_id), Bound::Included(end_id)))
-            .map(|(_idx, txn)| txn)
-            .cloned()
-            .collect()
+            .map(|(&id, hash)| (id, hash))
     }
 
     pub(crate) fn insert(&mut self, txn: &mut MempoolTransaction) {
-        self.timeline
-            .insert(self.timeline_id, (txn.get_sender(), txn.get_hash()));
+        self.timeline.insert(self.timeline_id, txn.get_hash());
         txn.timeline_state = TimelineState::Ready(self.timeline_id);
         self.timeline_id += 1;
     }

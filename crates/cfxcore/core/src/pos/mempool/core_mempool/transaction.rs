@@ -15,6 +15,8 @@ use std::time::Duration;
 #[derive(Clone)]
 pub struct MempoolTransaction {
     pub txn: SignedTransaction,
+    // Immutable while in the pool. Include the authenticator.
+    pub encoded_size: usize,
     // System expiration time of the transaction. It should be removed from
     // mempool by that time.
     pub expiration_time: Duration,
@@ -25,12 +27,13 @@ impl MempoolTransaction {
     pub(crate) fn new(
         txn: SignedTransaction, expiration_time: Duration,
         timeline_state: TimelineState,
-    ) -> Self {
-        Self {
+    ) -> bcs::Result<Self> {
+        Ok(Self {
+            encoded_size: bcs::serialized_size(&txn)?,
             txn,
             expiration_time,
             timeline_state,
-        }
+        })
     }
 
     pub(crate) fn get_hash(&self) -> HashValue { self.txn.hash() }

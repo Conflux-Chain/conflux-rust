@@ -31,6 +31,12 @@ use cfx_types::U256;
 ///
 /// See also: <https://eips.ethereum.org/EIPS/eip-2537#abi-for-pairing>
 pub(super) fn pairing(input: &[u8]) -> Result<Vec<u8>, String> {
+    pairing_with_curve_check(input, false)
+}
+
+pub(super) fn pairing_with_curve_check(
+    input: &[u8], curve_check: bool,
+) -> Result<Vec<u8>, String> {
     let input_len = input.len();
     if input_len == 0 || input_len % PAIRING_INPUT_LENGTH != 0 {
         return Err(format!(
@@ -51,6 +57,7 @@ pub(super) fn pairing(input: &[u8]) -> Result<Vec<u8>, String> {
             &input[i * PAIRING_INPUT_LENGTH
                 ..i * PAIRING_INPUT_LENGTH + G1_INPUT_ITEM_LENGTH],
             true,
+            curve_check,
         )?;
 
         // NB: Scalar multiplications, MSMs and pairings MUST perform a subgroup
@@ -63,6 +70,7 @@ pub(super) fn pairing(input: &[u8]) -> Result<Vec<u8>, String> {
                     + G1_INPUT_ITEM_LENGTH
                     + G2_INPUT_ITEM_LENGTH],
             true,
+            curve_check,
         )?;
 
         if i > 0 {

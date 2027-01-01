@@ -37,15 +37,19 @@ impl OverlayAccount {
         }
     }
 
-    pub fn sub_collateral_for_storage(&mut self, by: &U256) -> U256 {
+    pub fn refund_storage_collateral(&mut self, tokens: U256, points: U256) {
         self.address.assert_native();
-        assert!(self.collateral_for_storage >= *by);
+        self.collateral_for_storage -= tokens;
         if self.is_contract() {
-            self.refund_for_sponsored_collateral(*by)
+            self.sponsor_info.sponsor_balance_for_collateral += tokens;
         } else {
-            self.add_balance(by);
-            self.collateral_for_storage -= *by;
-            U256::zero()
+            self.add_balance(&tokens);
+        }
+        if !points.is_zero() {
+            let storage_points =
+                self.sponsor_info.storage_points.as_mut().unwrap();
+            storage_points.used -= points;
+            storage_points.unused += points;
         }
     }
 
@@ -67,32 +71,6 @@ impl OverlayAccount {
             storage_points.used += charge_from_points;
         }
         charge_from_points
-    }
-
-    fn refund_for_sponsored_collateral(&mut self, by: U256) -> U256 {
-        assert!(self.is_contract());
-        let refund_from_points = std::cmp::min(
-            self.sponsor_info
-                .storage_points
-                .as_ref()
-                .map_or(U256::zero(), |x| x.used),
-            by,
-        );
-        if !refund_from_points.is_zero() {
-            let storage_points = self
-                .sponsor_info
-                .storage_points
-                .as_mut()
-                .expect("Storage points should be non-zero");
-            storage_points.unused += refund_from_points;
-            storage_points.used -= refund_from_points;
-        }
-
-        let refund_from_balance = by - refund_from_points;
-        self.sponsor_info.sponsor_balance_for_collateral += refund_from_balance;
-        self.collateral_for_storage -= refund_from_balance;
-
-        refund_from_points
     }
 
     pub fn is_cip_107_initialized(&self) -> bool {

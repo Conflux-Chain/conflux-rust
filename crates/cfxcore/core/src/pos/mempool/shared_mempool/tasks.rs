@@ -17,7 +17,7 @@ use crate::pos::mempool::{
         SharedMempoolNotification, SubmissionStatusBundle,
     },
     CommitNotification, CommitResponse, CommittedTransaction, ConsensusRequest,
-    ConsensusResponse, SubmissionStatus,
+    ConsensusResponse, SubmissionStatus, MAX_BATCH_BYTES,
 };
 use anyhow::Result;
 use cached_pos_ledger_db::CachedPosLedgerDB;
@@ -31,7 +31,6 @@ use network::node_table::NodeId;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::{
-    cmp,
     collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
@@ -269,22 +268,20 @@ pub(crate) async fn process_consensus_request(
         .iter()
         .map(|txn| (txn.sender, txn.hash))
         .collect();
-    let mut txns;
-    {
-        let mut mempool = mempool.lock();
-        let block_size = cmp::max(max_block_size, 1);
+    let txns = {
+        let mempool = mempool.lock();
         let pos_state = db
             .get_pos_state(&parent_block_id)
             .expect("pos_state should exist");
-        txns = mempool.get_block(
-            block_size,
+        mempool.get_block(
+            max_block_size,
+            MAX_BATCH_BYTES,
             exclude_transactions,
             &pos_state,
             validators,
-        );
-    }
-    let pulled_block = txns.drain(..).map(SignedTransaction::into).collect();
-    let resp = ConsensusResponse { txns: pulled_block };
+        )
+    };
+    let resp = ConsensusResponse { txns };
     if callback.send(Ok(resp)).is_err() {
         diem_error!(LogSchema::event_log(
             LogEntry::Consensus,

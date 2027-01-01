@@ -26,6 +26,12 @@ use blst::{
 /// single G1 point (`128` bytes).
 /// See also: <https://eips.ethereum.org/EIPS/eip-2537#abi-for-g1-multiexponentiation>
 pub(super) fn g1_msm(input: &[u8]) -> Result<Vec<u8>, String> {
+    g1_msm_with_curve_check(input, false)
+}
+
+pub(super) fn g1_msm_with_curve_check(
+    input: &[u8], curve_check: bool,
+) -> Result<Vec<u8>, String> {
     let input_len = input.len();
     if input_len == 0 || input_len % G1_MSM_INPUT_LENGTH != 0 {
         return Err(format!(
@@ -53,7 +59,7 @@ pub(super) fn g1_msm(input: &[u8]) -> Result<Vec<u8>, String> {
         // check.
         //
         // So we set the subgroup_check flag to `true`
-        let p0_aff = &extract_g1_input(slice, true)?;
+        let p0_aff = &extract_g1_input(slice, true, curve_check)?;
 
         let mut p0 = blst_p1::default();
         // SAFETY: `p0` and `p0_aff` are blst values.

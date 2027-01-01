@@ -8,8 +8,8 @@ use crate::{
     node_table::{NodeEndpoint, NodeEntry, NodeId},
     parse_msg_id_leb128_2_bytes_at_most,
     service::{NetworkServiceInner, ProtocolVersion},
-    DisconnectReason, Error, ProtocolId, ProtocolInfo, SessionMetadata,
-    UpdateNodeOperation, PROTOCOL_ID_SIZE,
+    DisconnectReason, Error, ProtocolId, ProtocolInfo, SessionId,
+    SessionMetadata, UpdateNodeOperation, PROTOCOL_ID_SIZE,
 };
 use bytes::Bytes;
 use cfx_util_macros::bail;
@@ -42,6 +42,7 @@ use std::{
 /// This is because that Conflux has high TPS, and the encryption/decryption
 /// workloads are very heavy (about 20% CPU time in 3000 TPS).
 pub struct Session {
+    pub(crate) session_id: SessionId,
     /// Session information
     pub metadata: SessionMetadata,
     /// Socket address of remote peer
@@ -122,6 +123,7 @@ impl Session {
         handshake.start(io, &host.metadata)?;
 
         Ok(Session {
+            session_id: SessionId::default(),
             metadata: SessionMetadata {
                 id: id.cloned(),
                 peer_protocols: Vec::new(),

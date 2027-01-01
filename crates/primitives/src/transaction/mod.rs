@@ -867,18 +867,32 @@ impl DerefMut for TransactionWithSignatureSerializePart {
     fn deref_mut(&mut self) -> &mut Self::Target { &mut self.unsigned }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct TransactionRlpSize {
+    block_item: usize,
+    before_fork: usize,
+}
+
 /// Signed transaction information without verified signature.
-#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionWithSignature {
     /// Serialize part.
     pub transaction: TransactionWithSignatureSerializePart,
     /// Hash of the transaction
     #[serde(skip)]
     pub hash: H256,
-    /// The transaction size when serialized in rlp
+    /// Lengths recorded at decode time. The old size can depend on the source.
     #[serde(skip)]
-    pub rlp_size: Option<usize>,
+    pub rlp_size: Option<TransactionRlpSize>,
 }
+
+impl PartialEq for TransactionWithSignature {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.transaction == other.transaction
+    }
+}
+
+impl Eq for TransactionWithSignature {}
 
 impl Deref for TransactionWithSignature {
     type Target = TransactionWithSignatureSerializePart;
@@ -892,26 +906,14 @@ impl DerefMut for TransactionWithSignature {
 
 impl Decodable for TransactionWithSignature {
     fn decode(tx_rlp: &Rlp) -> Result<Self, DecoderError> {
-        let rlp_size = Some(tx_rlp.as_raw().len());
-        // The item count of TransactionWithSignatureSerializePart is checked in
-        // its decoding.
-        let hash;
-        let transaction;
         if tx_rlp.is_list() {
-            hash = keccak(tx_rlp.as_raw());
-            // Vanilla tx encoding.
-            transaction = tx_rlp.as_val()?;
+            Self::from_raw(tx_rlp.as_raw())
         } else {
-            // Typed tx encoding is wrapped as an RLP string.
-            let b: Vec<u8> = tx_rlp.as_val()?;
-            hash = keccak(&b);
-            transaction = rlp::decode(&b)?;
-        };
-        Ok(TransactionWithSignature {
-            transaction,
-            hash,
-            rlp_size,
-        })
+            // The outer string can also occur on historical legacy records.
+            tx_rlp.decoder().decode_value(|raw| {
+                Self::decode_payload(raw, tx_rlp.as_raw().len())
+            })
+        }
     }
 }
 
@@ -1001,14 +1003,48 @@ impl TransactionWithSignature {
     }
 
     pub fn rlp_size(&self) -> usize {
-        self.rlp_size.unwrap_or_else(|| self.rlp_bytes().len())
+        self.rlp_size
+            .map_or_else(|| self.rlp_bytes().len(), |size| size.block_item)
+    }
+
+    pub fn pre_fork_rlp_size(&self) -> usize {
+        self.rlp_size
+            .map_or_else(|| self.rlp_size(), |size| size.before_fork)
+    }
+
+    pub fn removable_rlp_framing(&self) -> usize {
+        self.rlp_size
+            .map_or(0, |size| size.before_fork.saturating_sub(size.block_item))
     }
 
     pub fn from_raw(raw: &[u8]) -> Result<Self, DecoderError> {
+        Self::decode_payload(raw, raw.len())
+    }
+
+    fn decode_payload(
+        raw: &[u8], before_fork: usize,
+    ) -> Result<Self, DecoderError> {
+        let rlp = Rlp::new(raw);
+        let transaction: TransactionWithSignatureSerializePart =
+            rlp.as_val()?;
+        // Only a complete legacy list can stand alone as one block item
+        // while preserving every byte of the hash preimage.
+        let bare_list = transaction.is_legacy()
+            && rlp
+                .payload_info()
+                .is_ok_and(|info| info.total() == raw.len());
+        let block_item = if bare_list {
+            raw.len()
+        } else {
+            alloy_rlp::Encodable::length(raw)
+        };
         Ok(TransactionWithSignature {
-            transaction: Rlp::new(raw).as_val()?,
+            transaction,
             hash: keccak(raw),
-            rlp_size: Some(raw.len()),
+            rlp_size: Some(TransactionRlpSize {
+                block_item,
+                before_fork,
+            }),
         })
     }
 }
@@ -1227,7 +1263,8 @@ mod canonical_rlp_tests {
     }
 
     fn assert_predicate(p: TransactionWithSignatureSerializePart) {
-        let canon: TransactionWithSignature = rlp::decode(&wire(&p)).unwrap();
+        let item = wire(&p);
+        let canon: TransactionWithSignature = rlp::decode(&item).unwrap();
         assert_eq!(canon.transaction, p);
         assert!(canon.is_canonical_rlp());
 
@@ -1236,10 +1273,25 @@ mod canonical_rlp_tests {
         assert_eq!(mall.transaction, p);
         assert!(!mall.is_canonical_rlp());
 
-        let raw = rlp::encode(&p).to_vec();
-        assert!(TransactionWithSignature::from_raw(&raw)
-            .unwrap()
-            .is_canonical_rlp());
+        let mut raw = rlp::encode(&p).to_vec();
+        let from_rpc = TransactionWithSignature::from_raw(&raw).unwrap();
+        assert_eq!(from_rpc, canon);
+        assert_eq!(from_rpc.pre_fork_rlp_size(), raw.len());
+        assert_eq!(canon.pre_fork_rlp_size(), item.len());
+        assert_eq!(from_rpc.rlp_size(), item.len());
+        assert_eq!(canon.rlp_size(), item.len());
+        if is_list_form(&p) {
+            // Bytes outside the list's declared length require a wrapper.
+            raw.push(0xb8);
+            let wrapped = rlp::encode(&raw);
+            let rpc = TransactionWithSignature::from_raw(&raw).unwrap();
+            for tx in [rpc, rlp::decode(&wrapped).unwrap()] {
+                assert_eq!(tx.hash(), keccak(&raw));
+                assert!(!tx.is_canonical_rlp());
+                assert_eq!(tx.rlp_size(), wrapped.len());
+                assert_eq!(tx.removable_rlp_framing(), 0);
+            }
+        }
     }
 
     // One case per encoded form: list vs typed-string, Ethereum vs native.
@@ -1265,6 +1317,7 @@ mod canonical_rlp_tests {
             })),
             Transaction::Ethereum(Eip1559(Eip1559Transaction {
                 chain_id: 1,
+                data: vec![0; 256],
                 ..Default::default()
             })),
             Transaction::Ethereum(Eip7702(Eip7702Transaction {

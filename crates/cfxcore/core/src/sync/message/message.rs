@@ -27,7 +27,7 @@ build_msgid! {
     GET_BLOCK_HEADERS_RESPONSE = 0x06
     GET_BLOCK_BODIES = 0x07
     GET_BLOCK_BODIES_RESPONSE = 0x08
-    NEW_BLOCK = 0x09
+    NEW_BLOCK = 0x09 // Reserved for the retired NewBlock message.
     GET_TERMINAL_BLOCK_HASHES_RESPONSE = 0x0a
     GET_TERMINAL_BLOCK_HASHES = 0x0b
     GET_BLOCKS = 0x0c
@@ -74,7 +74,6 @@ build_msg_impl! { Heartbeat, msgid::HEARTBEAT, "Heartbeat", SYNC_PROTO_V3, SYNC_
 build_msg_impl! { NewBlockHashes, msgid::NEW_BLOCK_HASHES, "NewBlockHashes", SYNC_PROTO_V1, SYNC_PROTO_V3 }
 build_msg_with_request_id_impl! { GetBlockHeaders, msgid::GET_BLOCK_HEADERS, "GetBlockHeaders", SYNC_PROTO_V1, SYNC_PROTO_V3 }
 build_msg_impl! { GetBlockHeadersResponse, msgid::GET_BLOCK_HEADERS_RESPONSE, "GetBlockHeadersResponse", SYNC_PROTO_V1, SYNC_PROTO_V3 }
-build_msg_impl! { NewBlock, msgid::NEW_BLOCK, "NewBlock", SYNC_PROTO_V1, SYNC_PROTO_V3 }
 build_msg_impl! { GetTerminalBlockHashesResponse, msgid::GET_TERMINAL_BLOCK_HASHES_RESPONSE, "GetTerminalBlockHashesResponse", SYNC_PROTO_V1, SYNC_PROTO_V3 }
 build_msg_with_request_id_impl! { GetTerminalBlockHashes, msgid::GET_TERMINAL_BLOCK_HASHES, "GetTerminalBlockHashes", SYNC_PROTO_V1, SYNC_PROTO_V3 }
 build_msg_with_request_id_impl! { GetBlocks, msgid::GET_BLOCKS, "GetBlocks", SYNC_PROTO_V1, SYNC_PROTO_V3 }
@@ -239,7 +238,19 @@ pub fn handle_rlp_message(
         msgid::STATUS_V2 => handle_message::<StatusV2>(ctx, rlp)?,
         msgid::STATUS_V3 => handle_message::<StatusV3>(ctx, rlp)?,
         msgid::HEARTBEAT => handle_message::<Heartbeat>(ctx, rlp)?,
-        msgid::NEW_BLOCK => handle_message::<NewBlock>(ctx, rlp)?,
+        msgid::NEW_BLOCK => {
+            if let Ok(peer) = ctx.manager.syn.get_peer_info(&ctx.node_id) {
+                if !std::mem::replace(
+                    &mut peer.write().warned_about_new_block,
+                    true,
+                ) {
+                    warn!(
+                        "Ignoring retired NewBlock (0x09) from peer={:?}",
+                        ctx.node_id
+                    );
+                }
+            }
+        }
         msgid::NEW_BLOCK_HASHES => {
             handle_message::<NewBlockHashes>(ctx, rlp)?;
         }

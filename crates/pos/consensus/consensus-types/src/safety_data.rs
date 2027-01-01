@@ -16,6 +16,10 @@ pub struct SafetyData {
     pub last_voted_round: u64,
     pub preferred_round: u64,
     pub last_vote: Option<Vote>,
+    /// Highest round reserved for proposal signing in this epoch. Older
+    /// secure storage files only recorded votes.
+    #[serde(default)]
+    pub last_proposed_round: u64,
 }
 
 impl SafetyData {
@@ -28,6 +32,7 @@ impl SafetyData {
             last_voted_round,
             preferred_round,
             last_vote,
+            last_proposed_round: 0,
         }
     }
 }
@@ -36,8 +41,8 @@ impl fmt::Display for SafetyData {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(
             f,
-            "SafetyData: [epoch: {}, last_voted_round: {}, preferred_round: {}]",
-            self.epoch, self.last_voted_round, self.preferred_round
+            "SafetyData: [epoch: {}, last_voted_round: {}, preferred_round: {}, last_proposed_round: {}]",
+            self.epoch, self.last_voted_round, self.preferred_round, self.last_proposed_round
         )
     }
 }

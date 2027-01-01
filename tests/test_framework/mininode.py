@@ -332,8 +332,6 @@ class P2PInterface(P2PConnection):
                     self._log_message("receive", "BLOCK_HEADERS of {} headers".format(len(msg.headers)))
                 elif packet_type == GET_BLOCK_BODIES_RESPONSE:
                     self._log_message("receive", "BLOCK_BODIES of {} blocks".format(len(msg)))
-                elif packet_type == NEW_BLOCK:
-                    self._log_message("receive", "NEW_BLOCK, hash:{}".format(msg.block.block_header.hash))
                 elif packet_type == GET_BLOCK_HASHES:
                     self._log_message("receive", "GET_BLOCK_HASHES, hash:{}, max_blocks:{}"
                                       .format(msg.hash, msg.max_blocks))
@@ -439,6 +437,32 @@ mininode_lock = threading.RLock()
 class DefaultNode(P2PInterface):
     def __init__(self, genesis: str, remote = False):
         super().__init__(genesis, remote)
+
+
+class BlockServingNode(DefaultNode):
+    def __init__(self, genesis, blocks=()):
+        super().__init__(genesis)
+        self.blocks = {block.hash: block for block in blocks}
+        self.set_callback(GET_BLOCK_HEADERS, BlockServingNode.on_get_block_headers)
+
+    def announce(self, *blocks):
+        available = {block.hash: block for block in blocks}
+        with mininode_lock:
+            self.blocks.update(available)
+            self.send_protocol_msg(NewBlockHashes(list(available)))
+
+    def on_get_block_headers(self, msg):
+        headers = [self.blocks[h].block_header for h in msg.hashes if h in self.blocks]
+        self.send_protocol_msg(BlockHeaders(reqid=msg.reqid, headers=headers))
+
+    def on_get_blocks(self, msg):
+        blocks = [self.blocks[h] for h in msg.hashes if h in self.blocks]
+        self.send_protocol_msg(Blocks(reqid=msg.reqid, blocks=blocks))
+
+    def on_get_compact_blocks(self, msg):
+        blocks = [self.blocks[h] for h in msg.hashes if h in self.blocks]
+        self.send_protocol_msg(GetCompactBlocksResponse(reqid=msg.reqid, compact_blocks=[], blocks=blocks))
+
 
 class NetworkThread(threading.Thread):
     network_event_loop: asyncio.AbstractEventLoop = None  # type: ignore

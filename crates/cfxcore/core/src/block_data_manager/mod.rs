@@ -1405,6 +1405,24 @@ impl BlockDataManager {
         self.invalid_block_set.write().insert(block_hash);
     }
 
+    /// Separate cached invalid hashes without consulting disk. A cache miss
+    /// leaves validity unknown until full header validation.
+    pub(crate) fn take_cached_invalid_hashes(
+        &self, hashes: &mut Vec<H256>,
+    ) -> Vec<H256> {
+        let mut invalid = self.invalid_block_set.read();
+        if invalid.invalid_block_hashes.is_empty() {
+            return Vec::new();
+        }
+        hashes
+            .extract_if(.., |hash| {
+                // Let a waiting writer through even during a long scan.
+                RwLockReadGuard::bump(&mut invalid);
+                invalid.contains(hash)
+            })
+            .collect()
+    }
+
     /// Check if a block is already marked as invalid.
     pub fn verified_invalid(
         &self, block_hash: &H256,

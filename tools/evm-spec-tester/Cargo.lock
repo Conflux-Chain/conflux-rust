@@ -2157,6 +2157,7 @@ dependencies = [
  "kvdb",
  "lazy_static",
  "link-cut-tree",
+ "linked-hash-map",
  "log",
  "log4rs",
  "lru_time_cache",
@@ -6100,6 +6101,7 @@ dependencies = [
 name = "primitives"
 version = "0.2.0"
 dependencies = [
+ "alloy-rlp",
  "byteorder",
  "cfx-bytes",
  "cfx-parameters",

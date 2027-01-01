@@ -10,9 +10,14 @@ use std::{fmt, sync::Arc, time::Duration};
 use futures::channel::mpsc;
 use serde::Serialize;
 
-use consensus_types::{common::Round, sync_info::SyncInfo, vote::Vote};
+use consensus_types::{
+    common::Round, quorum_cert::QuorumCert, sync_info::SyncInfo, vote::Vote,
+};
 use diem_logger::{prelude::*, Schema};
-use diem_types::validator_verifier::ValidatorVerifier;
+use diem_types::{
+    ledger_info::LedgerInfoWithSignatures,
+    validator_verifier::ValidatorVerifier,
+};
 
 use crate::pos::consensus::{
     pending_votes::{PendingVotes, VoteReceptionResult},
@@ -45,6 +50,26 @@ pub struct NewRoundEvent {
     pub round: Round,
     pub reason: NewRoundReason,
     pub timeout: Duration,
+    proposal_votes: Option<LedgerInfoWithSignatures>,
+}
+
+impl NewRoundEvent {
+    /// A synced QC can advance the round before local vote collection ends.
+    /// Only add verified votes for the exact ledger info in the proposal QC.
+    pub(super) fn proposal_quorum_cert(self, hqc: &QuorumCert) -> QuorumCert {
+        let Some(votes) = self.proposal_votes.filter(|votes| {
+            votes.ledger_info() == hqc.ledger_info().ledger_info()
+        }) else {
+            return hqc.clone();
+        };
+        let mut signed = hqc.ledger_info().clone();
+        for (author, signature) in votes.signatures() {
+            if !signed.signatures().contains_key(author) {
+                signed.add_signature(*author, signature.clone());
+            }
+        }
+        QuorumCert::new(hqc.vote_data().clone(), signed)
+    }
 }
 
 impl fmt::Display for NewRoundEvent {
@@ -255,7 +280,8 @@ impl RoundState {
             // Start a new round.
             self.current_round = new_round;
             self.new_round_sent = false;
-            self.pending_votes = PendingVotes::new();
+            let votes =
+                std::mem::replace(&mut self.pending_votes, PendingVotes::new());
             self.vote_sent = None;
             let timeout = self.setup_timeout(sync_info.epoch());
             // The new round reason is QCReady in case both QC and TC are equal
@@ -269,6 +295,8 @@ impl RoundState {
                 round: self.current_round,
                 reason: new_round_reason,
                 timeout,
+                proposal_votes: votes
+                    .into_votes_for(sync_info.highest_quorum_cert()),
             };
             diem_debug!(
                 round = new_round,
@@ -438,5 +466,98 @@ impl RoundState {
 
     pub fn vote_received(&self, vote: &Vote) -> bool {
         self.pending_votes.vote_received(vote)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pos::consensus::util::mock_time_service::SimulatedTimeService;
+    use consensus_types::{
+        block::Block, proposal_msg::ProposalMsg, vote_data::VoteData,
+    };
+    use diem_crypto::hash::CryptoHash;
+    use diem_types::{
+        block_info::BlockInfo, ledger_info::LedgerInfo,
+        validator_signer::ValidatorSigner,
+        validator_verifier::random_validator_verifier,
+    };
+
+    fn certificate(round: Round, signers: &[ValidatorSigner]) -> QuorumCert {
+        let data = VoteData::new(
+            BlockInfo::random(round),
+            BlockInfo::random(round - 1),
+        );
+        let info = LedgerInfo::new(BlockInfo::random(round - 2), data.hash());
+        let signatures = signers
+            .iter()
+            .map(|s| (s.author(), s.sign(&info)))
+            .collect();
+        QuorumCert::new(data, LedgerInfoWithSignatures::new(info, signatures))
+    }
+
+    #[test]
+    fn proposal_includes_matching_votes_across_round_change() {
+        let (signers, verifier) = random_validator_verifier(4, None, false);
+        let qc = certificate(3, &signers[..3]);
+        let sync = SyncInfo::new(qc.clone(), qc.clone(), None);
+        sync.verify(&verifier).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let mut state = RoundState::new(
+            Box::new(ExponentialTimeInterval::fixed(Duration::from_secs(1))),
+            Arc::new(SimulatedTimeService::new()),
+            tx.clone(),
+            tx.clone(),
+            tx,
+        );
+        state.current_round = 3;
+        // Local votes overlap the QC but need not form a quorum of their own.
+        for signer in &signers[2..] {
+            let vote = Vote::new(
+                qc.vote_data().clone(),
+                signer.author(),
+                qc.ledger_info().ledger_info().clone(),
+                signer,
+            );
+            vote.verify(&verifier).unwrap();
+            assert!(matches!(
+                state.insert_vote(&vote, &verifier),
+                VoteReceptionResult::VoteAdded(_)
+            ));
+        }
+
+        let event = state.process_certificates(sync.clone()).unwrap();
+        assert_eq!(event.round, 4);
+        let proposed = event.proposal_quorum_cert(&qc);
+        assert_eq!(proposed.vote_data(), qc.vote_data());
+        assert_eq!(
+            proposed.ledger_info().ledger_info(),
+            qc.ledger_info().ledger_info()
+        );
+        assert_eq!(qc.ledger_info().signatures().len(), 3);
+        let signatures = proposed.ledger_info().signatures();
+        assert_eq!(signatures.len(), 4);
+        assert_eq!(verifier.extra_vote_count(signatures.keys()).unwrap(), 1);
+
+        let block = Block::new_proposal(vec![], 4, 1, proposed, &signers[0]);
+        ProposalMsg::new(block, sync)
+            .verify(&verifier, &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn proposal_keeps_a_different_highest_certificate_unchanged() {
+        let (signers, verifier) = random_validator_verifier(4, None, false);
+        let previous = certificate(3, &signers);
+        let hqc = certificate(4, &signers[..3]);
+        let event = NewRoundEvent {
+            round: 5,
+            reason: NewRoundReason::Timeout,
+            timeout: Duration::from_secs(1),
+            proposal_votes: Some(previous.ledger_info().clone()),
+        };
+        let proposed = event.proposal_quorum_cert(&hqc);
+        assert_eq!(proposed, hqc);
+        proposed.verify(&verifier).unwrap();
     }
 }

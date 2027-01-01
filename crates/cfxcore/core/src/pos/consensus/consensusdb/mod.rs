@@ -20,20 +20,19 @@ use crate::pos::consensus::{
     },
     error::DbError,
 };
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use cfx_types::H256;
 use consensus_types::{
     block::Block, db::LedgerBlockRW, quorum_cert::QuorumCert,
 };
 use diem_crypto::HashValue;
 use diem_logger::prelude::*;
-use diem_types::block_info::PivotBlockDecision;
 use pow_types::StakingEvent;
 use schema::{
     BLOCK_CF_NAME, LEDGER_BLOCK_CF_NAME, QC_CF_NAME, SINGLE_ENTRY_CF_NAME,
 };
 use schemadb::{Options, ReadOptions, SchemaBatch, DB, DEFAULT_CF_NAME};
-use std::{collections::HashMap, iter::Iterator, path::Path, time::Instant};
+use std::{collections::HashMap, path::Path, time::Instant};
 
 /// ConsensusDB
 pub struct ConsensusDB {
@@ -230,80 +229,42 @@ impl ConsensusDB {
         self.commit(batch, true)
     }
 
-    /// Read the cached staking events for the range `(parent_decision,
-    /// me_decision]`. Rows are written only by canonical (local-pivot)
-    /// execution, so saved rows are trusted; only the endpoints are checked
-    /// against the requested decisions.
-    pub fn get_staking_events(
-        &self, parent_decision: PivotBlockDecision,
-        me_decision: PivotBlockDecision,
-    ) -> Result<Vec<StakingEvent>, DbError> {
-        diem_debug!(
-            "consensusdb::get_staking_events: parent={:?} me={:?}",
-            parent_decision,
-            me_decision
-        );
-        if parent_decision == me_decision {
+    /// Read consecutive decision pivots in execution order. A reorg can
+    /// replace cache rows independently, so check each hash even on a hit.
+    pub(crate) fn staking_events_for_chain(
+        &self, epochs: &[(u64, H256)],
+        mut recover: impl FnMut(u64, H256) -> Result<Vec<StakingEvent>>,
+    ) -> Result<Vec<StakingEvent>> {
+        let Some(&(start, _)) = epochs.first() else {
             return Ok(vec![]);
-        }
-        if me_decision.height <= parent_decision.height {
-            return Err(anyhow!("only forward querying allowed").into());
-        }
-        let mut read_opt = ReadOptions::default();
-        // lower bound is inclusive
-        read_opt.set_iterate_lower_bound(
-            parent_decision.height.to_be_bytes().to_vec(),
-        );
-        // upper bound is exclusive
-        read_opt.set_iterate_upper_bound(
-            (me_decision.height + 1).to_be_bytes().to_vec(),
-        );
-        let mut staking_events = Vec::with_capacity(
-            (me_decision.height - parent_decision.height + 1) as usize,
-        );
-        let mut iter = self.db.iter::<StakingEventsSchema>(read_opt)?;
-        iter.seek_to_first();
-        let mut expected_epoch_number = parent_decision.height;
-        for element in iter {
-            let (pow_epoch_number, (mut events, pow_epoch_hash)) = element?;
-            if pow_epoch_number != expected_epoch_number {
-                return Err(anyhow!(
-                    "skipped staking events, expected={}, get={}",
-                    expected_epoch_number,
-                    pow_epoch_number
-                )
-                .into());
+        };
+        let mut rows = self
+            .db
+            .iter::<StakingEventsSchema>(ReadOptions::default())?;
+        rows.seek(&start)?;
+        // A decoding error leaves the iterator on the same row. Recover
+        // the rest from receipts instead of retrying that row.
+        let mut rows = rows
+            .map_while(|row| match row {
+                Ok(row) => Some(row),
+                Err(e) => {
+                    diem_warn!("Staking cache read failed: {}", e);
+                    None
+                }
+            })
+            .fuse()
+            .peekable();
+        let mut events = Vec::new();
+        for &(height, pivot) in epochs {
+            // Leave later rows in the iterator when the cache has a gap.
+            match rows.next_if(|(h, _)| *h == height) {
+                Some((_, (cached, hash))) if hash == pivot => {
+                    events.extend(cached)
+                }
+                _ => events.extend(recover(height, pivot)?),
             }
-            if pow_epoch_number == parent_decision.height
-                && pow_epoch_hash != parent_decision.block_hash
-            {
-                return Err(anyhow!("inconsistent parent epoch hash, height={} expected={:?}, get={:?}", pow_epoch_number, parent_decision.block_hash, pow_epoch_hash).into());
-            }
-            if pow_epoch_number == me_decision.height
-                && pow_epoch_hash != me_decision.block_hash
-            {
-                return Err(anyhow!("inconsistent me epoch hash, height={} expected={:?}, get={:?}", pow_epoch_number, me_decision.block_hash, pow_epoch_hash).into());
-            }
-            if pow_epoch_number != parent_decision.height {
-                // Skip the events in parent_decision since they are in the
-                // previous pos block.
-                staking_events.append(&mut events);
-            }
-            expected_epoch_number += 1;
         }
-        if expected_epoch_number != me_decision.height + 1 {
-            return Err(anyhow!(
-                "incomplete staking events, reach height={} me_decision={:?}",
-                expected_epoch_number,
-                me_decision
-            )
-            .into());
-        }
-        diem_debug!(
-            "consensusdb::get_staking_events returns len={} ",
-            staking_events.len()
-        );
-        Ok(staking_events)
+        Ok(events)
     }
 }
 

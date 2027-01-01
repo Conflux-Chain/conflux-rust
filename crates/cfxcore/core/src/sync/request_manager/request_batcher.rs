@@ -13,6 +13,31 @@ const DEFAULT_REQUEST_HEADER_BATCH_SIZE: usize = 100;
 const DEFAULT_REQUEST_BLOCK_BATCH_SIZE: usize = 50;
 const DEFAULT_REQUEST_EPOCH_BATCH_SIZE: usize = 10;
 
+/// Submit one batch and return the remaining items with their keys reserved.
+pub(super) fn submit_initial_batch(
+    mut request: Box<dyn Request>,
+    submit: impl FnOnce(Box<dyn Request>) -> Result<(), Box<dyn Request>>,
+) -> Option<Box<dyn Request>> {
+    let limit = DEFAULT_REQUEST_HEADER_BATCH_SIZE;
+    let Some(headers) = request
+        .as_any_mut()
+        .downcast_mut::<GetBlockHeaders>()
+        .filter(|headers| headers.hashes.len() > limit)
+    else {
+        return submit(request).err();
+    };
+
+    let first = GetBlockHeaders {
+        request_id: 0,
+        hashes: headers.hashes[..limit].to_vec(),
+    };
+    // A rejected batch must stay in the original request for retry.
+    if submit(Box::new(first)).is_ok() {
+        headers.hashes.drain(..limit);
+    }
+    Some(request)
+}
+
 /// Batch requests that are going to be resent.
 /// Resent requests include: `GetBlockHeaders`, `GetBlockTxn`,
 /// `GetBlockHashesByEpoch`, and `GetBlocks`. `GetBlockTxn` only includes one
@@ -174,6 +199,36 @@ impl<T: Clone> DelayBucket<T> {
         }
         batches.into_iter()
     }
+}
+
+#[test]
+fn only_the_first_header_batch_is_submitted_immediately() {
+    use crate::sync::message::KeyContainer;
+
+    fn hashes_of(req: &dyn Request) -> &[H256] {
+        let headers = req.as_any().downcast_ref::<GetBlockHeaders>().unwrap();
+        &headers.hashes
+    }
+
+    let limit = DEFAULT_REQUEST_HEADER_BATCH_SIZE;
+    let hashes: Vec<_> =
+        (0..=2 * limit as u64).map(H256::from_low_u64_be).collect();
+    let mut request = GetBlockHeaders {
+        request_id: 0,
+        hashes: hashes.clone(),
+    };
+    request.hashes.push(hashes[0]);
+    request.with_inflight(&KeyContainer::default());
+
+    let remaining = submit_initial_batch(Box::new(request.clone()), |first| {
+        assert_eq!(hashes_of(first.as_ref()), &hashes[..limit]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(hashes_of(remaining.as_ref()), &hashes[limit..]);
+
+    let rejected = submit_initial_batch(Box::new(request), Err).unwrap();
+    assert_eq!(hashes_of(rejected.as_ref()), hashes);
 }
 
 #[test]

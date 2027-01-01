@@ -176,11 +176,9 @@ impl Block {
             return Err(DecoderError::RlpIncorrectListLen);
         }
 
-        Ok(Block::new_with_rlp_size(
+        Ok(Block::new(
             rlp.val_at(0)?,
             Self::decode_body_with_tx_public(&rlp.at(1)?)?,
-            None,
-            Some(rlp.as_raw().len()),
         ))
     }
 }
@@ -216,12 +214,7 @@ impl Decodable for Block {
             signed_transactions.push(Arc::new(signed));
         }
 
-        Ok(Block::new_with_rlp_size(
-            rlp.val_at(0)?,
-            signed_transactions,
-            Some(rlp.as_raw().len()),
-            None,
-        ))
+        Ok(Block::new(rlp.val_at(0)?, signed_transactions))
     }
 }
 

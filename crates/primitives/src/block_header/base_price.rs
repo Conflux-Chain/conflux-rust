@@ -1,47 +1,58 @@
 use super::BASE_PRICE_CHANGE_DENOMINATOR as DENOM;
-use cfx_types::U256;
+use cfx_types::{Space, SpaceMap, U256, U512};
 use log::warn;
 
+/// Returns None if the next base price cannot be encoded in a block header.
 pub fn compute_next_price(
     gas_target: U256, gas_actual: U256, last_base_price: U256,
     min_base_price: U256,
-) -> U256 {
-    let gas_actual = if gas_actual > gas_target * 2 {
-        // This case may happen if block_gas_limit is an odd number.
-        if gas_actual > gas_target * 2 + 1 {
-            warn!("gas target is larger than expected");
-        }
-        gas_target * 2
-    } else {
-        gas_actual
-    };
+) -> Option<U256> {
+    // The target is half the gas limit, rounded down.
+    let gas_limit = gas_target * 2;
+    if gas_actual > gas_limit + 1 {
+        warn!("gas target is larger than expected");
+    }
+    let gas_actual = gas_actual.min(gas_limit);
 
-    let next_base_price = if gas_target.is_zero() || gas_target == gas_actual {
+    let next_base_price = if gas_target == gas_actual {
         last_base_price
     } else {
-        let (gas_delta, delta_sign) = if gas_actual > gas_target {
-            (gas_actual - gas_target, true)
+        let gas_delta = gas_actual.abs_diff(gas_target);
+        // gas_delta <= gas_target, so only the product needs extra width.
+        let price_delta = U256::try_from(
+            gas_delta.full_mul(last_base_price)
+                / U512::from(gas_target)
+                / DENOM,
+        )
+        .ok()?
+        .max(U256::one());
+
+        if gas_actual > gas_target {
+            last_base_price.checked_add(price_delta)?
         } else {
-            (gas_target - gas_actual, false)
-        };
-
-        assert!(gas_delta <= gas_target);
-
-        let mut price_delta = gas_delta * last_base_price / gas_target / DENOM;
-        if price_delta.is_zero() {
-            price_delta = U256::one()
-        }
-
-        if delta_sign {
-            last_base_price + price_delta
-        } else if !last_base_price.is_zero() {
-            last_base_price - price_delta
-        } else {
-            U256::zero()
+            last_base_price.saturating_sub(price_delta)
         }
     };
 
-    next_base_price.max(min_base_price)
+    Some(next_base_price.max(min_base_price))
+}
+
+pub fn compute_next_prices(
+    gas_target: SpaceMap<U256>, gas_actual: SpaceMap<U256>,
+    last_base_price: SpaceMap<U256>, min_base_price: SpaceMap<U256>,
+) -> Option<SpaceMap<U256>> {
+    let price = |space| {
+        compute_next_price(
+            gas_target[space],
+            gas_actual[space],
+            last_base_price[space],
+            min_base_price[space],
+        )
+    };
+    Some(SpaceMap::new(
+        price(Space::Native)?,
+        price(Space::Ethereum)?,
+    ))
 }
 
 pub fn estimate_max_possible_gas(
@@ -84,39 +95,37 @@ pub fn estimate_gas_used_boundary(
     }
 
     let max_price_delta = U256::max(U256::one(), last_base_price / DENOM);
-    let upper_base_price = last_base_price + max_price_delta;
-    let lower_base_price = last_base_price - max_price_delta;
+    let price_delta = current_base_price.abs_diff(last_base_price);
+    let increasing = current_base_price > last_base_price;
 
-    if current_base_price > upper_base_price {
-        (Some(gas_target * 2), None)
-    } else if current_base_price < lower_base_price {
-        (None, Some(U256::zero()))
-    } else if current_base_price == last_base_price {
+    if price_delta > max_price_delta {
+        if increasing {
+            (Some(gas_target * 2), None)
+        } else {
+            (None, Some(U256::zero()))
+        }
+    } else if price_delta.is_zero() {
         (Some(gas_target - 1), Some(gas_target + 1))
     } else {
-        let (price_delta, delta_sign) = if current_base_price > last_base_price
-        {
-            (current_base_price - last_base_price, true)
-        } else {
-            (last_base_price - current_base_price, false)
+        // Largest gas delta below the given price change. Clamp before
+        // narrowing, then add one for the exclusive upper bound.
+        let boundary = |delta: U256| {
+            let gas = (delta.full_mul(gas_target) * DENOM - 1)
+                / U512::from(last_base_price);
+            U256::try_from(gas.min(U512::from(gas_target)))
+                .expect("gas delta is bounded by the gas target")
         };
-
-        assert!(!price_delta.is_zero());
-
         let lower_bound = if price_delta == U256::one() {
             U256::zero()
         } else {
-            (price_delta * gas_target * DENOM - 1) / last_base_price
+            boundary(price_delta)
         };
+        let upper_bound = boundary(price_delta + 1) + 1;
 
-        let upper_bound =
-            ((price_delta + 1) * gas_target * DENOM + last_base_price - 1)
-                / last_base_price;
-
-        if delta_sign {
+        if increasing {
             (
                 Some(gas_target + lower_bound),
-                Some(U256::min(gas_target + upper_bound, gas_target * 2 + 1)),
+                Some(gas_target + upper_bound),
             )
         } else {
             (
@@ -128,17 +137,41 @@ pub fn estimate_gas_used_boundary(
     }
 }
 
-/// A helper function for `compute_next_price` which takes a typle as input
-pub fn compute_next_price_tuple(x: (U256, U256, U256, U256)) -> U256 {
-    compute_next_price(x.0, x.1, x.2, x.3)
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::block_header::compute_next_price;
-
-    use super::{estimate_gas_used_boundary, DENOM, U256};
+    use super::*;
     use itertools::Itertools;
+
+    #[test]
+    fn wide_price_adjustments_round_down() {
+        let price = (U256::one() << 254) + 15;
+        let next = |gas: u64| {
+            compute_next_price(12.into(), gas.into(), price, U256::zero())
+        };
+        assert_eq!(next(6), Some(price - price / 16));
+        assert_eq!(next(18), Some(price + price / 16));
+    }
+
+    #[test]
+    fn packing_limit_matches_max_price_in_both_spaces() {
+        // At 150% of target, the price increases by exactly U256::MAX / 17.
+        let price = U256::MAX - U256::MAX / 17;
+        let parent = SpaceMap::new(price, price);
+        let targets = SpaceMap::new(12.into(), 8.into());
+        let gas =
+            targets.map_all(|t| estimate_max_possible_gas(t, U256::MAX, price));
+        let next = |gas| {
+            compute_next_prices(targets, gas, parent, SpaceMap::default())
+        };
+
+        assert_eq!(gas, SpaceMap::new(18.into(), 12.into()));
+        assert_eq!(next(gas), Some(SpaceMap::new(U256::MAX, U256::MAX)));
+        for space in [Space::Native, Space::Ethereum] {
+            let mut over = gas;
+            over[space] += U256::one();
+            assert_eq!(next(over), None);
+        }
+    }
 
     fn test_boundary(gas_target: usize, last_base_price: usize) {
         let max_price_delta = usize::max(1, last_base_price / DENOM);
@@ -165,6 +198,7 @@ mod tests {
                     last_base_price.into(),
                     U256::zero(),
                 )
+                .unwrap()
                 .as_usize();
                 assert_eq!(next_price, price);
             }

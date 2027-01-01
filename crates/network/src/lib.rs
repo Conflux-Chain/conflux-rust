@@ -206,6 +206,17 @@ pub enum NatType {
     NatPMP,
 }
 
+/// Local identity of one transport connection. Stream tokens can be reused
+/// while work from an earlier connection is still in a socket worker's queue.
+#[derive(Clone, Debug, Default)]
+pub struct SessionId(Arc<()>);
+
+impl PartialEq for SessionId {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
+impl Eq for SessionId {}
+
 #[derive(Clone)]
 pub enum NetworkIoMessage {
     Start,
@@ -232,7 +243,7 @@ pub enum NetworkIoMessage {
     },
     HandleProtocolMessage {
         protocol: ProtocolId,
-        peer: PeerId,
+        session_id: SessionId,
         node_id: NodeId,
         data: Vec<u8>,
     },
@@ -274,16 +285,30 @@ pub enum UpdateNodeOperation {
 pub trait NetworkContext {
     fn get_protocol(&self) -> ProtocolId;
 
+    /// Connection that originated this callback, if it is session-bound.
+    fn session_id(&self) -> Option<&SessionId> { None }
+
+    /// Whether the connection that originated this callback still owns the
+    /// peer.
+    fn is_current_session(&self, node_id: &NodeId) -> bool;
+
     fn get_peer_connection_origin(&self, node_id: &NodeId) -> Option<bool>;
 
+    /// A session-bound reply must never be redirected to a replacement socket.
     fn send(
-        &self, node_id: &NodeId, msg: Vec<u8>,
+        &self, node_id: &NodeId, session: Option<&SessionId>, msg: Vec<u8>,
         min_protocol_version: ProtocolVersion,
         version_valid_till: ProtocolVersion, priority: SendQueuePriority,
     ) -> Result<(), Error>;
 
     fn disconnect_peer(
         &self, node_id: &NodeId, op: Option<UpdateNodeOperation>, reason: &str,
+    );
+
+    /// Disconnect only if the specified transport session is still current.
+    fn disconnect_session(
+        &self, node_id: &NodeId, session: &SessionId,
+        op: Option<UpdateNodeOperation>, reason: &str,
     );
 
     /// Register a new IO timer. 'IoHandler::timeout' will be called with the

@@ -11,9 +11,10 @@ use crate::pos::mempool::{
             AccountTransactionIter, AccountTransactions, TTLIndex,
             TimelineIndex,
         },
-        transaction::{MempoolTransaction, TimelineState},
+        transaction::MempoolTransaction,
     },
     logging::{LogEntry, LogEvent, LogSchema, TxnsLog},
+    MAX_BATCH_BYTES,
 };
 use diem_config::config::MempoolConfig;
 use diem_crypto::{hash::CryptoHash, HashValue};
@@ -27,6 +28,14 @@ use std::{
     collections::{hash_map::Values, HashMap, HashSet},
     time::Duration,
 };
+
+// With the default limits, a signed block with 300 QC signatures, 999
+// election transactions and one aggregated pivot is about 522 KiB.
+// A signed dispute carrying two such blocks needs just over 1 MiB.
+// Allow 2 MiB for headroom while limiting one dispute to a quarter of
+// the 8 MiB batch budget. This cap applies only to local mempool admission
+// and does not affect block validation.
+const MAX_DISPUTE_BYTES: usize = 2 * 1024 * 1024;
 
 /// TransactionStore is in-memory storage for all transactions in mempool.
 pub struct TransactionStore {
@@ -98,6 +107,17 @@ impl TransactionStore {
     pub(crate) fn insert(
         &mut self, mut txn: MempoolTransaction,
     ) -> MempoolStatus {
+        // Every timeline entry must fit in a fresh broadcast on its own.
+        let limit = match txn.txn.payload() {
+            TransactionPayload::Dispute(_) => MAX_DISPUTE_BYTES,
+            _ => MAX_BATCH_BYTES,
+        };
+        if txn.encoded_size > limit {
+            return MempoolStatus::new(MempoolStatusCode::VmError)
+                .with_message(format!(
+                    "Signed PoS transaction exceeds {limit} bytes"
+                ));
+        }
         let address = txn.get_sender();
         let hash = txn.get_hash();
         let has_tx = self.get(&hash).is_some();
@@ -220,31 +240,41 @@ impl TransactionStore {
     /// Read `count` transactions from timeline since `timeline_id`.
     /// Returns block of transactions and new last_timeline_id.
     pub(crate) fn read_timeline(
-        &mut self, timeline_id: u64, count: usize,
+        &self, timeline_id: u64, count: usize, mut remaining_bytes: usize,
     ) -> (Vec<SignedTransaction>, u64) {
         let mut batch = vec![];
         let mut last_timeline_id = timeline_id;
-        for (_, hash) in self.timeline_index.read_timeline(timeline_id, count) {
-            if let Some(txn) = self.transactions.get(&hash) {
+        for (id, hash) in self
+            .timeline_index
+            .timeline_range(timeline_id, u64::MAX)
+            .take(count)
+        {
+            if let Some(txn) = self.transactions.get(hash) {
+                // End at the last included ID so a retry covers exactly
+                // this prefix and the next broadcast resumes at the first
+                // deferred transaction.
+                let Some(left) = remaining_bytes.checked_sub(txn.encoded_size)
+                else {
+                    break;
+                };
+                remaining_bytes = left;
                 batch.push(txn.txn.clone());
-                if let TimelineState::Ready(timeline_id) = txn.timeline_state {
-                    last_timeline_id = timeline_id;
-                }
+                last_timeline_id = id;
             }
         }
         (batch, last_timeline_id)
     }
 
+    // A retry can only shrink: IDs are never reused, and the original
+    // range was selected under the same byte and count limits.
     pub(crate) fn timeline_range(
-        &mut self, start_id: u64, end_id: u64,
-    ) -> Vec<SignedTransaction> {
+        &self, start_id: u64, end_id: u64,
+    ) -> impl Iterator<Item = &SignedTransaction> {
         self.timeline_index
             .timeline_range(start_id, end_id)
-            .iter()
             .filter_map(|(_, hash)| {
-                self.transactions.get(hash).map(|txn| txn.txn.clone())
+                self.transactions.get(hash).map(|txn| &txn.txn)
             })
-            .collect()
     }
 
     /// Garbage collect old transactions by system TTL.
@@ -300,6 +330,7 @@ impl TransactionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pos::mempool::core_mempool::TimelineState;
     use cfx_types::H256;
     use diem_crypto::{
         bls::{BLSPrivateKey, BLSPublicKey},
@@ -341,6 +372,7 @@ mod tests {
             Duration::from_secs(3600),
             TimelineState::NotReady,
         )
+        .unwrap()
     }
 
     fn mk_pivot_txn(
@@ -362,6 +394,47 @@ mod tests {
             Duration::from_secs(3600),
             TimelineState::NotReady,
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn broadcast_resumes_after_the_last_included_transaction() {
+        let (sk, pk, sender) = new_sender();
+        let mut store = store_with_cap(3);
+        let [a, b, c] = [1, 2, 3].map(|n| {
+            let tx = mk_txn(&sk, &pk, sender, n);
+            assert_eq!(
+                store.insert(tx.clone()).code,
+                MempoolStatusCode::Accepted
+            );
+            tx.txn
+        });
+        let limit = bcs::to_bytes(&(&a, &b)).unwrap().len();
+        assert_eq!(store.read_timeline(0, 1, limit).1, 1);
+        assert_eq!(store.read_timeline(0, 3, limit - 1).1, 1);
+        let (batch, end) = store.read_timeline(0, 3, limit);
+        assert_eq!(batch, [a.clone(), b.clone()]);
+        assert_eq!(store.read_timeline(end, 3, limit), (vec![c], 3));
+        store.commit_transaction(a.hash());
+        assert!(store.timeline_range(0, end).eq([&b]));
+    }
+
+    #[test]
+    fn rejected_dispute_consumes_neither_capacity_nor_timeline_id() {
+        let (_, [tx, _]) = crate::pos::mempool::test_disputes();
+        let mut txn = MempoolTransaction::new(
+            tx,
+            Duration::ZERO,
+            TimelineState::NotReady,
+        )
+        .unwrap();
+        let mut store = store_with_cap(1);
+        // Vary the cached size to avoid allocating MiB of evidence.
+        txn.encoded_size = MAX_DISPUTE_BYTES + 1;
+        assert_eq!(store.insert(txn.clone()).code, MempoolStatusCode::VmError);
+        txn.encoded_size = MAX_DISPUTE_BYTES;
+        assert_eq!(store.insert(txn).code, MempoolStatusCode::Accepted);
+        assert_eq!(store.read_timeline(0, 1, MAX_BATCH_BYTES).1, 1);
     }
 
     #[test]
@@ -491,7 +564,8 @@ mod tests {
             txn.txn.clone(),
             txn.expiration_time,
             txn.timeline_state,
-        );
+        )
+        .unwrap();
 
         assert_eq!(store.insert(txn).code, MempoolStatusCode::Accepted);
         assert_eq!(store.per_sender_count[&sender], 1);

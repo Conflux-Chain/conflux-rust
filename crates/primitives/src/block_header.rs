@@ -4,7 +4,7 @@
 
 mod base_price;
 pub use base_price::{
-    compute_next_price, compute_next_price_tuple, estimate_gas_used_boundary,
+    compute_next_price, compute_next_prices, estimate_gas_used_boundary,
     estimate_max_possible_gas,
 };
 

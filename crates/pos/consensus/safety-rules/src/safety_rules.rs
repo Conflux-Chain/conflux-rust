@@ -157,7 +157,7 @@ impl SafetyRules {
     /// Second voting rule
     fn verify_and_update_preferred_round(
         &mut self, quorum_cert: &QuorumCert, safety_data: &mut SafetyData,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         let preferred_round = safety_data.preferred_round;
         let one_chain_round = quorum_cert.certified_block().round();
         let two_chain_round = quorum_cert.parent_block().round();
@@ -169,7 +169,7 @@ impl SafetyRules {
             ));
         }
 
-        let updated = match two_chain_round.cmp(&preferred_round) {
+        match two_chain_round.cmp(&preferred_round) {
             Ordering::Greater => {
                 safety_data.preferred_round = two_chain_round;
                 diem_info!(SafetyLogSchema::new(
@@ -177,18 +177,16 @@ impl SafetyRules {
                     LogEvent::Update
                 )
                 .preferred_round(safety_data.preferred_round));
-                true
             }
             Ordering::Less => {
                 diem_trace!(
                 "2-chain round {} is lower than preferred round {} but 1-chain round {} is higher.",
                 two_chain_round, preferred_round, one_chain_round
             );
-                false
             }
-            Ordering::Equal => false,
-        };
-        Ok(updated)
+            Ordering::Equal => {}
+        }
+        Ok(())
     }
 
     /// This verifies whether the author of one proposal is the validator signer
@@ -427,13 +425,24 @@ impl SafetyRules {
             )));
         }
 
+        if block_data.round() <= safety_data.last_proposed_round {
+            return Err(Error::InvalidProposal(format!(
+                "Proposed round {} is not higher than last proposed round {}",
+                block_data.round(),
+                safety_data.last_proposed_round
+            )));
+        }
+
         self.verify_qc(block_data.quorum_cert())?;
-        if self.verify_and_update_preferred_round(
+        self.verify_and_update_preferred_round(
             block_data.quorum_cert(),
             &mut safety_data,
-        )? {
-            self.persistent_storage.set_safety_data(safety_data)?;
-        }
+        )?;
+
+        // Reserve the round before signing, even if the preferred round did
+        // not advance. Voting in this round must remain possible.
+        safety_data.last_proposed_round = block_data.round();
+        self.persistent_storage.set_safety_data(safety_data)?;
 
         let signature = self.sign(&block_data)?;
         Ok(Block::new_proposal_from_block_data_and_signature(

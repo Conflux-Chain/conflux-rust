@@ -223,6 +223,14 @@ impl PendingVotes {
         VoteReceptionResult::VoteAdded(voting_power)
     }
 
+    /// Keep only the votes for the certified ledger info when leaving a round.
+    pub(super) fn into_votes_for(
+        mut self, qc: &QuorumCert,
+    ) -> Option<LedgerInfoWithSignatures> {
+        self.li_digest_to_votes
+            .remove(&qc.ledger_info().ledger_info().hash())
+    }
+
     pub fn get_certificate(
         &self, validator_verifier: &ValidatorVerifier,
     ) -> VoteReceptionResult {
